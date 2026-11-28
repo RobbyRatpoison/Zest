@@ -3254,9 +3254,15 @@ impl Own {
                 let room = (ui.available_width() - (tabs_end - rect.left() - pad) - 24.0).max(0.0);
                 if room > 40.0 {
                     ui.allocate_ui_with_layout(egui::vec2(room, btn_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ink = if *job { col(t.accent) } else { col(t.text_secondary) };
-                        let l = ui.add(egui::Label::new(RichText::new(text).size(btn_font * 1.05).color(ink)).truncate().sense(egui::Sense::click()));
-                        if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                        // over a running job the line says what a click does: CANCEL, in the danger color (last frame's hover: the text is chosen before it is laid out;
+                        // it only grows, to the left, so the pointer stays on it)
+                        let hover_id = egui::Id::new("status_line_hover");
+                        let cancel_look = *job && ui.ctx().data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
+                        let ink = if cancel_look { danger } else if *job { col(t.accent) } else { col(t.text_secondary) };
+                        let shown = if cancel_look { format!("CANCEL: {text}") } else { text.clone() };
+                        let l = ui.add(egui::Label::new(RichText::new(shown).size(btn_font * 1.05).color(ink)).truncate().sense(egui::Sense::click()));
+                        ui.ctx().data_mut(|d| d.insert_temp(hover_id, l.hovered()));
+                        if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); if *job != cancel_look { ui.ctx().request_repaint(); } }
                         if l.clone().on_hover_text(tip).clicked() { status_clicked = true; }
                     });
                 }
