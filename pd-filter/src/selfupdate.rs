@@ -6,7 +6,10 @@
 //!  3. the old copy is started as `--zest-watch` and the app quits. The watchdog starts the new program; if it exits with an error before it has deleted
 //!     the marker, twice, the old program is put back, the version goes to `.rollback/failed.json` (never offered again) and the old program is started.
 //!     A program that exits cleanly, or is still running three minutes later without having cleared the marker, is left alone (a slow start is not a failure).
-//! Not covered (PlayDate also snapshots the data folder): the data is not rolled back. Zest only adds columns, so an old program reads what a new one wrote.
+//! The data folder is rolled back too: `rollback_data::snapshot` before the swap, `rollback_data::restore` with the old program (a new version that
+//! damaged the library on its first start must not leave the old one reading the damage).
+//! The Windows installer has its own supervisor (`begin_setup_update` / `watch_setup`): the old program, copied into `.rollback/code`, runs the
+//! installer itself, then judges the new version the same way and on two failures puts the old program files, the uninstall entry's version and the data back.
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,10 +27,27 @@ pub fn sibling(exe: &Path, tag: &str) -> PathBuf {
 fn marker(root: &Path) -> PathBuf { root.join(".rollback/pending.json") }
 fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
 
-/// Removes the leftovers of an earlier swap (`-old`, `-replaced`, `-failed`) once no update is in flight. Windows refuses while the watchdog still runs: tried again next start.
+/// Removes the leftovers of an earlier swap (`-old`, `-replaced`, `-failed`, the installer supervisor's copy in `.rollback/code`) once no update is in flight.
+/// Windows refuses while the watchdog still runs: tried again next start.
 pub fn cleanup(root: &Path, exe: &Path) {
     if marker(root).exists() { return; }
     for t in ["old", "replaced", "failed"] { let _ = std::fs::remove_file(sibling(exe, t)); let _ = std::fs::remove_file(sibling(&helper_beside(exe), t)); }
+    for d in ["code", "stage"] { let _ = std::fs::remove_dir_all(root.join(".rollback").join(d)); }
+}
+fn log(root: &Path, msg: &str) { crate::rollback_marker::log(root, msg); }
+/// Copies the data folder for a rollback; a failure is logged and the update goes on with only the program protected (a missing safety net never blocks an update).
+fn snapshot_data(root: &Path) -> bool {
+    match crate::rollback_data::snapshot(root) {
+        Ok(n) => { log(root, &format!("data snapshot: {n} file(s)")); true }
+        Err(e) => { log(root, &format!("data snapshot failed, the update goes on without it: {e}")); false }
+    }
+}
+fn restore_data(root: &Path) -> bool {
+    match crate::rollback_data::restore(root) {
+        Ok(0) => { log(root, "no data snapshot to restore"); false }
+        Ok(n) => { log(root, &format!("data restored: {n} file(s)")); true }
+        Err(e) => { log(root, &format!("data restore failed: {e}")); false }
+    }
 }
 
 /// The sign-in helper (`zest-login`) sits next to the program and is updated with it. Name of its file.
@@ -104,6 +124,8 @@ pub fn install_at(exe: &Path, root: &Path, archive: &Path, to_version: &str, sta
     let _ = std::fs::remove_dir_all(&stage);
     let said = ask_version(&new).inspect_err(|_| { let _ = std::fs::remove_file(&new); })?;
     if !said.contains(to_version) { let _ = std::fs::remove_file(&new); return Err(format!("The download says it is \"{said}\", not {to_version}; nothing was changed.")); }
+    log(root, &format!("update {} -> {to_version}: swapping {}", crate::updater::VERSION, exe.display()));
+    let data = snapshot_data(root);
     let (old, replaced) = (sibling(&exe, "old"), sibling(&exe, "replaced"));
     std::fs::copy(&exe, &old).map_err(|e| format!("Could not keep a copy of this version: {e}"))?;
     let _ = std::fs::remove_file(&replaced);
@@ -113,7 +135,7 @@ pub fn install_at(exe: &Path, root: &Path, archive: &Path, to_version: &str, sta
     if let Some(h) = helper { if let Err(e) = swap_helper(&exe, &h) { eprintln!("zest update: {e} (the old helper stays)"); } let _ = std::fs::remove_file(&h); }
     resign_app_bundle(&exe);
     let _ = std::fs::create_dir_all(root.join(".rollback"));
-    let pending = json!({ "old_token": crate::rollback_marker::token(), "started": now(), "to": to_version, "kind": "zest-binary" });
+    let pending = json!({ "old_token": crate::rollback_marker::token(), "started": now(), "to": to_version, "kind": "zest-binary", "data": data });
     std::fs::write(marker(root), pending.to_string()).map_err(|e| format!("Could not write the update marker: {e}"))?;
     if !start_watchdog { return Ok(()); }
     let mut w = Command::new(&old);
@@ -147,46 +169,125 @@ fn resign_app_bundle(exe: &Path) {
     }
 }
 
-fn record_failure(root: &Path, version: &str) {
-    let p = root.join(".rollback/failed.json");
-    let mut v: Vec<String> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    if !v.iter().any(|x| x == version) { v.push(version.to_string()); }
-    let _ = std::fs::write(&p, serde_json::to_string(&v).unwrap_or_default());
-}
-
-/// The watchdog (`zest --zest-watch <exe> <old copy> <data folder> <old pid> <version>`): returns the process exit code. `settle` is how long to wait for the old
-/// program to be gone, `hang` the point after which a program that never cleared the marker is left alone.
-pub fn watch(exe: &Path, old: &Path, root: &Path, old_pid: u32, to_version: &str, settle: Duration, hang: Duration) -> i32 {
-    let t0 = Instant::now();
-    while alive(old_pid) && t0.elapsed() < settle { std::thread::sleep(Duration::from_millis(100)); }
-    std::thread::sleep(Duration::from_millis(300));
-    for _ in 0..ATTEMPTS {
-        let Ok(mut child) = Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { std::thread::sleep(Duration::from_millis(500)); continue };
+/// Starts `exe` up to `ATTEMPTS` times and judges each start. True = fine: it cleared the marker (drew its first page), quit cleanly, or is still
+/// running after `hang` (a slow start is not a failure). False = every attempt exited with an error before clearing the marker.
+fn starts_ok(exe: &Path, root: &Path, hang: Duration) -> bool {
+    for n in 1..=ATTEMPTS {
+        let Ok(mut child) = Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { log(root, &format!("start {n}: could not start {}", exe.display())); std::thread::sleep(Duration::from_millis(500)); continue };
         let started = Instant::now();
         loop {
-            if !marker(root).exists() { return 0; }                       // it drew its first page: healthy, nothing more to do
+            if !marker(root).exists() { log(root, &format!("start {n}: healthy")); return true; }   // it drew its first page
             match child.try_wait() {
-                Ok(Some(st)) => { if st.success() { return 0; } break; }  // a clean exit is left alone; an error is a failed attempt
-                Ok(None) if started.elapsed() >= hang => return 0,        // still alive after three minutes: slow, not broken
+                Ok(Some(st)) => { if st.success() { log(root, &format!("start {n}: quit cleanly, left alone")); return true; } log(root, &format!("start {n} failed: {st}")); break; }
+                Ok(None) if started.elapsed() >= hang => { log(root, &format!("start {n}: still starting after {}s, left alone", hang.as_secs())); return true; }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
                 Err(_) => break,
             }
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    false
+}
+fn wait_gone(old_pid: u32, settle: Duration) {
+    let t0 = Instant::now();
+    while alive(old_pid) && t0.elapsed() < settle { std::thread::sleep(Duration::from_millis(100)); }
+    std::thread::sleep(Duration::from_millis(300));
+}
+/// After a rollback: the data back, the record written (notice + never offered again), the update marker gone, the old version started.
+fn finish_rollback(exe: &Path, root: &Path, to_version: &str) {
+    let data = restore_data(root);
+    crate::rollback_marker::write_rolled_back(root, to_version, crate::updater::VERSION, data);
+    let _ = std::fs::remove_file(marker(root));
+    log(root, &format!("rolled back to {}; starting it", crate::updater::VERSION));
+    let _ = Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+/// The watchdog (`zest --zest-watch <exe> <old copy> <data folder> <old pid> <version>`): returns the process exit code. `settle` is how long to wait for the old
+/// program to be gone, `hang` the point after which a program that never cleared the marker is left alone. It is the OLD program (its VERSION is the one to go back to).
+pub fn watch(exe: &Path, old: &Path, root: &Path, old_pid: u32, to_version: &str, settle: Duration, hang: Duration) -> i32 {
+    wait_gone(old_pid, settle);
+    log(root, &format!("watching the first start of {to_version}"));
+    if starts_ok(exe, root, hang) { return 0; }
     // two failures: put the old program back
+    log(root, &format!("{to_version} failed to start {ATTEMPTS} times: rolling back"));
     let failed = sibling(exe, "failed");
     let _ = std::fs::remove_file(&failed);
     let _ = std::fs::rename(exe, &failed);
-    if std::fs::copy(old, exe).is_err() { return 1; }
+    if let Err(e) = std::fs::copy(old, exe) { log(root, &format!("could not put the old program back: {e}")); return 1; }
     restore_helper(exe);
     resign_app_bundle(exe);
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)); }
-    record_failure(root, to_version);
-    let _ = std::fs::remove_file(marker(root));
-    let _ = std::fs::write(root.join(".rollback/rolled_back.json"), json!({ "version": to_version, "at": now() }).to_string());
-    let _ = Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    finish_rollback(exe, root, to_version);
     0
+}
+
+/// Windows, a copy installed by Zest-Setup.exe: prepares the supervised update and starts the supervisor. The running program and its sign-in helper are
+/// copied into `.rollback/code` (the supervisor runs from there, outside the files the installer replaces), the data is copied, the marker written, and
+/// `.rollback/code/Zest.exe --zest-watch-setup ...` started. On Ok the caller must quit at once: the supervisor waits for it, then runs the installer.
+pub fn begin_setup_update(root: &Path, installer: &Path, to_version: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy().strip_prefix(r"\\?\").map(PathBuf::from).unwrap_or(exe);
+    let code = root.join(".rollback/code");
+    let _ = std::fs::remove_dir_all(&code);
+    std::fs::create_dir_all(&code).map_err(|e| format!("Could not make {}: {e}", code.display()))?;
+    let name = exe.file_name().ok_or("Zest does not know its own file name.")?;
+    std::fs::copy(&exe, code.join(name)).map_err(|e| format!("Could not keep a copy of this version: {e}"))?;
+    let helper = helper_beside(&exe);
+    if helper.exists() { std::fs::copy(&helper, code.join(helper_name())).map_err(|e| format!("Could not keep a copy of the sign-in helper: {e}"))?; }
+    log(root, &format!("update {} -> {to_version} through the installer {}", crate::updater::VERSION, installer.display()));
+    let data = snapshot_data(root);
+    let pending = json!({ "old_token": crate::rollback_marker::token(), "started": now(), "to": to_version, "kind": "zest-setup", "data": data });
+    std::fs::write(marker(root), pending.to_string()).map_err(|e| format!("Could not write the update marker: {e}"))?;
+    let mut w = Command::new(code.join(name));
+    w.arg("--zest-watch-setup").arg(installer).arg(&exe).arg(root).arg(std::process::id().to_string()).arg(to_version).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)] { use std::os::unix::process::CommandExt; w.process_group(0); }
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; w.creation_flags(0x0000_0008 | 0x0800_0000); }
+    if let Err(e) = w.spawn() { let _ = std::fs::remove_file(marker(root)); let _ = crate::rollback_data::restore(root); return Err(format!("Could not start the update supervisor: {e}")); }
+    Ok(())
+}
+
+/// The uninstall entry Zest-Setup.exe writes (per user; `AppId` in package/zest.iss). A rollback sets its version back.
+pub const SETUP_UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F3B2C1E-8A4D-4E7F-9B2A-5D1C0E9F7A36}_is1";
+
+/// The installer supervisor (`Zest.exe --zest-watch-setup <installer> <installed exe> <data folder> <old pid> <version>`), run from `.rollback/code` by the
+/// OLD program. Waits for the old program to quit, runs the installer silently (with `/NOSTART=1`: the supervisor starts Zest, not the installer), judges
+/// the new version's first start and on two failures puts the old program, its helper, the uninstall entry's version and the data back.
+/// `code` is the folder holding the old program files (the supervisor's own folder, `.rollback/code`).
+pub fn watch_setup(installer: &Path, exe: &Path, code: &Path, root: &Path, old_pid: u32, to_version: &str, settle: Duration, hang: Duration) -> i32 {
+    wait_gone(old_pid, settle);
+    let mut c = Command::new(installer);
+    c.args(setup_args()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    log(root, &format!("running the installer {}", installer.display()));
+    match c.status() {
+        Ok(st) if st.success() => log(root, "installer finished"),
+        r => {
+            // Inno Setup undoes a failed install itself: the old program is still in place
+            log(root, &format!("the installer failed ({}); the old version stays", r.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())));
+            let _ = std::fs::remove_file(marker(root)); let _ = std::fs::remove_dir_all(crate::rollback_data::dir(root));
+            let _ = Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            return 0;
+        }
+    }
+    log(root, &format!("watching the first start of {to_version}"));
+    if starts_ok(exe, root, hang) { return 0; }
+    log(root, &format!("{to_version} failed to start {ATTEMPTS} times: rolling back"));
+    let name = exe.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let failed = sibling(exe, "failed");
+    let _ = std::fs::remove_file(&failed);
+    let _ = std::fs::rename(exe, &failed);
+    if let Err(e) = std::fs::copy(code.join(&name), exe) { log(root, &format!("could not put the old program back: {e}")); let _ = std::fs::rename(&failed, exe); return 1; }
+    let saved_helper = code.join(helper_name());
+    if saved_helper.exists() { let h = helper_beside(exe); let _ = std::fs::remove_file(&h); if let Err(e) = std::fs::copy(&saved_helper, &h) { log(root, &format!("could not put the old sign-in helper back: {e}")); } }
+    set_uninstall_version(root, crate::updater::VERSION);
+    finish_rollback(exe, root, to_version);
+    0
+}
+/// The installer's arguments when the supervisor runs it: silent, and `/NOSTART=1` so it does not start Zest itself.
+pub fn setup_args() -> Vec<String> { let mut a = crate::updater::setup_silent_args(); a.push("/NOSTART=1".into()); a }
+fn set_uninstall_version(root: &Path, version: &str) {
+    if !cfg!(windows) { return; }
+    let r = { use crate::proc::Hide; Command::new("reg").args(["add", SETUP_UNINSTALL_KEY, "/v", "DisplayVersion", "/d", version, "/f"]).hidden().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() };
+    log(root, &format!("uninstall entry version set back to {version}: {}", r.map(|s| s.success().to_string()).unwrap_or_else(|e| e.to_string())));
 }
 
 #[cfg(all(test, unix))]
@@ -218,8 +319,62 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), std::fs::read_to_string(&old).unwrap(), "the old program is back in place");
         assert!(!marker(&root).exists() && sibling(&exe, "failed").exists());
         assert_eq!(std::fs::read_to_string(root.join(".rollback/failed.json")).unwrap(), r#"["9.9.9"]"#);
-        assert!(root.join(".rollback/rolled_back.json").exists());
+        assert_eq!(crate::rollback_marker::take_notice(&root).map(|n| (n.failed, n.back_to)), Some(("9.9.9".to_string(), crate::updater::VERSION.to_string())));
         assert!(std::fs::read_to_string(helper_beside(&exe)).unwrap().contains("old-helper"), "the old sign-in helper is back");
+    }
+    fn library(root: &Path, name: &str) { let c = rusqlite::Connection::open(root.join("games_1.db")).unwrap(); c.execute_batch(&format!("CREATE TABLE IF NOT EXISTS games(name TEXT); DELETE FROM games; INSERT INTO games VALUES ('{name}');")).unwrap(); }
+    fn library_name(root: &Path) -> String { rusqlite::Connection::open(root.join("games_1.db")).unwrap().query_row("SELECT name FROM games", [], |r| r.get(0)).unwrap() }
+    /// a broken new version that damages the library before it dies (sqlite3 may be missing: then it only damages state.json)
+    fn damaging(root: &Path) -> String { format!("echo broken > {r}/state.json; sqlite3 {r}/games_1.db \"UPDATE games SET name='Broken'\" 2>/dev/null; exit 3", r = root.display()) }
+    #[test] fn a_rollback_also_puts_the_library_back() {
+        let d = tmp("data"); let root = d.join("root");
+        let (exe, old) = (d.join("zest"), d.join("zest-old"));
+        library(&root, "Before"); std::fs::write(root.join("state.json"), "{}").unwrap();
+        crate::rollback_data::snapshot(&root).unwrap();
+        script(&exe, &damaging(&root)); script(&old, "true");
+        std::fs::write(marker(&root), r#"{"old_token":"x"}"#).unwrap();
+        assert_eq!(watch(&exe, &old, &root, 0, "9.9.9", Duration::from_millis(10), Duration::from_secs(5)), 0);
+        assert_eq!(library_name(&root), "Before"); assert_eq!(std::fs::read_to_string(root.join("state.json")).unwrap(), "{}");
+        assert_eq!(crate::rollback_marker::take_notice(&root).map(|n| n.data_restored), Some(true));
+        assert!(crate::rollback_marker::take_log(&root).unwrap().contains("data restored: 2 file(s)"));
+    }
+    #[test] fn the_installer_supervisor_runs_the_installer_and_rolls_everything_back_when_the_new_version_fails() {
+        let d = tmp("setup"); let root = d.join("root"); let code = root.join(".rollback/code"); std::fs::create_dir_all(&code).unwrap();
+        let exe = d.join("Zest"); script(&exe, "echo old version");
+        script(&helper_beside(&exe), "echo old helper");
+        std::fs::copy(&exe, code.join("Zest")).unwrap(); std::fs::copy(helper_beside(&exe), code.join(helper_name())).unwrap();
+        library(&root, "Before"); crate::rollback_data::snapshot(&root).unwrap();
+        // the "installer" writes a broken program and helper over the old ones and records the arguments it was given
+        let installer = d.join("setup");
+        let broken = d.join("broken"); script(&broken, &damaging(&root));
+        script(&installer, &format!("echo \"$@\" > {d}/args; cp {b} {e}; echo new helper > {h}", d = d.display(), b = broken.display(), e = exe.display(), h = helper_beside(&exe).display()));
+        std::fs::write(marker(&root), r#"{"old_token":"x"}"#).unwrap();
+        assert_eq!(watch_setup(&installer, &exe, &code, &root, 0, "9.9.9", Duration::from_millis(10), Duration::from_secs(5)), 0);
+        assert!(std::fs::read_to_string(d.join("args")).unwrap().contains("/VERYSILENT") && std::fs::read_to_string(d.join("args")).unwrap().contains("/NOSTART=1"));
+        assert_eq!(ask_version(&exe).unwrap(), "old version", "the old program is back");
+        assert!(std::fs::read_to_string(helper_beside(&exe)).unwrap().contains("old helper"));
+        assert_eq!(library_name(&root), "Before");
+        assert!(!marker(&root).exists());
+        assert_eq!(crate::rollback_marker::take_notice(&root).map(|n| n.failed), Some("9.9.9".into()));
+        assert_eq!(crate::updater::failed_versions(&root), vec!["9.9.9".to_string()]);
+    }
+    #[test] fn a_failed_installer_changes_nothing_and_a_good_update_is_left_alone() {
+        let d = tmp("setup2"); let root = d.join("root"); let code = root.join(".rollback/code"); std::fs::create_dir_all(&code).unwrap();
+        let exe = d.join("Zest"); script(&exe, &format!("touch {}/started", d.display())); std::fs::copy(&exe, code.join("Zest")).unwrap();
+        library(&root, "Before"); crate::rollback_data::snapshot(&root).unwrap();
+        let installer = d.join("setup"); script(&installer, "exit 5");
+        std::fs::write(marker(&root), "{}").unwrap();
+        assert_eq!(watch_setup(&installer, &exe, &code, &root, 0, "9.9.9", Duration::from_millis(10), Duration::from_secs(5)), 0);
+        assert!(wait_for(&d.join("started")), "the old version is started again");
+        assert!(!marker(&root).exists() && crate::updater::failed_versions(&root).is_empty(), "an install that never happened is not a failed version");
+        // a good new version clears the marker: nothing is rolled back
+        let _ = std::fs::remove_file(d.join("started"));
+        crate::rollback_data::snapshot(&root).unwrap();
+        script(&installer, &format!("printf '#!/bin/sh\\nrm -f {m}; touch {d}/new-ran\\n' > {e}", m = marker(&root).display(), d = d.display(), e = exe.display()));
+        std::fs::write(marker(&root), "{}").unwrap();
+        assert_eq!(watch_setup(&installer, &exe, &code, &root, 0, "9.9.9", Duration::from_millis(10), Duration::from_secs(5)), 0);
+        assert!(d.join("new-ran").exists() && !d.join("started").exists());
+        assert!(crate::rollback_marker::take_notice(&root).is_none());
     }
     #[test] fn a_program_that_clears_the_marker_is_left_alone() {
         let d = tmp("ok"); let root = d.join("root");

@@ -70,6 +70,8 @@ pub mod steamgifts_runner;
 pub mod steamstats;
 pub mod playtime_sync;
 pub mod pop_sync;
+pub mod flatpak_rollback;
+pub mod rollback_data;
 pub mod rollback_marker;
 pub mod plugin;
 pub mod artclient;

@@ -1185,7 +1185,7 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)> } }
+enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)> } }
 
 
 const MENU: [(&str, &str); 12] = [("add_game", "Add Game"), ("edit_home", "Edit Home Page"), ("duplicates", "Duplicates"), ("community", "Community Tools"), ("plugins", "Plugins"), ("data", "Data"), ("emulators", "Emulators"),
@@ -2652,6 +2652,12 @@ impl Own {
         if self.modal.is_none() && pd_filter::secrets::choice_pending() { self.modal = Some(Modal::KeyringChoice); }
         // the first start of a new version: the changelog sections newer than the last one shown, once. A first-ever start shows the running version's notes
         // when the library was copied from PlayDate (what changed), else the tutorial (it opens with the welcome)
+        // an update that failed to start and was rolled back: told once (before What's new, which has nothing to show then: this is the old version again)
+        if !self.whats_new_checked && self.modal.is_none() {
+            let root = hs.data.root_dir();
+            if let Some(t) = pd_filter::rollback_marker::take_log(&root) { for l in t.lines() { pd_filter::net::log(&format!("update watchdog: {l}")); } }
+            if let Some(n) = pd_filter::rollback_marker::take_notice(&root) { pd_filter::net::log(&format!("update: {} failed to start, rolled back to {} (data restored: {})", n.failed, n.back_to, n.data_restored)); self.modal = Some(Modal::RolledBack(n)); }
+        }
         if !std::mem::replace(&mut self.whats_new_checked, true) && self.modal.is_none() {
             let running = pd_filter::updater::VERSION;
             let seen = hs.data.state_json().get("whats_new_seen").and_then(|v| v.as_str()).map(String::from);
@@ -3023,6 +3029,17 @@ impl Own {
                     });
                 });
                 if out.closed { hs.data.save_pref("whats_new_seen", serde_json::json!(pd_filter::updater::VERSION)); None } else { Some(Modal::WhatsNew { sections }) }
+            }
+            Modal::RolledBack(n) => {
+                let out = ui_kit::modal(&ctx, "rolled_back", "The update did not start", 30.0, |ui, r| {
+                    let back = if n.back_to.is_empty() { "the version you had".to_string() } else { format!("Zest {}", n.back_to) };
+                    ui.label(egui::RichText::new(format!("Zest {} failed to start twice, so Zest went back to {back}.", n.failed)).size(0.95 * r).color(ui_kit::TEXT()));
+                    ui.add_space(0.4 * r);
+                    ui.label(ui_kit::muted(if n.data_restored { "Your library and settings were put back as they were before the update." } else { "Your library and settings were not copied before the update, so they are as the new version left them." }, 0.85 * r));
+                    ui.add_space(0.4 * r);
+                    ui.label(ui_kit::muted(format!("Zest will not offer {} again. Send Log (Settings > Support) tells the developer what went wrong.", n.failed), 0.85 * r));
+                });
+                if out.closed { None } else { Some(Modal::RolledBack(n)) }
             }
             Modal::Placeholder(title) => {
                 let out = ui_kit::modal(&ctx, "placeholder", title, 28.0, |ui, r| {
@@ -5353,12 +5370,18 @@ impl ApplicationHandler for Shell {
 fn main() {
     // `zest --version`: the self-updater asks a downloaded program this before it swaps anything
     if std::env::args().nth(1).as_deref() == Some("--version") { println!("Zest {}", pd_filter::updater::VERSION); return; }
-    // `zest --install-update <archive> <version>`: what the Update dialog does after a download, for testing the swap and the rollback without the dialog
+    // `zest --install-update <archive or installer> <version> [data folder]`: what the Update dialog does after a download, for testing the swap and the rollback without the dialog
     {
         let a: Vec<String> = std::env::args().collect();
         if a.get(1).map(String::as_str) == Some("--install-update") && a.len() >= 4 {
             let root = a.get(4).map(PathBuf::from).unwrap_or_else(default_data_dir);
-            match pd_filter::selfupdate::install(&root, std::path::Path::new(&a[2]), &a[3]) { Ok(()) => { println!("swapped"); return; } Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
+            // an installer on a copy made by Zest-Setup.exe goes through the installer supervisor, as in the dialog
+            if a[2].to_ascii_lowercase().ends_with(".flatpak") {
+                match pd_filter::flatpak_rollback::install_bundle(&root, std::path::Path::new(&a[2]), &a[3]) { Ok(()) => { println!("installed"); return; } Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
+            }
+            let setup = a[2].to_ascii_lowercase().ends_with(".exe") && pd_filter::updater::Install::current() == pd_filter::updater::Install::WindowsSetup;
+            let r = if setup { pd_filter::selfupdate::begin_setup_update(&root, std::path::Path::new(&a[2]), &a[3]) } else { pd_filter::selfupdate::install(&root, std::path::Path::new(&a[2]), &a[3]) };
+            match r { Ok(()) => { println!("{}", if setup { "installer started" } else { "swapped" }); return; } Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
         }
     }
     // `zest --zest-watch <exe> <old copy> <data folder> <old pid> <version>`: the update supervisor (pd_filter::selfupdate), started by the old program
@@ -5367,6 +5390,15 @@ fn main() {
         if a.get(1).map(String::as_str) == Some("--zest-watch") && a.len() >= 7 {
             let code = pd_filter::selfupdate::watch(std::path::Path::new(&a[2]), std::path::Path::new(&a[3]), std::path::Path::new(&a[4]), a[5].parse().unwrap_or(0), &a[6], std::time::Duration::from_secs(20), pd_filter::selfupdate::HANG_LIMIT);
             std::process::exit(code);
+        }
+    }
+    // `Zest.exe --zest-watch-setup <installer> <installed exe> <data folder> <old pid> <version>`: the installer update supervisor, run from .rollback/code
+    {
+        let a: Vec<String> = std::env::args().collect();
+        if a.get(1).map(String::as_str) == Some("--zest-watch-setup") && a.len() >= 7 {
+            let code = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_else(|| PathBuf::from(&a[4]).join(".rollback/code"));
+            let r = pd_filter::selfupdate::watch_setup(std::path::Path::new(&a[2]), std::path::Path::new(&a[3]), &code, std::path::Path::new(&a[4]), a[5].parse().unwrap_or(0), &a[6], std::time::Duration::from_secs(20), pd_filter::selfupdate::HANG_LIMIT);
+            std::process::exit(r);
         }
     }
     // every decode thread otherwise gets its own 64 MB malloc pool that keeps what it freed; two pools cost a little contention and ~100 MB less
@@ -5382,6 +5414,8 @@ fn main() {
     let root = match args.get(1).filter(|a| !a.starts_with("--")) { Some(a) => PathBuf::from(a), None => { let r = default_data_dir(); let _ = std::fs::create_dir_all(&r); r } };
     // the helper runs (cover packs rebuilt after an art change) and headless runs are not the program the user is using: they must not touch the keyring or the staged pictures
     let helper_run = args.iter().any(|a| a == "--screenshot" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack");
+    // an update being watched (Flatpak): this start is counted before anything that could fail
+    if !helper_run { pd_filter::rollback_marker::note_start(&root); }
     // pictures staged by an Edit dialog never outlive the run (anything left is from a crash)
     if !helper_run { let _ = std::fs::remove_dir_all(artstore::staging_root(&root)); }
     // the app's own log lines go to <data folder>/zest.log (what Send Log to Developer sends), not only to the terminal

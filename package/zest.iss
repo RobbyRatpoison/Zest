@@ -92,11 +92,18 @@ Name: "{group}\Uninstall Zest"; FileName: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; FileName: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-; after a normal install, the last page offers to start Zest; after a silent install (the in-app updater) Zest is started again by itself
+; after a normal install, the last page offers to start Zest; after a silent install (the in-app updater) Zest is started again by itself, unless
+; /NOSTART=1 says the updater's supervisor starts it (it watches the first start and rolls the update back if it fails)
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: WizardSilent
+Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: StartAfterSilentInstall
 
 [Code]
+// a silent install starts Zest when it is done, except when the updater's supervisor ran it (/NOSTART=1): that one starts Zest itself
+function StartAfterSilentInstall: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:NOSTART|0}') <> '1');
+end;
+
 { Deletes every file in Dir matching Pattern. }
 procedure DeleteMatching(Dir: String; Pattern: String);
 var

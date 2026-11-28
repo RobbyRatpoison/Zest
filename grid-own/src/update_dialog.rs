@@ -1,5 +1,6 @@
 //! Menu -> Check for Updates. Asks GitHub for a newer Zest, shows its notes, and downloads the file for this install: a Flatpak bundle is installed for the user (through the host),
-//! anything else lands in Downloads with the folder opened. Zest does not replace itself or roll an update back yet, so a download is something the user finishes.
+//! a Windows install runs the new installer, a program install swaps itself (selfupdate.rs); both, and the Flatpak, roll the program and the data back
+//! if the new version fails to start twice. Anything else lands in Downloads with the folder opened.
 use crate::ui_kit::{self, Kind};
 use pd_filter::net::Cancel;
 use pd_filter::updater::{self, Install, Update};
@@ -40,15 +41,17 @@ impl UpdateDialog {
             let dir = if Install::current() == Install::WindowsSetup { std::env::temp_dir().join("zest-update") } else { updater::download_dir() };
             let r = updater::download(&http, &a, &dir, &cancel, &mut |d, t| { if let Ok(mut p) = prog.lock() { *p = (d, t); } ctx.request_repaint(); }).and_then(|path| {
                 if Install::current() == Install::Flatpak {
-                    // inside a sandbox the bundle is installed on the host: flatpak itself is not in here
-                    let args = updater::flatpak_install_args(&path);
-                    let (prog, a) = pd_filter::sandbox::wrap("flatpak", &args, None, &[], true);
-                    let out = std::process::Command::new(prog).args(a).output().map_err(|e| format!("Could not run flatpak: {e}"))?;
-                    if !out.status.success() { return Err(format!("flatpak could not install the update ({}). The file is at {}; a system-wide install needs: sudo flatpak install --system -y --reinstall {}", String::from_utf8_lossy(&out.stderr).trim(), path.display(), path.display())); }
+                    // the installed version and the data are kept first, so a new version that fails to start twice is replaced by this one (flatpak_rollback.rs)
+                    pd_filter::flatpak_rollback::install_bundle(&root, &path, &version)?;
                     return Ok(format!("INSTALLED:{}", path.display()));
                 }
-                // installed by Zest-Setup.exe: the new installer runs silently, closes this Zest (which quits anyway), installs and starts the new version
+                // installed by Zest-Setup.exe: a supervisor (this version, copied aside) runs the new installer once Zest has quit, then watches the new
+                // version start and puts this one and the data back if it fails twice. If that cannot be set up, the installer runs on its own as before.
                 if Install::current() == Install::WindowsSetup && path.extension().map_or(false, |e| e.eq_ignore_ascii_case("exe")) {
+                    match pd_filter::selfupdate::begin_setup_update(&root, &path, &version) {
+                        Ok(()) => return Ok("SETUP:".to_string()),
+                        Err(e) => pd_filter::net::log(&format!("update: no rollback for this update ({e}); running the installer directly")),
+                    }
                     let mut c = std::process::Command::new(&path);
                     c.args(updater::setup_silent_args()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
                     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(0x0000_0008); }   // DETACHED_PROCESS: it outlives Zest
@@ -99,9 +102,9 @@ impl UpdateDialog {
                 });
                 if self.busy && t > 0 { ui.add(egui::ProgressBar::new(d as f32 / t as f32).desired_width(20.0 * r)); }
                 ui.label(ui_kit::muted(match Install::current() {
-                    Install::Flatpak => "The new version is installed for your user; Zest then offers to restart. Your data stays as it is: keep a backup.",
-                    Install::WindowsSetup => "The installer runs quietly and starts Zest again when it is done. Your data stays as it is: keep a backup.",
-                    _ => "Zest swaps itself and keeps the old version for two failed starts. Your data is not rolled back: keep a backup.",
+                    Install::Flatpak => "The new version is installed for your user; Zest then offers to restart. If it fails to start twice, this version and your library come back.",
+                    Install::WindowsSetup => "The installer runs quietly and starts Zest again when it is done. If the new version fails to start twice, this version and your library come back.",
+                    _ => "Zest replaces itself and starts again when the download is done. If the new version fails to start twice, this version and your library come back.",
                 }, 0.75 * r));
             } else if ui_kit::button(ui, "CHECK AGAIN", Kind::Plain, accent, r).clicked() && !self.busy { recheck = true; }
             if !self.status.is_empty() { ui.add_space(0.3 * r); ui.label(ui_kit::muted(self.status.clone(), 0.85 * r)); }
