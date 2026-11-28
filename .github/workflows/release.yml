@@ -148,6 +148,21 @@ jobs:
           base="${GITHUB_REF_NAME%%-*}"
           awk -v h="## $base" 'index($0, "## ")==1 { on = ($0 == h || index($0, h" ")==1); next } on' src/CHANGELOG.md > notes.md
           test -s notes.md || echo "See CHANGELOG.md." > notes.md
+          # Zest is not notarized by Apple: a Mac copy downloaded in a browser is blocked and can never update itself, so Mac installs go through install.sh
+          {
+            echo
+            echo "---"
+            echo
+            echo "**macOS:** install or update with the script, not by downloading the macOS archive below in your browser (the script uses that archive itself):"
+            echo
+            echo '```'
+            if [ "${{ contains(github.ref_name, '-') }}" = true ]; then
+              echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | ZEST_VERSION=${GITHUB_REF_NAME#v} sh"
+            else
+              echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh"
+            fi
+            echo '```'
+          } >> notes.md
           cat notes.md
       - uses: softprops/action-gh-release@v2
         with:

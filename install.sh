@@ -50,9 +50,20 @@ fi
 if [ -n "${ZEST_VERSION:-}" ]; then
   TAG="v${ZEST_VERSION#v}"
 else
-  TAG="$(curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" \
-    | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  [ -n "$TAG" ] || die "could not find the latest release (GitHub may be limiting requests; try again in a few minutes)."
+  # GitHub answers 404 for "latest" while every release is a beta, 403 or 429 when it is limiting requests
+  LATEST="$(curl -sSL -w '\n%{http_code}' -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest")" \
+    || die "could not reach GitHub. Check your connection and try again."
+  CODE="$(printf '%s\n' "$LATEST" | tail -n 1)"
+  case "$CODE" in
+    200) ;;
+    404) die "there is no final release of Zest yet, only betas. To install a beta, name it, for example:
+  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | ZEST_VERSION=2026.11.1-beta.10 sh
+The betas are listed at https://github.com/$REPO/releases" ;;
+    403|429) die "GitHub is limiting requests from your connection. Try again in a few minutes." ;;
+    *) die "GitHub answered HTTP $CODE when asked for the latest release. Try again later." ;;
+  esac
+  TAG="$(printf '%s\n' "$LATEST" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  [ -n "$TAG" ] || die "GitHub's answer about the latest release had no version in it. Try again later."
 fi
 VERSION="${TAG#v}"
 ASSET="zest-$VERSION-$ASSET_SUFFIX.tar.gz"
