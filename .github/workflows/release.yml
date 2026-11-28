@@ -170,3 +170,22 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: notes.md
           files: dist/*
+      # older betas go once this release is out (as PlayDate's release.py does): a beta removes the earlier betas of its own version, a final release every
+      # beta of its version or older; a beta of a later version stays. Nothing needs them: the updater offers only the newest release, and a rollback
+      # restores from copies kept on the machine. Runs only after the release above was published, so a failed build never removes anything.
+      - name: Remove older betas
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          this="${GITHUB_REF_NAME#v}"; base="${this%%-*}"
+          gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName' | while read -r tag; do
+            [ "$tag" = "$GITHUB_REF_NAME" ] && continue
+            v="${tag#v}"; b="${v%%-*}"
+            case "$this" in
+              *-*) [ "$b" = "$base" ] || continue
+                   [ "$(printf '%s\n%s\n' "$v" "$this" | sort -V | head -n 1)" = "$v" ] || continue ;;   # only betas before this one
+              *)   [ "$(printf '%s\n%s\n' "$b" "$base" | sort -V | tail -n 1)" = "$base" ] || continue ;;   # its version or older
+            esac
+            echo "removing $tag"
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag -y || echo "could not remove $tag"
+          done
