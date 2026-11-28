@@ -84,7 +84,11 @@ mod tests {
         std::fs::write(root.join("state.json"), r#"{"a":2}"#).unwrap();
         std::fs::write(root.join("new.json"), "{}").unwrap();
         assert!(root.join("games_1.db-wal").exists());
-        std::mem::forget(c);   // as a crashed program would: no checkpoint, the -wal stays
+        // as a crashed program would leave it: the failed version's writes in a -wal next to the database. The connection is closed first and the -wal put back
+        // from a copy (on Windows an open connection locks the -wal, which the real rollback never meets: the failed program has exited by then)
+        let wal = std::fs::read(root.join("games_1.db-wal")).unwrap();
+        drop(c);
+        std::fs::write(root.join("games_1.db-wal"), &wal).unwrap();
         assert_eq!(restore(&root).unwrap(), 2);
         assert!(!root.join("games_1.db-wal").exists(), "the failed version's -wal must not be replayed");
         let c = rusqlite::Connection::open(root.join("games_1.db")).unwrap();
