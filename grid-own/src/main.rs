@@ -295,7 +295,11 @@ struct HomeState {
     update_rx: Option<mpsc::Receiver<Result<Option<pd_filter::updater::Update>, String>>>,   // the quiet daily check for a newer Zest
     update_started: bool,
     populate_pending: bool,   // add the account's new games as soon as the window is up (every start)
-    job_queue: Vec<(egui::Context, sync::Kind, Vec<i64>, String)>,   // jobs waiting for the running one to end (the fill-in of a game just added)
+    job_queue: sync::JobQueue,   // jobs waiting for the running one to end (the fill-in of a game just added, jobs continued from the last run)
+    /// The pending-jobs entry of the queued job being started (`start_job` hands it to the job instead of recording a new one).
+    next_pending: Option<u64>,
+    /// The jobs left over from the last run, read at start before this run records any; queued again (or dropped) once, shortly after start.
+    resume_left: Option<Vec<pd_filter::pending_jobs::Entry>>,
     /// The game whose install is running: when it ends with several programs in its folder and none chosen, the user is asked which one starts it.
     install_target: Option<i64>,
     /// "Ask each time": the builds a store offered for a game (filled by a worker thread), and the question on screen.
@@ -637,9 +641,12 @@ impl HomeState {
     }
     #[allow(clippy::too_many_arguments)]
     fn start_job(&mut self, ctx: &egui::Context, kind: sync::Kind, art_op: Option<sync::ArtOp>, plugin_platform: Option<String>, appids: Vec<i64>, label: &str, target: Option<i64>) {
+        // a queued job's entry in the pending-jobs file: handed to the job, or dropped with it when it cannot start (it is not continued later either)
+        let pending = self.next_pending.take();
+        let drop_pending = |hs: &Self| if let Some(id) = pending { pd_filter::pending_jobs::remove(&hs.data.db_path(), id); };
         if kind == sync::Kind::ArtEdit { if self.art_job.is_some() { self.toast("An art change is already running"); return; } }
-        else if kind == sync::Kind::Art && self.art_to_fill { if self.fill_art.is_some() { self.art_to_fill = false; return; } }
-        else if self.sync.is_some() { self.toast("A sync is already running"); return; }
+        else if kind == sync::Kind::Art && self.art_to_fill { if self.fill_art.is_some() { self.art_to_fill = false; drop_pending(self); return; } }
+        else if self.sync.is_some() { self.toast("A sync is already running"); drop_pending(self); return; }
         let p = sync::Params { kind, meta: self.opt_meta, cheevo: self.opt_cheevo, art_kinds: self.opt_art_kinds.clone(), art_source: self.opt_art_source.to_string(), sources: self.sources.clone(), plugin_platform, art_op, sgdb_key: pd_filter::account::sgdb_key(&self.data.root_dir()), art_prefs: self.data.state_json().get("art_source_prefs").cloned().unwrap_or(serde_json::Value::Null), prefer_fit: self.data.state_bool("art_prefer_fit", true), hltb_threshold: self.data.state_f64("hltb_match_threshold", 99.0) as i64, db: self.data.db_path(), root: self.data.root_dir(), steam_root: self.data.steam_root(), half_trust: self.data.state_f64("review_half_trust_count", 10.0),
             promote: self.data.state_bool("auto_complete_on_100pct", true), downgrade: self.data.state_bool("auto_downgrade_completed", true),
             art_rank: if kind == sync::Kind::Art { Some(self.art_ranker()) } else { None } };
@@ -647,7 +654,7 @@ impl HomeState {
         let mut appids = appids;
         if matches!(kind, sync::Kind::Rescrape | sync::Kind::Backfill) && appids.len() > 1 { let rank = self.art_ranker(); appids.sort_by_key(|a| rank(a)); }
         pd_filter::net::log(&format!("job start: {label} ({} game(s))", appids.len()));   // so the order the jobs ran in can be read from the log
-        match sync::start(p, appids, label, target, ctx.clone()) { Ok(j) => if kind == sync::Kind::ArtEdit { self.art_job = Some(j) } else if kind == sync::Kind::Art && std::mem::take(&mut self.art_to_fill) { self.fill_art = Some(j) } else { self.sync = Some(j) }, Err(e) => { self.art_to_fill = false; self.toast(e) } }
+        match sync::start(p, appids, label, target, pending, ctx.clone()) { Ok(j) => if kind == sync::Kind::ArtEdit { self.art_job = Some(j) } else if kind == sync::Kind::Art && std::mem::take(&mut self.art_to_fill) { self.fill_art = Some(j) } else { self.sync = Some(j) }, Err(e) => { self.art_to_fill = false; drop_pending(self); self.toast(e) } }
     }
 
     /// Asks the user's browser (the Zest Companion userscript) to do `service`'s step: the listener starts on first use and the service's page opens with its address and token.
@@ -840,7 +847,9 @@ impl HomeState {
             // covers saved before their pixel size was recorded (Cover Quality filter)
             { let (root, db) = (self.data.root_dir(), self.data.db_path());
               std::thread::spawn(move || { let n = artstore::backfill_art_dims(&db, &root); if n > 0 { pd_filter::net::log(&format!("covers: recorded the size of {n}")); } let n = artstore::backfill_art_quality(&db, &root); if n > 0 { pd_filter::net::log(&format!("covers: recorded the JPEG quality of {n}")); } }); }
-            let enabled = pd_filter::startup_sync::enabled(self.data.state_json());
+            let mut enabled = pd_filter::startup_sync::enabled(self.data.state_json());
+            // a store sync cut off by the last quit is checked and run the same way (skipped quietly when the store is no longer signed in)
+            for e in self.resume_left.iter().flatten() { if let Some(p) = e.platform.as_ref().filter(|_| e.kind == "plugin_sync") { if !enabled.contains(p) { pd_filter::net::log(&format!("resume: {} from the last run joins the start-up syncs", e.label)); enabled.push(p.clone()); } } }
             if !enabled.is_empty() {
                 let (sources, ready, ctx) = (self.sources.clone(), self.startup_ready.clone(), self.companion_ctx.clone());
                 pd_filter::net::log(&format!("startup sync: checking {}", enabled.join(", ")));
@@ -854,6 +863,34 @@ impl HomeState {
                 });
             }
         }
+        // jobs cut off by the last quit (crash, update, restart) are queued again, quietly, behind whatever is starting now. A store sync that also syncs at
+        // start is left to that; games deleted since are dropped from the lists.
+        if self.resume_left.is_some() { if let Some(ctx) = self.companion_ctx.clone() {
+            let db = self.data.db_path();
+            let left = self.resume_left.take().unwrap_or_default();
+            if !left.is_empty() {
+                let ids = |sql: &str| -> std::collections::HashSet<i64> { rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+                    .and_then(|c| c.prepare(sql).ok().and_then(|mut st| st.query_map([], |r| r.get::<_, i64>(0)).ok().map(|rows| rows.flatten().collect()))).unwrap_or_default() };
+                let exists = ids("SELECT appid FROM games");
+                let unconfirmed = ids("SELECT appid FROM games WHERE hltb_fetched = 'unconfirmed'");
+                // Steam games never filled in get details, art, ProtonDB and HLTB from the Steam sync that runs at every start: not twice
+                let steam_catch_up: std::collections::HashSet<i64> = if pd_filter::account::load_account(&self.data.root_dir()).map_or(false, |a| !a.steam_id.is_empty()) { self.data.unfetched_steam_ids().into_iter().collect() } else { Default::default() };
+                for mut e in left {
+                    // a leftover that is not continued leaves the file
+                    let Some(kind) = sync::Kind::from_resume_name(&e.kind) else { pd_filter::pending_jobs::remove(&db, e.id); continue };
+                    // store syncs went to the start-up syncs (above), which record their own entry when they start
+                    if kind == sync::Kind::PluginSync { pd_filter::pending_jobs::remove(&db, e.id); continue; }
+                    {
+                        e.appids.retain(|a| exists.contains(a) && !steam_catch_up.contains(a));
+                        // "confirm all" reports no games as it goes, so its list never shrank: only the matches still waiting are confirmed
+                        if kind == sync::Kind::HltbConfirm { e.appids.retain(|a| unconfirmed.contains(a)); }
+                        if e.appids.is_empty() { pd_filter::pending_jobs::remove(&db, e.id); continue; }
+                    }
+                    pd_filter::net::log(&format!("resume: continuing \"{}\" from the last run ({} game(s) left)", e.label, e.appids.len()));
+                    self.job_queue.push_resumed(ctx.clone(), kind, e);
+                }
+            }
+        } }
         if self.sync.is_some() {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if self.startup_ready.lock().map_or(false, |r| !r.is_empty()) && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) { pd_filter::net::log("startup sync: waiting for the job that is running"); }
@@ -904,8 +941,8 @@ impl HomeState {
             else if n != self.art_seen && self.art_seen_at.map_or(true, |t| t.elapsed() >= Duration::from_secs(2)) { self.art_seen = n; self.art_seen_at = Some(Instant::now()); self.packs_stale = true; self.covers.refresh_changed(); }
         }
         // covers of new games run beside the details being filled in: a queued cover job goes to its own slot at once, the job behind it starts in the main one
-        if self.fill_art.is_none() && self.job_queue.first().map_or(false, |j| j.1 == sync::Kind::Art) { let (ctx, kind, ids, label) = self.job_queue.remove(0); self.art_to_fill = true; self.start_job(&ctx, kind, None, None, ids, &label, None); }
-        if self.sync.is_none() && !self.job_queue.is_empty() { let (ctx, kind, ids, label) = self.job_queue.remove(0); self.start_job(&ctx, kind, None, None, ids, &label, None); }
+        if self.fill_art.is_none() && self.job_queue.first_kind() == Some(sync::Kind::Art) { if let Some(q) = self.job_queue.take_first() { self.art_to_fill = true; self.next_pending = q.pending; self.start_job(&q.ctx, q.kind, None, None, q.appids, &q.label, None); } }
+        if self.sync.is_none() { if let Some(q) = self.job_queue.take_first() { self.next_pending = q.pending; self.start_job(&q.ctx, q.kind, None, q.platform, q.appids, &q.label, None); } }
         let Some(j) = self.sync.as_mut() else { return };
         let polled = j.poll();
         let (is_art, n_done) = (j.label.starts_with("Art"), j.done + j.failed);
@@ -5238,7 +5275,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     ctx.all_styles_mut(|s| s.interaction.select_word_on_press = true);
     ctx.all_styles_mut(|s| s.spacing.scroll.fade.strength = 0.0);   // egui's gradient at the edge of every scroll area faded the buttons that sat there
     let loaded = load_sources(&root);
-    let home = match home::load(&root) { Ok(d) => { let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: Vec::new(), install_target: None, install_opts_slot: Default::default(), install_pick: None, exe_pick: None, sub_rect: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, exe_pick: None, sub_rect: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open

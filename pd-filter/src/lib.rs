@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 pub mod query;
 pub mod wine_dpapi;
 pub mod startup_sync;
+pub mod pending_jobs;
 pub mod battle_net_account;
 pub mod battle_net_local;
 pub use query::strip_search_condition as strip_search;

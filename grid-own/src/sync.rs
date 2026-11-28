@@ -15,10 +15,22 @@ pub struct SyncJob {
     pub wait: Option<(Wait, Instant)>,
     /// The game an Edit dialog asked about (reload it when the job ends).
     pub target: Option<i64>,
+    /// The job's entry in the library's pending-jobs file (`pd_filter::pending_jobs`), so a job cut off by a quit continues at the next start.
+    pending: Option<(PathBuf, u64)>,
+    progress: pd_filter::pending_jobs::Progress,
+    saved_at: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Rescrape, ProtonDb, Hltb, Backfill, Art, ArtEdit, PluginSync, PluginInstall, LauncherInstall, XboxOwned, Populate, HltbConfirm, PurchaseDates }
+
+/// The kinds that continue after a restart, by the name the pending-jobs file stores. Not continued: one-game art changes from the Edit dialog, downloads
+/// and launcher installs (large, and started by hand), the Xbox import and purchase dates (quick, account steps), and Populate (it runs at every start anyway).
+const RESUMABLE: [(Kind, &str); 7] = [(Kind::Rescrape, "rescrape"), (Kind::ProtonDb, "protondb"), (Kind::Hltb, "hltb"), (Kind::Backfill, "backfill"), (Kind::Art, "art"), (Kind::PluginSync, "plugin_sync"), (Kind::HltbConfirm, "hltb_confirm")];
+impl Kind {
+    pub fn resume_name(self) -> Option<&'static str> { RESUMABLE.iter().find(|(k, _)| *k == self).map(|(_, n)| *n) }
+    pub fn from_resume_name(n: &str) -> Option<Kind> { RESUMABLE.iter().find(|(_, m)| *m == n).map(|(k, _)| *k) }
+}
 
 /// One art operation from the Edit dialog's art tabs.
 #[derive(Clone)]
@@ -28,7 +40,8 @@ pub struct Params { pub kind: Kind, pub meta: bool, pub cheevo: bool, pub art_ki
     /// `Kind::Art`: ranks the games still waiting (what is on screen first, see `pd_filter::artfocus`); None = the order the list was given in.
     pub art_rank: Option<Arc<dyn Fn(&i64) -> u32 + Send + Sync>> }
 
-pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, ctx: egui::Context) -> Result<SyncJob, String> {
+/// `pending`: the job's entry when it was recorded already (queued, or continued from the last run); None records it here if its kind continues after a restart.
+pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pending: Option<u64>, ctx: egui::Context) -> Result<SyncJob, String> {
     if appids.is_empty() { return Err("Nothing to re-scrape".into()); }
     let acct = pd_filter::account::load_account(&p.root);
     let creds = acct.map(|a| Creds { api_key: a.api_key, steam_id: a.steam_id });
@@ -40,6 +53,10 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, ctx:
     // a batch of re-scrapes runs in two passes (core store fields, then reviews and tags), so the progress counts both
     let two_pass = p.kind == Kind::Rescrape && p.meta && appids.len() >= 4;
     let total = if two_pass { appids.len() * 2 } else { appids.len() };
+    // a store sync is one task: its entry names the store, not games
+    let listed: Vec<i64> = if p.kind == Kind::PluginSync { vec![] } else { appids.clone() };
+    let pending = p.kind.resume_name().map(|name| (p.db.clone(), pending.unwrap_or_else(|| pd_filter::pending_jobs::add(&p.db, name, label, p.plugin_platform.as_deref(), &listed))));
+    let progress = pd_filter::pending_jobs::Progress::new(&listed, if two_pass { 2 } else { 1 });
     let (c2, tx2, db) = (cancel.clone(), tx.clone(), p.db.clone());
     let (promote, downgrade, p_kind, hltb_threshold, root) = (p.promote, p.downgrade, p.kind, p.hltb_threshold, p.root.clone());
     let acct_id: Option<String> = db.file_stem().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("games_")).map(String::from);
@@ -169,7 +186,30 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, ctx:
         let _ = tx2.send(Msg::End(counts)); ctx.request_repaint();
     });
     drop(tx);
-    Ok(SyncJob { cancel, rx, label: label.into(), total, done: 0, failed: 0, wait: None, target })
+    Ok(SyncJob { cancel, rx, label: label.into(), total, done: 0, failed: 0, wait: None, target, pending, progress, saved_at: Instant::now() })
+}
+
+/// One job waiting for the running one to end.
+pub struct Queued { pub ctx: egui::Context, pub kind: Kind, pub appids: Vec<i64>, pub label: String, pub platform: Option<String>, pub pending: Option<u64> }
+
+/// Jobs waiting for the running one to end (the fill-in of games just added, jobs continued from the last run). A job whose kind continues after a restart is
+/// recorded in the pending-jobs file as it is queued, so a queue cut off by a quit is not lost; starting it hands that entry to the running job.
+pub struct JobQueue { db: PathBuf, items: Vec<Queued> }
+impl JobQueue {
+    pub fn new(db: PathBuf) -> JobQueue { JobQueue { db, items: Vec::new() } }
+    pub fn push(&mut self, (ctx, kind, appids, label): (egui::Context, Kind, Vec<i64>, String)) {
+        let pending = kind.resume_name().map(|n| pd_filter::pending_jobs::add(&self.db, n, &label, None, &appids));
+        self.items.push(Queued { ctx, kind, appids, label, platform: None, pending });
+    }
+    /// A job left over from the last run: it keeps its entry (and id) in the file.
+    pub fn push_resumed(&mut self, ctx: egui::Context, kind: Kind, e: pd_filter::pending_jobs::Entry) {
+        pd_filter::pending_jobs::put_back(&self.db, &e);
+        let appids = if kind == Kind::PluginSync { vec![0] } else { e.appids.clone() };
+        self.items.push(Queued { ctx, kind, appids, label: e.label, platform: e.platform, pending: Some(e.id) });
+    }
+    pub fn first_kind(&self) -> Option<Kind> { self.items.first().map(|q| q.kind) }
+    pub fn take_first(&mut self) -> Option<Queued> { (!self.items.is_empty()).then(|| self.items.remove(0)) }
+    pub fn is_empty(&self) -> bool { self.items.is_empty() }
 }
 
 impl SyncJob {
@@ -178,11 +218,21 @@ impl SyncJob {
     pub fn poll(&mut self) -> Option<Counts> {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Ev(Event::Done { .. }) => { self.done += 1; self.wait = None; }
-                Msg::Ev(Event::Failed { .. }) => { self.failed += 1; self.wait = None; }
+                Msg::Ev(Event::Done { appid, .. }) => { self.done += 1; self.wait = None; self.progress.finished(appid); }
+                Msg::Ev(Event::Failed { appid, .. }) => { self.failed += 1; self.wait = None; self.progress.finished(appid); }
                 Msg::Ev(Event::RateLimit(w)) => self.wait = Some((w, Instant::now())),
-                Msg::End(c) => return Some(c),
+                Msg::End(c) => {
+                    // finished or cancelled: not continued. Gave up (a rate limit that never cleared): what is left is tried again at the next start.
+                    if let Some((db, id)) = self.pending.take() {
+                        if c.aborted && !c.cancelled { pd_filter::pending_jobs::set_remaining(&db, id, self.progress.left()); } else { pd_filter::pending_jobs::remove(&db, id); }
+                    }
+                    return Some(c);
+                }
             }
+        }
+        // the games done so far, written every few seconds rather than after each one
+        if let Some((db, id)) = &self.pending {
+            if self.saved_at.elapsed() >= std::time::Duration::from_secs(3) && self.progress.take_changed() { self.saved_at = Instant::now(); pd_filter::pending_jobs::set_remaining(db, *id, self.progress.left()); }
         }
         None
     }
@@ -309,6 +359,13 @@ pub fn take_plugin_new() -> Vec<i64> { PLUGIN_NEW.lock().map(|mut g| std::mem::t
 
 fn after_import(src: &Arc<dyn pd_filter::sources::LibrarySource>, cx: &pd_filter::sources::SourceCtx, conn: &rusqlite::Connection, platform: &str, new_ids: &[i64], root: &Path, db: &Path, today: &str, cancel: &Cancel) {
     if !new_ids.is_empty() { if let Ok(mut g) = PLUGIN_NEW.lock() { g.extend_from_slice(new_ids); } }
+    // the follow-up steps for the new games are recorded first: cut off by a quit, they continue at the next start as ordinary jobs (the next sync would not treat
+    // these games as new, so nothing else would ever fill them in). Each entry goes when its step ends; a cancelled sync drops them all.
+    let record = |kind: Kind, label: &str| (!new_ids.is_empty()).then(|| pd_filter::pending_jobs::add(db, kind.resume_name().unwrap_or_default(), label, None, new_ids));
+    let enrich_id = if src.enrich_new() { record(Kind::Rescrape, "Filling in the added games") } else { None };
+    let art_id = record(Kind::Art, "Art for the added games");
+    let fill_id = record(Kind::Backfill, "Looking up the added games");
+    let done = |id: Option<u64>| if let Some(id) = id { pd_filter::pending_jobs::remove(db, id); };
     if src.enrich_new() && !new_ids.is_empty() && !cancel.is_set() {
         for (i, appid) in new_ids.iter().enumerate() {
             if cancel.is_set() { break; }
@@ -320,6 +377,7 @@ fn after_import(src: &Arc<dyn pd_filter::sources::LibrarySource>, cx: &pd_filter
         }
         pd_filter::net::set_activity("");
     }
+    done(enrich_id);
     if !new_ids.is_empty() && !cancel.is_set() {
         // each step shows its count on the status line, like the HLTB job does
         let progress = |what: &'static str, label: String| -> Arc<dyn Fn(Event) + Send + Sync> {
@@ -339,9 +397,12 @@ fn after_import(src: &Arc<dyn pd_filter::sources::LibrarySource>, cx: &pd_filter
         let has_store = src.caps().art;
         let orders: Arc<dyn Fn(i64, pd_filter::artclient::Kind) -> (Option<Vec<String>>, bool) + Send + Sync> = Arc::new(move |_, k| (grid_core::art::source_order(k.name(), has_store, None, None), k != pd_filter::artclient::Kind::Icon));
         jobs::bulk_art(db.to_path_buf(), art, orders, vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], "auto".into(), today.to_string(), new_ids.to_vec(), cancel.clone(), art_cb, None);
+        done(art_id);
         jobs::bulk_backfill(db.to_path_buf(), st2, http2, Arc::new(pd_filter::sources::Registry::builtin_with(root, db)), Arc::new(move |id| ai2(id)), today.to_string(), new_ids.to_vec(), std::time::Duration::from_millis(300), cancel.clone(), fill_cb);
         pd_filter::net::set_activity("");
     }
+    // whatever did not run (a cancelled sync) is not continued either
+    done(art_id); done(fill_id);
 }
 
 /// A store's download-and-unpack for one game: progress goes to the status line, the result to the database (installed, folder, chosen executable) and a note for the app to show.
