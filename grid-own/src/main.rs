@@ -3014,6 +3014,7 @@ impl Own {
                                 ui.label(egui::RichText::new(&s.version).size(1.05 * r).strong().color(crate::ui_kit::heading()));
                                 if !s.date.is_empty() { ui.label(ui_kit::muted(s.date.clone(), 0.8 * r)); }
                             });
+                            if !s.headline.is_empty() { ui.label(egui::RichText::new(&s.headline).size(0.9 * r).color(ui_kit::TEXT())); }
                             for (group, items) in &s.groups {
                                 ui.label(egui::RichText::new(group).size(0.9 * r).strong().color(ui_kit::accent()));
                                 for i in items { ui.label(egui::RichText::new(format!("\u{2022} {i}")).size(0.88 * r).color(ui_kit::TEXT())); }

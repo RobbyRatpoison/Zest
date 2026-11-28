@@ -87,7 +87,9 @@ impl UpdateDialog {
             ui.add_space(0.3 * r);
             if let Some(u) = &found {
                 ui.label(egui::RichText::new(format!("Zest {} is available{}", u.version, if u.prerelease { " (beta)" } else { "" })).color(ui_kit::TEXT()).strong().size(r));
-                if !u.notes.is_empty() { egui::ScrollArea::vertical().max_height(12.0 * r).auto_shrink([false, true]).show(ui, |ui| { ui.label(ui_kit::muted(u.notes.clone(), 0.8 * r)); }); }
+                // only the release's headline (the line above its changelog groups); the full notes show in What's new after the update, or on the release page
+                let headline = pd_filter::whats_new::headline(&u.notes);
+                if !headline.is_empty() { ui.label(egui::RichText::new(headline).size(0.85 * r).color(ui_kit::TEXT())); }
                 ui.add_space(0.3 * r);
                 ui.horizontal(|ui| {
                     let label = if matches!(Install::current(), Install::Flatpak | Install::WindowsSetup) || u.asset.as_ref().map_or(false, |a| a.name.ends_with(".tar.gz") || a.name.ends_with(".zip")) { "DOWNLOAD AND INSTALL" } else { "DOWNLOAD" };
