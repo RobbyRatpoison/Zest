@@ -2,7 +2,7 @@
 //! (`zest-library-manager`; PlayDate's stays separate so an installed PlayDate never picks up a Zest download): tags `v<version>`, versions like `2026.11.1` or `2026.11.1-beta.2`,
 //! a prerelease ranking below the final release of the same number. A stable install is only
 //! offered final releases; a beta install (or one that asked for betas) also the prereleases. A version an earlier update rolled back from is never offered again. The download
-//! that fits this install is chosen by its file name: the `.flatpak`, the Windows `.exe` or zip, `*-linux-<arch>.tar.gz`, `*-darwin-<arch>.tar.gz`.
+//! that fits this install is chosen by its file name: the `.flatpak`, the Windows `.exe` or zip, `*-linux-<arch>.tar.gz`, Mac `*-macos-universal.zip` (else the older `.tar.gz`).
 use crate::net::{Cancel, Http};
 use serde_json::Value;
 use std::time::Duration;
@@ -64,7 +64,9 @@ pub fn choose_asset(assets: &[Asset], kind: Install, arch: &str) -> Option<Asset
         Install::WindowsSetup => pick(&|n| n.ends_with(".exe") && n.contains("zest") && n.contains("setup")),
         Install::Linux => pick(&|n| n.ends_with(".tar.gz") && n.contains("-linux-") && n.contains(arch)),
         // the universal Zest.app (package/make-macos-app.sh) fits both processors; a per-processor build is the fallback
-        Install::Mac => pick(&|n| n.ends_with(".tar.gz") && n.contains("-macos-universal")).or_else(|| pick(&|n| n.ends_with(".tar.gz") && n.contains("-darwin-") && n.contains(arch))),
+        // releases move from tar.gz to zip: a zip is preferred, the tarball still taken from a release that has only that
+        Install::Mac => pick(&|n| n.ends_with(".zip") && n.contains("-macos-universal")).or_else(|| pick(&|n| n.ends_with(".tar.gz") && n.contains("-macos-universal")))
+            .or_else(|| pick(&|n| n.ends_with(".tar.gz") && n.contains("-darwin-") && n.contains(arch))),
     }
 }
 
@@ -152,6 +154,12 @@ mod tests {
         assert!(choose_asset(&[a("PlayDate-Setup.exe"), a("Zest-Windows-Portable.zip")], Install::WindowsSetup, "x86_64").is_none(), "never PlayDate's installer, never a zip over an installed copy");
         assert_eq!(choose_asset(&all, Install::Linux, "aarch64").unwrap().name, "zest-2026.11.1-linux-aarch64.tar.gz");
         assert_eq!(choose_asset(&all, Install::Mac, "arm64").unwrap().name, "zest-2026.11.1-darwin-arm64.tar.gz");
+        // the move from tar.gz to zip: a zip is preferred, a tarball-only release still updates, a Mac zip never goes to Windows
+        let tgz = a("zest-2026.11.2-macos-universal.tar.gz"); let zip = a("zest-2026.11.2-macos-universal.zip");
+        assert_eq!(choose_asset(&[tgz.clone(), zip.clone()], Install::Mac, "arm64").unwrap().name, zip.name);
+        assert_eq!(choose_asset(&[tgz.clone()], Install::Mac, "x86_64").unwrap().name, tgz.name);
+        assert_eq!(choose_asset(&[zip.clone()], Install::Mac, "x86_64").unwrap().name, zip.name);
+        assert!(choose_asset(&[zip.clone()], Install::Windows, "x86_64").is_none());
         assert!(choose_asset(&all, Install::Mac, "x86_64").is_none());
         let with_universal = [a("zest-2026.11.1-darwin-arm64.tar.gz"), a("zest-2026.11.1-macos-universal.tar.gz"), a("zest-2026.11.1-linux-x86_64.tar.gz")];
         assert_eq!(choose_asset(&with_universal, Install::Mac, "x86_64").unwrap().name, "zest-2026.11.1-macos-universal.tar.gz");

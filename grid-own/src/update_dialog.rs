@@ -59,7 +59,7 @@ impl UpdateDialog {
                 }
                 // a tarball or zip of the program itself: swap it in and let the supervisor start it (the download stays in Downloads if that cannot be done here)
                 let n = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if n.ends_with(".tar.gz") || (n.ends_with(".zip") && Install::current() == Install::Windows) {
+                if n.ends_with(".tar.gz") || (n.ends_with(".zip") && matches!(Install::current(), Install::Windows | Install::Mac)) {
                     return match pd_filter::selfupdate::install(&root, &path, &version) { Ok(()) => Ok("SWAPPED:".to_string()), Err(e) => Ok(format!("SWAPFAIL:{e}\n{}", path.display())) };
                 }
                 Ok(format!("FILE:{}", path.display()))

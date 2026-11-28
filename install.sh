@@ -55,16 +55,21 @@ else
   [ -n "$TAG" ] || die "could not find the latest release (GitHub may be limiting requests; try again in a few minutes)."
 fi
 VERSION="${TAG#v}"
-ASSET="zest-$VERSION-$ASSET_SUFFIX.tar.gz"
 # ZEST_DOWNLOAD_BASE is for testing the script against a local copy of a release
 BASE="${ZEST_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download/$TAG}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
+curl -fsSL -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" || die "could not download the checksums for $TAG."
+# macOS releases move from tar.gz to zip: take the zip when the release has one, else the tarball (older releases)
+ASSET="zest-$VERSION-$ASSET_SUFFIX.tar.gz"
+if [ "$OS" = Darwin ] && awk -v f="zest-$VERSION-$ASSET_SUFFIX.zip" '$2 == f || $2 == "*"f { found = 1 } END { exit !found }' "$TMP/SHA256SUMS"; then
+  ASSET="zest-$VERSION-$ASSET_SUFFIX.zip"
+fi
+
 say "Downloading Zest $VERSION..."
 curl -fL --progress-bar -o "$TMP/$ASSET" "$BASE/$ASSET" || die "download failed: $BASE/$ASSET"
-curl -fsSL -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" || die "could not download the checksums for $TAG."
 
 # check the download against the release's checksum list
 WANT="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print $1 }' "$TMP/SHA256SUMS")"
@@ -74,7 +79,10 @@ else GOT="$(shasum -a 256 "$TMP/$ASSET" | awk '{print $1}')"; fi
 [ "$WANT" = "$GOT" ] || die "the download is damaged (checksum mismatch). Nothing was installed."
 
 mkdir -p "$TMP/x"
-tar -xzf "$TMP/$ASSET" -C "$TMP/x"
+case "$ASSET" in
+  *.zip) ditto -x -k "$TMP/$ASSET" "$TMP/x" || die "could not unpack $ASSET." ;;
+  *) tar -xzf "$TMP/$ASSET" -C "$TMP/x" ;;
+esac
 
 # only this install's own program counts (a dev build or a Flatpak named zest is another copy), and only when there was one to replace
 running() {
