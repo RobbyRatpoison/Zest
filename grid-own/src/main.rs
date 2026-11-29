@@ -977,7 +977,13 @@ impl HomeState {
             self.toast(if !added.is_empty() { format!("Added {} game{}; fetching their details, reviews and covers", added.len(), if added.len() == 1 { "" } else { "s" }) } else if ids.is_empty() { "Your library is up to date".to_string() } else { format!("No new games; filling in {} that were never completed", ids.len()) });
             if let Some(ctx) = self.companion_ctx.clone() {
                 if !ids.is_empty() {
-                    for (k, l) in [(sync::Kind::Art, "Art for new games"), (sync::Kind::Rescrape, "Filling in new games"), (sync::Kind::ProtonDb, "ProtonDB for new games"), (sync::Kind::Hltb, "HLTB for new games")] { self.job_queue.push((ctx.clone(), k, ids.clone(), l.to_string())); }
+                    // after a quit these lists are rebuilt from the games never filled in: each job skips the games it already did
+                    let conn = rusqlite::Connection::open_with_flags(self.data.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
+                    for (k, l, stamp) in [(sync::Kind::Art, "Art for new games", "art_fetched"), (sync::Kind::Rescrape, "Filling in new games", ""), (sync::Kind::ProtonDb, "ProtonDB for new games", "protondb_fetched"), (sync::Kind::Hltb, "HLTB for new games", "hltb_fetched")] {
+                        let list = match &conn { Some(c) if !stamp.is_empty() => pd_filter::jobs::not_done(c, stamp, &ids), _ => ids.clone() };
+                        if list.len() < ids.len() { pd_filter::net::log(&format!("{l}: {} of {} game(s) already done, skipped", ids.len() - list.len(), ids.len())); }
+                        if !list.is_empty() { self.job_queue.push((ctx.clone(), k, list, l.to_string())); }
+                    }
                 }
             }
             return;

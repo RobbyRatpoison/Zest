@@ -355,8 +355,28 @@ pub fn bulk_art(db: std::path::PathBuf, art: Arc<crate::artclient::Art>, orders:
     run_pool(queue, PoolCfg { name: "bulk_art", workers: 3, gap: Duration::from_millis(800), policy }, cancel, process, Arc::new(|a| *a), on_event)
 }
 
+/// The games of `appids` a "new games" job has not done yet, in the given order: its stamp column (`art_fetched`, `protondb_fetched`, `hltb_fetched`) is
+/// empty. A restart rebuilds these jobs from the games never filled in; without this every cover, rating and match done before the quit was fetched again.
+pub fn not_done(conn: &Connection, stamp: &str, appids: &[i64]) -> Vec<i64> {
+    if !matches!(stamp, "art_fetched" | "protondb_fetched" | "hltb_fetched") { return appids.to_vec(); }
+    let todo: std::collections::HashSet<i64> = match conn.prepare(&format!("SELECT appid FROM games WHERE {stamp} IS NULL OR {stamp} IN ('', '0')")) {
+        Ok(mut st) => st.query_map([], |r| r.get::<_, i64>(0)).map(|r| r.flatten().collect()).unwrap_or_default(),
+        Err(_) => return appids.to_vec(),
+    };
+    appids.iter().copied().filter(|a| todo.contains(a)).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test] fn a_restarted_new_games_job_skips_what_it_already_did() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE games (appid INTEGER PRIMARY KEY, art_fetched TEXT, protondb_fetched TEXT, hltb_fetched TEXT);
+            INSERT INTO games VALUES (1, '2026-11-28', NULL, 'no_match'), (2, NULL, '0', 'unconfirmed'), (3, '', '2026-11-28', NULL), (4, '0', NULL, '');").unwrap();
+        assert_eq!(not_done(&c, "art_fetched", &[4, 3, 2, 1]), vec![4, 3, 2], "order kept, done ones dropped");
+        assert_eq!(not_done(&c, "protondb_fetched", &[1, 2, 3, 4]), vec![1, 2, 4]);
+        assert_eq!(not_done(&c, "hltb_fetched", &[1, 2, 3, 4]), vec![3, 4], "a 'no match' or an unconfirmed match was done");
+        assert_eq!(not_done(&c, "meta_fetched", &[1, 2]), vec![1, 2], "an unknown column filters nothing");
+    }
     use super::*;
     use crate::net::{Http, NetError, Response};
 
