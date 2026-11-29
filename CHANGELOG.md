@@ -44,3 +44,7 @@ Welcome to Zest!
 ### Gamepad
 - Most controllers work without setup on every system.
 - Zest ignores the controller while you are in a game.
+
+### Other
+- Pick 6's Smart mode minimum review score is now a Tuning slider.
+- Tutorial search understands other words for the same thing.
