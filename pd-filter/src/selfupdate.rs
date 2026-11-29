@@ -18,11 +18,19 @@ use std::time::{Duration, Instant};
 pub const ATTEMPTS: usize = 2;
 pub const HANG_LIMIT: Duration = Duration::from_secs(180);
 
-/// `<stem>-<tag><ext>` beside `exe`: `zest` -> `zest-old`, `Zest.exe` -> `Zest-old.exe`.
+/// `<stem>-<tag><ext>` beside `exe`: `zest` -> `zest-old`, `Zest.exe` -> `Zest-old.exe`. In a macOS app the copies go in `.<App>.app-update` beside the
+/// app instead: the app is re-signed while they exist, and a file inside it that is deleted later leaves its seal broken ("a sealed resource is missing").
 pub fn sibling(exe: &Path, tag: &str) -> PathBuf {
     let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "zest".into());
     let ext = exe.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    exe.with_file_name(format!("{stem}-{tag}{ext}"))
+    let name = format!("{stem}-{tag}{ext}");
+    if let Some(dir) = bundle_keep_dir(exe) { let _ = std::fs::create_dir_all(&dir); return dir.join(name); }
+    exe.with_file_name(name)
+}
+/// Where a macOS app's update copies are kept (see `sibling`); None outside an app.
+fn bundle_keep_dir(exe: &Path) -> Option<PathBuf> {
+    let app = app_bundle_of(exe)?;
+    Some(app.parent()?.join(format!(".{}-update", app.file_name()?.to_string_lossy())))
 }
 fn marker(root: &Path) -> PathBuf { root.join(".rollback/pending.json") }
 fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
@@ -32,6 +40,7 @@ fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 pub fn cleanup(root: &Path, exe: &Path) {
     if marker(root).exists() { return; }
     for t in ["old", "replaced", "failed"] { let _ = std::fs::remove_file(sibling(exe, t)); let _ = std::fs::remove_file(sibling(&helper_beside(exe), t)); }
+    if let Some(d) = bundle_keep_dir(exe) { let _ = std::fs::remove_dir(d); }   // only once empty
     for d in ["code", "stage"] { let _ = std::fs::remove_dir_all(root.join(".rollback").join(d)); }
 }
 fn log(root: &Path, msg: &str) { crate::rollback_marker::log(root, msg); }
@@ -305,6 +314,16 @@ mod tests {
     }
     #[test] fn names_go_before_the_extension() {
         assert_eq!(sibling(Path::new("/a/zest"), "old"), Path::new("/a/zest-old")); assert_eq!(sibling(Path::new("C:/z/Zest.exe"), "new"), Path::new("C:/z/Zest-new.exe"));
+    }
+    #[test] fn a_mac_app_keeps_its_update_copies_outside_the_app() {
+        // inside Zest.app they would be sealed by the re-sign, then deleted, leaving the signature broken
+        let d = tmp("bundle"); let exe = d.join("Zest.app/Contents/MacOS/Zest");
+        let keep = d.join(".Zest.app-update");
+        assert_eq!(sibling(&exe, "old"), keep.join("Zest-old"));
+        assert_eq!(sibling(&helper_beside(&exe), "old").parent(), Some(keep.as_path()), "the sign-in helper's copy too");
+        assert!(keep.is_dir());
+        let root = d.join("root"); std::fs::create_dir_all(&root).unwrap();
+        cleanup(&root, &exe); assert!(!keep.exists(), "an empty keep folder goes with the leftovers");
     }
     #[test] fn a_new_program_that_fails_twice_is_replaced_by_the_old_one_and_never_offered_again() {
         let d = tmp("fail"); let root = d.join("root");
