@@ -3074,15 +3074,19 @@ impl Own {
                 if out.closed { hs.data.save_pref("whats_new_seen", serde_json::json!(pd_filter::updater::VERSION)); None } else { Some(Modal::WhatsNew { sections }) }
             }
             Modal::RolledBack(n) => {
-                let out = ui_kit::modal(&ctx, "rolled_back", "The update did not start", 30.0, |ui, r| {
+                let mut ok = false;
+                let out = ui_kit::modal_footer(&ctx, "rolled_back", "The update did not start", 30.0, |ui, r| {
                     let back = if n.back_to.is_empty() { "the version you had".to_string() } else { format!("Zest {}", n.back_to) };
                     ui.label(egui::RichText::new(format!("Zest {} failed to start twice, so Zest went back to {back}.", n.failed)).size(0.95 * r).color(ui_kit::TEXT()));
                     ui.add_space(0.4 * r);
                     ui.label(ui_kit::muted(if n.data_restored { "Your library and settings were put back as they were before the update." } else { "Your library and settings were not copied before the update, so they are as the new version left them." }, 0.85 * r));
                     ui.add_space(0.4 * r);
                     ui.label(ui_kit::muted(format!("Zest will not offer {} again. Send Log (Settings > Support) tells the developer what went wrong.", n.failed), 0.85 * r));
+                }, |ui, r| {
+                    // a button to land on: with only the header's cross, the footer strip was empty and a gamepad had nothing to press
+                    if ui_kit::nav_button(ui, "OK", ui.available_width(), r, None).clicked() { ok = true; }
                 });
-                if out.closed { None } else { Some(Modal::RolledBack(n)) }
+                if out.closed || ok { None } else { Some(Modal::RolledBack(n)) }
             }
             Modal::Placeholder(title) => {
                 let out = ui_kit::modal(&ctx, "placeholder", title, 28.0, |ui, r| {
