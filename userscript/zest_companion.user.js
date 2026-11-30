@@ -12,8 +12,8 @@
 // @grant        GM_deleteValue
 // @connect      127.0.0.1
 // @connect      localhost
-// @updateURL    https://github.com/RobbyRatpoison/zest-library-manager/raw/main/userscript/zest_companion.user.js
-// @downloadURL  https://github.com/RobbyRatpoison/zest-library-manager/raw/main/userscript/zest_companion.user.js
+// @updateURL    https://github.com/RobbyRatpoison/Zest/raw/main/userscript/zest_companion.user.js
+// @downloadURL  https://github.com/RobbyRatpoison/Zest/raw/main/userscript/zest_companion.user.js
 // @license      MIT
 // ==/UserScript==
 

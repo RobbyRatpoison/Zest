@@ -43,7 +43,7 @@ pub fn platform_of(service: &str) -> Option<&'static str> {
 
 /// Where the userscript is installed from: GitHub serves the raw file, and Tampermonkey (or Violentmonkey) shows its install page for any address ending in `.user.js`.
 /// The script's own `@updateURL` points here too, so an installed copy updates itself.
-pub const INSTALL_URL: &str = "https://github.com/RobbyRatpoison/zest-library-manager/raw/main/userscript/zest_companion.user.js";
+pub const INSTALL_URL: &str = "https://github.com/RobbyRatpoison/Zest/raw/main/userscript/zest_companion.user.js";
 
 /// The services the userscript knows, with the page Zest opens for each. Only what the in-app sign-in window cannot do: PlayStation (Sony refuses an
 /// embedded login, so the NPSSO is read in the user's browser) and SteamGifts (Cloudflare blocks programs). Every other store signs in through the window.

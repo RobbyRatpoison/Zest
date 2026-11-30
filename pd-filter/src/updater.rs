@@ -1,5 +1,5 @@
 //! Looking for a newer Zest (PlayDate's `updater.py`, the check and the choice of download; not the in-place install). Zest's releases are in its own GitHub repository
-//! (`zest-library-manager`; PlayDate's stays separate so an installed PlayDate never picks up a Zest download): tags `v<version>`, versions like `2026.11.1` or `2026.11.1-beta.2`,
+//! (`Zest`, renamed from `zest-library-manager`; PlayDate's stays separate so an installed PlayDate never picks up a Zest download): tags `v<version>`, versions like `2026.11.1` or `2026.11.1-beta.2`,
 //! a prerelease ranking below the final release of the same number. A stable install is only
 //! offered final releases; a beta install (or one that asked for betas) also the prereleases. A version an earlier update rolled back from is never offered again. The download
 //! that fits this install is chosen by its file name: the `.flatpak`, the Windows `.exe` or zip, `*-linux-<arch>.tar.gz`, `*-darwin-<arch>.tar.gz`.
@@ -10,7 +10,7 @@ use std::time::Duration;
 /// This build's version. CI stamps it from the tag (`ZEST_BUILD_VERSION`); a local build says it is a beta of the first native release.
 pub const VERSION: &str = match option_env!("ZEST_BUILD_VERSION") { Some(v) => v, None => "2026.11.1-dev" };
 /// The repositories the check asks, first answer wins.
-pub const REPOS: &[&str] = &["RobbyRatpoison/zest-library-manager"];
+pub const REPOS: &[&str] = &["RobbyRatpoison/Zest", "RobbyRatpoison/zest-library-manager"];   // the old name redirects; kept as a fallback
 pub const TAG_PREFIX: &str = "v";
 
 /// `_parse_build_version`: the numbers and the prerelease number (None = a final release; `-beta` with no number is 0). Unreadable numbers are 0.0.0.

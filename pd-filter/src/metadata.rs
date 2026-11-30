@@ -16,7 +16,7 @@ const SIM_CONFIRMED: f64 = 0.90;
 const SIM_MAYBE: f64 = 0.72;
 const SIM_EDITION_BASE: f64 = 0.85;
 const MAX_SEARCH_TRIES: usize = 4;
-const UA: &str = concat!("Zest/", env!("CARGO_PKG_VERSION"), " (game library manager; https://github.com/RobbyRatpoison/zest-library-manager)");
+const UA: &str = concat!("Zest/", env!("CARGO_PKG_VERSION"), " (game library manager; https://github.com/RobbyRatpoison/Zest)");
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex { cell.get_or_init(|| Regex::new(pat).unwrap()) }
 

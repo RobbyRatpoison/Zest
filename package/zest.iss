@@ -17,7 +17,7 @@
 #endif
 #define AppName      "Zest"
 #define AppPublisher "Zest"
-#define AppURL       "https://github.com/RobbyRatpoison/zest-library-manager"
+#define AppURL       "https://github.com/RobbyRatpoison/Zest"
 #define AppExeName   "Zest.exe"
 
 [Setup]

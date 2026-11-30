@@ -1,13 +1,13 @@
 #!/bin/sh
 # Installs or updates Zest on Linux and macOS from the latest GitHub release. Run it again to update.
-#   curl -fsSL https://raw.githubusercontent.com/RobbyRatpoison/zest-library-manager/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/RobbyRatpoison/Zest/main/install.sh | sh
 # Linux: the program goes to ~/.local/share/zest/app, with a menu entry, an icon and ~/.local/bin/zest.
 # macOS: Zest.app goes to ~/Applications.
 # Your library is never touched by this script (Linux: ~/.local/share/zest; macOS: ~/Library/Application Support/Zest).
 # Options (environment): ZEST_VERSION=2026.11.1 installs that version instead of the latest; ZEST_UNINSTALL=1 removes the program (not your library).
 set -eu
 
-REPO="RobbyRatpoison/zest-library-manager"
+REPO="RobbyRatpoison/Zest"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'Zest install: %s\n' "$*" >&2; exit 1; }

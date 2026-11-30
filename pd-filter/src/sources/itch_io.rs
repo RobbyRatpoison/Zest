@@ -24,7 +24,7 @@ const REJECTED: &str = "API key rejected \u{2014} please reconnect";
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex { cell.get_or_init(|| Regex::new(pat).unwrap()) }
 fn pause(ms: u64) { if !cfg!(test) { std::thread::sleep(Duration::from_millis(ms)); } }
-fn ua() -> String { format!("Zest/{} (+https://github.com/RobbyRatpoison/zest-library-manager)", env!("CARGO_PKG_VERSION")) }
+fn ua() -> String { format!("Zest/{} (+https://github.com/RobbyRatpoison/Zest)", env!("CARGO_PKG_VERSION")) }
 /// Python's `str(x)` for a JSON id.
 fn id_str(v: Option<&Value>) -> String { match v { Some(Value::String(s)) => s.clone(), Some(Value::Number(n)) => n.to_string(), _ => String::new() } }
 fn text<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(|x| x.as_str()).unwrap_or("") }

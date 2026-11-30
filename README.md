@@ -25,11 +25,11 @@ Zest is the successor to [PlayDate](https://github.com/RobbyRatpoison/PlayDate-L
 
 ### Windows
 
-Download **Zest-Setup.exe** from the [latest release](https://github.com/RobbyRatpoison/zest-library-manager/releases/latest) and run it. Prefer portable? Download **Zest-Windows-Portable.zip**, extract it anywhere and run `Zest.exe`.
+Download **Zest-Setup.exe** from the [latest release](https://github.com/RobbyRatpoison/Zest/releases/latest) and run it. Prefer portable? Download **Zest-Windows-Portable.zip**, extract it anywhere and run `Zest.exe`.
 
 ### Linux
 
-**Flatpak (recommended):** download **Zest-\<version\>-Linux.flatpak** from the [latest release](https://github.com/RobbyRatpoison/zest-library-manager/releases/latest) and install it:
+**Flatpak (recommended):** download **Zest-\<version\>-Linux.flatpak** from the [latest release](https://github.com/RobbyRatpoison/Zest/releases/latest) and install it:
 
 ```bash
 flatpak install --user Zest-<version>-Linux.flatpak
@@ -38,7 +38,7 @@ flatpak install --user Zest-<version>-Linux.flatpak
 **Install script:** installs Zest to `~/.local/share/zest` with a menu entry. Run it again to update.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RobbyRatpoison/zest-library-manager/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/RobbyRatpoison/Zest/main/install.sh | sh
 ```
 
 ### macOS
@@ -48,7 +48,7 @@ The same install script puts `Zest.app` in `~/Applications` (Intel and Apple Sil
 Use the script rather than downloading the archive in your browser: macOS blocks apps downloaded that way unless they are notarized by Apple, and Zest is not.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RobbyRatpoison/zest-library-manager/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/RobbyRatpoison/Zest/main/install.sh | sh
 ```
 
 ---
