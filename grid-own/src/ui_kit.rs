@@ -143,6 +143,8 @@ pub struct ModalOut<R> { pub closed: bool, pub inner: Option<R> }
 /// and a close cross, a body, and an optional footer row. The scrim takes every click, Esc or a click outside the dialog closes it.
 /// `width` is in rem. Returns whether it was closed this frame plus whatever the body returned.
 pub fn modal<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32, body: impl FnOnce(&mut Ui, f32) -> R) -> ModalOut<R> {
+    // no footer: an empty one drew a rule over a blank strip at the bottom of every dialog without buttons there
+    NO_FOOTER.store(true, std::sync::atomic::Ordering::Relaxed);
     modal_footer(ctx, id, title, width_rem, body, |_, _| {})
 }
 
@@ -203,6 +205,9 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
                 // body
                 egui::Frame::new().inner_margin(egui::Margin::symmetric((1.9 * r) as i8, (1.25 * r) as i8)).show(ui, |ui| {
                     ui.set_width(width - 3.8 * r);
+                    // a dialog's text can be selected and copied. Not on the page itself (cards, top bar). Selectable labels never take keyboard / pad focus, so the pad still moves
+                    // between controls only; a label used as a button says .selectable(false) so it keeps its pointer and a drag on it does not select.
+                    ui.style_mut().interaction.selectable_labels = true;
                     inner = Some(fit_scroll(ui, egui::Id::new((id, "fit", title)), (screen.height() - 14.0 * r).max(15.0 * r), |ui| body(ui, r)));
                 });
                 if !no_footer {

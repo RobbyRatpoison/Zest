@@ -256,7 +256,7 @@ pub fn show(ui: &mut Ui, ps: &mut PickState, data: &mut HomeData, t: &Theme, hov
             ui.add_space(0.5 * rem);
             egui::Frame::new().fill(Color32::from_black_alpha(51)).stroke(Stroke::new(1.0_f32, EDGE())).corner_radius((0.5 * rem) as u8).inner_margin(egui::Margin::symmetric(rem as i8, (0.4 * rem) as i8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let head = ui.add(egui::Label::new(RichText::new(format!("WEIGHTS  {}", if ps.weights_open { "\u{25BE}" } else { "\u{25B8}" })).size(0.78 * rem).strong().color(MUTED())).sense(Sense::click()));
+                let head = ui.add(egui::Label::new(RichText::new(format!("WEIGHTS  {}", if ps.weights_open { "\u{25BE}" } else { "\u{25B8}" })).size(0.78 * rem).strong().color(MUTED())).selectable(false).sense(Sense::click()));
                 ps.pad_items.push(head.rect);
                 if head.clicked() { ps.weights_open = !ps.weights_open; }
                 if ps.weights_open {
@@ -299,7 +299,7 @@ pub fn show(ui: &mut Ui, ps: &mut PickState, data: &mut HomeData, t: &Theme, hov
             let tg = toggle_switch(ui, &mut ps.use_filtered, "Use currently filtered games only", accent, rem); ps.pad_items.push(tg.rect);
             if before != ps.use_filtered { ps.refresh_counts(data); }
             let label = if !ps.filter_name.is_empty() { format!("{} \u{2192}", ps.filter_name) } else if ps.has_filters { "Active filter \u{2192}".into() } else { "No filter \u{2192}".into() };
-            let link = ui.add(egui::Label::new(RichText::new(label).size(0.75 * rem).color(if ps.has_filters { accent } else { MUTED() })).sense(Sense::click()));
+            let link = ui.add(egui::Label::new(RichText::new(label).size(0.75 * rem).color(if ps.has_filters { accent } else { MUTED() })).selectable(false).sense(Sense::click()));
             ps.pad_items.push(link.rect);
             if link.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if link.clicked() { ps.want_filters = true; }

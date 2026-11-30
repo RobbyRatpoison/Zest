@@ -220,7 +220,7 @@ impl FilterDialog {
                 let tw = ui.painter().layout_no_wrap("Library Filters".into(), crate::theme::bold(1.28 * r), Color32::WHITE).size().x;
                 let area = ui.max_rect();
                 let link_rect = egui::Rect::from_min_size(egui::Pos2::new(area.min.x + tw + 1.2 * r, area.center().y - 0.7 * r), Vec2::new(14.0 * r, 1.4 * r));
-                let link = ui.put(link_rect, egui::Label::new(RichText::new("PAGYWOSG Filter Builder \u{2192}").size(0.78 * r).color(accent)).sense(Sense::click()));
+                let link = ui.put(link_rect, egui::Label::new(RichText::new("PAGYWOSG Filter Builder \u{2192}").size(0.78 * r).color(accent)).selectable(false).sense(Sense::click()));
                 if link.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 if link.clicked() { cell.borrow_mut().want_pag = true; }
             },
@@ -268,7 +268,7 @@ impl FilterDialog {
                 });
                 // SQL preview
                 ui.add_space(0.2 * r);
-                let head = ui.add(egui::Label::new(RichText::new(format!("{} Show SQL Preview", if me.show_sql { "\u{25BE}" } else { "\u{25B8}" })).size(0.78 * r).color(MUTED())).sense(Sense::click()));
+                let head = ui.add(egui::Label::new(RichText::new(format!("{} Show SQL Preview", if me.show_sql { "\u{25BE}" } else { "\u{25B8}" })).size(0.78 * r).color(MUTED())).selectable(false).sense(Sense::click()));
                 if head.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 if head.clicked() { me.show_sql = !me.show_sql; }
                 if me.show_sql {
@@ -408,7 +408,7 @@ impl FilterDialog {
             let mut counter = 0u64;
             if self.group_ui(ui, &mut g, 0, w, r, accent, &mut counter) { *touched = true; }
             ui.add_space(0.5 * r);
-            let head = ui.add(egui::Label::new(RichText::new(format!("\u{2328} Custom SQL WHERE Clause {}", if self.sql_open { "\u{25BE}" } else { "\u{25B8}" })).size(0.82 * r).color(if self.custom_sql.trim().is_empty() { MUTED() } else { accent })).sense(Sense::click()));
+            let head = ui.add(egui::Label::new(RichText::new(format!("\u{2328} Custom SQL WHERE Clause {}", if self.sql_open { "\u{25BE}" } else { "\u{25B8}" })).size(0.82 * r).color(if self.custom_sql.trim().is_empty() { MUTED() } else { accent })).selectable(false).sense(Sense::click()));
             if head.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if head.clicked() { self.sql_open = !self.sql_open; }
             if self.sql_open {
@@ -436,7 +436,7 @@ impl FilterDialog {
     /// A node the builder has no row for. A PAGYWOSG filter is editable here (completion statuses, the SteamGifts group, tags, conditions and categories of the event);
     /// a plain list of games is only counted. Returns (changed, remove).
     fn opaque_ui(ui: &mut Ui, v: &mut Value, r: f32, accent: Color32) -> (bool, bool) {
-        let x_btn = |ui: &mut Ui| ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.0 * r).color(Color32::from_rgb(0xe0, 0x50, 0x50))).sense(Sense::click())).clicked();
+        let x_btn = |ui: &mut Ui| ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.0 * r).color(Color32::from_rgb(0xe0, 0x50, 0x50))).selectable(false).sense(Sense::click())).clicked();
         let (mut changed, mut remove) = (false, false);
         if v.get("type").and_then(|t| t.as_str()) == Some("pag_filter") {
             let mut s = pd_filter::pagywosg_filter::Spec::from_json(&v["spec"]);
@@ -531,7 +531,7 @@ impl FilterDialog {
                         ui.horizontal_top(|ui| {
                             ui.label(RichText::new("SQL").size(0.75 * r).color(Color32::from_rgb(0x66, 0x66, 0x66)));
                             if ui.add(egui::TextEdit::singleline(e).desired_width(inner - 5.0 * r).font(egui::FontId::monospace(0.85 * r)).hint_text("SQL expression, e.g. playtime_forever > 60")).changed() { changed = true; }
-                            let x = ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.1 * r).color(Color32::from_rgb(0xe0, 0x50, 0x50))).sense(Sense::click()));
+                            let x = ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.1 * r).color(Color32::from_rgb(0xe0, 0x50, 0x50))).selectable(false).sense(Sense::click()));
                             if x.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             if x.clicked() { remove = Some(k); }
                         });
@@ -539,7 +539,7 @@ impl FilterDialog {
                     m::Node::Group(sub) => {
                         let mut sub_taken = std::mem::take(sub);
                         ui.horizontal(|ui| {
-                            let u = ui.add(egui::Label::new(RichText::new("\u{2715} Ungroup").size(0.75 * r).color(MUTED())).sense(Sense::click()));
+                            let u = ui.add(egui::Label::new(RichText::new("\u{2715} Ungroup").size(0.75 * r).color(MUTED())).selectable(false).sense(Sense::click()));
                             if u.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             if u.clicked() { ungroup = Some(k); }
                         });
@@ -643,7 +643,7 @@ ui.horizontal_top(|ui| {
                                 };
                                 if Self::input(ui, &mut self.rows[i].text, vw, r, hint).changed() { if numeric { self.rows[i].text.retain(|c| c.is_ascii_digit() || c == '.'); } changed = true; }
                             }
-                            let x = ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.1 * r).color(Color32::from_rgb(0xe0, 0x50, 0x50))).sense(Sense::click()));
+                            let x = ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.1 * r).color(Color32::from_rgb(0xe0, 0x50, 0x50))).selectable(false).sense(Sense::click()));
                             if x.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             if x.clicked() { remove = true; }
                         });

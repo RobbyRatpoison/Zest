@@ -3063,10 +3063,10 @@ impl Own {
                                 ui.label(egui::RichText::new(&s.version).size(1.05 * r).strong().color(crate::ui_kit::heading()));
                                 if !s.date.is_empty() { ui.label(ui_kit::muted(s.date.clone(), 0.8 * r)); }
                             });
-                            if !s.headline.is_empty() { ui.label(egui::RichText::new(&s.headline).size(0.9 * r).color(ui_kit::TEXT())); }
+                            if !s.headline.is_empty() { ui.add(egui::Label::new(egui::RichText::new(&s.headline).size(0.9 * r).color(ui_kit::TEXT())).selectable(true)); }   // What's new can be selected and copied, like the tutorial
                             for (group, items) in &s.groups {
                                 ui.label(egui::RichText::new(group).size(0.9 * r).strong().color(ui_kit::accent()));
-                                for i in items { ui.label(egui::RichText::new(format!("\u{2022} {i}")).size(0.88 * r).color(ui_kit::TEXT())); }
+                                for i in items { ui.add(egui::Label::new(egui::RichText::new(format!("\u{2022} {i}")).size(0.88 * r).color(ui_kit::TEXT())).selectable(true)); }
                             }
                         }
                     });
@@ -3307,7 +3307,7 @@ impl Own {
                         let cancel_look = *job && ui.ctx().data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
                         let ink = if cancel_look { danger } else if *job { col(t.accent) } else { col(t.text_secondary) };
                         let shown = if cancel_look { format!("CANCEL: {text}") } else { text.clone() };
-                        let l = ui.add(egui::Label::new(RichText::new(shown).size(btn_font * 1.05).color(ink)).truncate().sense(egui::Sense::click()));
+                        let l = ui.add(egui::Label::new(RichText::new(shown).size(btn_font * 1.05).color(ink)).truncate().selectable(false).sense(egui::Sense::click()));
                         ui.ctx().data_mut(|d| d.insert_temp(hover_id, l.hovered()));
                         if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); if *job != cancel_look { ui.ctx().request_repaint(); } }
                         if l.clone().on_hover_text(tip).clicked() { status_clicked = true; }
@@ -3565,6 +3565,13 @@ impl Own {
                         "release" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
                             raw.events.push(egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
                         },
+                        // a drag: `press x,y` (no automatic release), `move x,y` as often as needed, then `release x,y`
+                        "press" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
+                            let pos = egui::pos2(x, y);
+                            raw.events.push(egui::Event::PointerMoved(pos));
+                            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                        },
+                        "move" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) { raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y))); },
                         "type" => raw.events.push(egui::Event::Text(rest.to_string())),
                         "key" => if let Some(k) = egui::Key::from_name(rest) { for pressed in [true, false] { raw.events.push(egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers: Default::default() }); } },
                         _ => {}
@@ -4351,8 +4358,8 @@ impl Own {
         }
         hs.hover.retain(|_, t| *t > 0.0);
         if hovered.is_some() { self.ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
-        // text in labels is not selectable: a selectable label is a target for the pad's arrow-key focus search (only Tab skips it), so Down from a settings tab landed on the heading
-        // under it and the focus was lost there
+        // text on the page itself is not selectable (cards, top bar). Dialogs turn it on for their body (ui_kit::modal_full); egui's selectable labels never take focus, so the
+        // pad's Up / Down still only visits controls (checked in Settings, the tutorial and Account, 2026-11-29)
         if self.ctx.global_style().interaction.selectable_labels { self.ctx.global_style_mut(|s| s.interaction.selectable_labels = false); }
         let ctx = self.ctx.clone();
         let theme = self.theme.clone();

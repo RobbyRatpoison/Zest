@@ -130,7 +130,7 @@ impl HltbDialog {
             egui::ScrollArea::vertical().max_height(f32::INFINITY).auto_shrink([false, true]).show_rows(ui, rh, lines.len(), |ui, range| {
                 for k in range {
                     match &lines[k] {
-                        L::Head(i, t) => { let arrow = if self.open[*i] { "\u{25BE}" } else { "\u{25B8}" }; if ui.add(egui::Label::new(egui::RichText::new(format!("{arrow} {t}")).strong().color(crate::ui_kit::heading()).size(0.9 * r)).sense(egui::Sense::click())).clicked() { self.open[*i] = !self.open[*i]; } }
+                        L::Head(i, t) => { let arrow = if self.open[*i] { "\u{25BE}" } else { "\u{25B8}" }; if ui.add(egui::Label::new(egui::RichText::new(format!("{arrow} {t}")).strong().color(crate::ui_kit::heading()).size(0.9 * r)).selectable(false).sense(egui::Sense::click())).clicked() { self.open[*i] = !self.open[*i]; } }
                         L::Row(i) => { let m = &self.ov.matches[*i]; ui.horizontal(|ui| {
                             ui.set_height(rh);
                             ui.label(egui::RichText::new(&m.name).color(ui_kit::TEXT()).size(0.88 * r));

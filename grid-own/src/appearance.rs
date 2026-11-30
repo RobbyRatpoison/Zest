@@ -120,7 +120,7 @@ impl Appearance {
                         group = grp;
                         ui.add_space(if group == "Backgrounds" { 0.0 } else { 0.6 * r });
                         if group == "Advanced" {
-                            let h = ui.add(egui::Label::new(egui::RichText::new(format!("{} ADVANCED", if self.adv_open { "\u{25BE}" } else { "\u{25B8}" })).size(0.7 * r).color(ui_kit::MUTED())).sense(egui::Sense::click()));
+                            let h = ui.add(egui::Label::new(egui::RichText::new(format!("{} ADVANCED", if self.adv_open { "\u{25BE}" } else { "\u{25B8}" })).size(0.7 * r).color(ui_kit::MUTED())).selectable(false).sense(egui::Sense::click()));
                             if h.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             if h.clicked() { self.adv_open = !self.adv_open; }
                         } else {
@@ -157,7 +157,7 @@ impl Appearance {
                         }
                         let dim = raw.eq_ignore_ascii_case(&applied);
                         if raw.is_empty() { ui.label(egui::RichText::new("auto").size(0.62 * r).color(ui_kit::MUTED())); }
-                        let reset = ui.add(egui::Label::new(egui::RichText::new("\u{21BA}").size(0.95 * r).color(if dim { ui_kit::MUTED().gamma_multiply(0.35) } else { ui_kit::TEXT() })).sense(egui::Sense::click()));
+                        let reset = ui.add(egui::Label::new(egui::RichText::new("\u{21BA}").size(0.95 * r).color(if dim { ui_kit::MUTED().gamma_multiply(0.35) } else { ui_kit::TEXT() })).selectable(false).sense(egui::Sense::click()));
                         if reset.clicked() && !dim { new_hex = Some(applied.clone()); self.hex_buf.remove(*key); }
                     });
                     if let Some(h) = new_hex { self.set(key, h); changed = true; }

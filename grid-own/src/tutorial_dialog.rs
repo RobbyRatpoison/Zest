@@ -138,13 +138,14 @@ impl TutorialDialog {
     /// `ZEST_TUT_AT=<section>,<step>` opens at a step (for screenshots).
     pub fn new() -> Self { let at = std::env::var("ZEST_TUT_AT").ok().and_then(|v| { let (a, b) = v.split_once(',')?; let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?); SECTIONS.get(a)?.steps.get(b)?; Some((a, b)) }); TutorialDialog { at, query: String::new(), jump: None } }
 
+    /// The step's words can be selected and copied (every dialog's text can: ui_kit::modal_full; said here too so the tutorial keeps it if that changes).
     fn paragraph(&mut self, ui: &mut Ui, line: &str, r: f32, open: &mut Option<&'static str>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             for p in pieces(line) {
                 match p {
-                    Piece::Text(t) => { ui.label(RichText::new(t).size(0.92 * r).color(ui_kit::TEXT())); }
-                    Piece::Bold(t) => { ui.label(RichText::new(t).size(0.92 * r).strong().color(crate::ui_kit::heading())); }
+                    Piece::Text(t) => { ui.add(egui::Label::new(RichText::new(t).size(0.92 * r).color(ui_kit::TEXT())).selectable(true)); }
+                    Piece::Bold(t) => { ui.add(egui::Label::new(RichText::new(t).size(0.92 * r).strong().color(crate::ui_kit::heading())).selectable(true)); }
                     Piece::Open(k, label) => { if ui.link(RichText::new(label).size(0.92 * r)).clicked() { *open = OPEN_KEYS.iter().copied().find(|x| *x == k); } }
                     Piece::Go(t, label) => { if ui.link(RichText::new(label).size(0.92 * r)).clicked() { let (sec, step) = t.split_once(':').map_or((t.as_str(), None), |(a, b)| (a, Some(b))); self.jump = find_step(sec, step); } }
                 }
@@ -167,7 +168,7 @@ impl TutorialDialog {
                         if self.query.trim().is_empty() {
                             for (i, sec) in SECTIONS.iter().enumerate() {
                                 ui.horizontal(|ui| {
-                                    let rs = ui.add(egui::Label::new(RichText::new(sec.title).size(1.0 * r).strong().color(crate::ui_kit::heading())).sense(egui::Sense::click())); ui_kit::focus_mark(ui, &rs, rs.rect); if rs.clicked() { pick = Some((i, 0)); }
+                                    let rs = ui.add(egui::Label::new(RichText::new(sec.title).size(1.0 * r).strong().color(crate::ui_kit::heading())).selectable(false).sense(egui::Sense::click())); ui_kit::focus_mark(ui, &rs, rs.rect); if rs.clicked() { pick = Some((i, 0)); }
                                     ui.label(ui_kit::muted(format!("{} steps", sec.steps.len()), 0.8 * r));
                                 });
                                 ui.add_space(0.15 * r);
@@ -179,7 +180,7 @@ impl TutorialDialog {
                             else if !complete(&self.query) { ui.label(ui_kit::muted("No step has all of those words; these come closest.", 0.8 * r)); ui.add_space(0.2 * r); }
                             for (si, ti) in found.into_iter().take(12) {
                                 ui.horizontal(|ui| {
-                                    let rs = ui.add(egui::Label::new(RichText::new(SECTIONS[si].steps[ti].title).size(1.0 * r).strong().color(crate::ui_kit::heading())).sense(egui::Sense::click())); ui_kit::focus_mark(ui, &rs, rs.rect); if rs.clicked() { pick = Some((si, ti)); }
+                                    let rs = ui.add(egui::Label::new(RichText::new(SECTIONS[si].steps[ti].title).size(1.0 * r).strong().color(crate::ui_kit::heading())).selectable(false).sense(egui::Sense::click())); ui_kit::focus_mark(ui, &rs, rs.rect); if rs.clicked() { pick = Some((si, ti)); }
                                     ui.label(ui_kit::muted(SECTIONS[si].title, 0.8 * r));
                                 });
                                 ui.add_space(0.15 * r);
@@ -190,7 +191,7 @@ impl TutorialDialog {
                 Some((si, ti)) => {
                     let sec = &SECTIONS[si]; let step = &sec.steps[ti];
                     ui.label(ui_kit::muted(format!("{}  -  step {} of {}", sec.title, ti + 1, sec.steps.len()), 0.8 * r));
-                    ui.label(RichText::new(step.title).size(1.25 * r).strong().color(crate::ui_kit::heading()));
+                    ui.add(egui::Label::new(RichText::new(step.title).size(1.25 * r).strong().color(crate::ui_kit::heading())).selectable(true));
                     ui.add_space(0.4 * r);
                     egui::ScrollArea::vertical().max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
                         for para in step.body.split("\n\n") {

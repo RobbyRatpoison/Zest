@@ -695,7 +695,7 @@ impl SettingsDialog {
                     if resp.clicked() { *col = p; changed = true; }
                 }
                 if ui.color_edit_button_srgb(col).changed() { changed = true; }
-                if ui.add(egui::Label::new(egui::RichText::new("\u{2715}").size(1.0 * r).color(egui::Color32::from_rgb(0xe0, 0x50, 0x50))).sense(egui::Sense::click())).clicked() { drop = Some(i); }
+                if ui.add(egui::Label::new(egui::RichText::new("\u{2715}").size(1.0 * r).color(egui::Color32::from_rgb(0xe0, 0x50, 0x50))).selectable(false).sense(egui::Sense::click())).clicked() { drop = Some(i); }
             });
         }
         if let Some(i) = drop { bands.remove(i); changed = true; }

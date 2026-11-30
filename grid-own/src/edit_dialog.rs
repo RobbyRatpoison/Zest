@@ -106,7 +106,7 @@ impl EditDialog {
             ui.spacing_mut().item_spacing.x = 0.4 * r;
             Self::label(ui, text, r);
             if let Some(u) = url {
-                let l = ui.add(egui::Label::new(RichText::new("\u{2197}").size(0.92 * r).color(ui_kit::accent())).sense(Sense::click()));
+                let l = ui.add(egui::Label::new(RichText::new("\u{2197}").size(0.92 * r).color(ui_kit::accent())).selectable(false).sense(Sense::click()));
                 if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 if l.clicked() { self.pending_open = Some(u); }
             }
@@ -218,7 +218,7 @@ impl EditDialog {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Edit Game Details").font(crate::theme::bold(1.5 * r)).color(crate::ui_kit::heading()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let x = ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.3 * r).color(MUTED())).sense(Sense::click()));
+                    let x = ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.3 * r).color(MUTED())).selectable(false).sense(Sense::click()));
                     if x.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                     if x.clicked() { out = EditOut::Close; }
                     if !five { for (id, text, fill) in items.iter().rev() { if ui_kit::nav_button_sized(ui, text, 2.35 * r, r, *fill).clicked() { out = act(id); } } }
@@ -233,7 +233,7 @@ impl EditDialog {
                 ui.label(ui_kit::muted(format!("{id_label}: {}", self.appid), 0.85 * r));
                 let store_text = if self.is_steam() { Some("View on Steam Store".to_string()) } else { self.store_text.clone() };
                 if let Some(text) = store_text {
-                    let l = ui.add(egui::Label::new(RichText::new(format!("{text} \u{2197}")).size(0.8 * r).color(accent)).sense(Sense::click()));
+                    let l = ui.add(egui::Label::new(RichText::new(format!("{text} \u{2197}")).size(0.8 * r).color(accent)).selectable(false).sense(Sense::click()));
                     if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                     if l.clicked() { out = EditOut::Store; }
                 }
@@ -357,7 +357,7 @@ impl EditDialog {
             ui.label(RichText::new(&self.old.name).font(crate::theme::bold(1.25 * r)).color(crate::ui_kit::heading()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.is_steam() {
-                    let l = ui.add(egui::Label::new(RichText::new("Store \u{2197}").size(0.78 * r).color(accent)).sense(Sense::click()));
+                    let l = ui.add(egui::Label::new(RichText::new("Store \u{2197}").size(0.78 * r).color(accent)).selectable(false).sense(Sense::click()));
                     if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                     if l.clicked() { out = EditOut::Store; }
                 }
@@ -513,7 +513,7 @@ impl EditDialog {
                     ui.label(ui_kit::muted("ProtonDB", 0.75 * r)); ui.label(RichText::new(shown.clone()).font(crate::theme::bold(0.85 * r)).color(col));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui_kit::nav_button_sized(ui, "Refresh", 1.9 * r, r * 0.8, None).clicked() { act = Some(EditOut::ProtondbRefresh); }
-                        let l = ui.add(egui::Label::new(RichText::new("ProtonDB \u{2197}").size(0.78 * r).color(ui_kit::accent())).sense(Sense::click()));
+                        let l = ui.add(egui::Label::new(RichText::new("ProtonDB \u{2197}").size(0.78 * r).color(ui_kit::accent())).selectable(false).sense(Sense::click()));
                         if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                         if l.clicked() { open = Some(format!("https://www.protondb.com/app/{appid}")); }
                     });
@@ -536,7 +536,7 @@ impl EditDialog {
                     ui.label(ui_kit::muted("HLTB:", 0.75 * r));
                     if let Some(id) = hid {
                         let name = if hname.is_empty() { "match".to_string() } else { hname.clone() };
-                        let l = ui.add(egui::Label::new(RichText::new(format!("{name} \u{2197}")).size(0.78 * r).color(ui_kit::accent())).sense(Sense::click()));
+                        let l = ui.add(egui::Label::new(RichText::new(format!("{name} \u{2197}")).size(0.78 * r).color(ui_kit::accent())).selectable(false).sense(Sense::click()));
                         if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                         if l.clicked() { open = Some(format!("https://howlongtobeat.com/game/{id}")); }
                     }

@@ -116,7 +116,7 @@ impl PluginsDialog {
                         let open = self.rows[i].open || self.rows[i].pasting.is_some();
                         ui.horizontal(|ui| {
                             if ui_kit::chevron(ui, open, r).clicked() { self.rows[i].open = !open; if open { self.rows[i].pasting = None; } else { self.expanded(i); } }
-                            let name = ui.add(egui::Label::new(egui::RichText::new(p.label()).size(1.0 * r).strong().color(crate::ui_kit::heading())).sense(egui::Sense::click()));
+                            let name = ui.add(egui::Label::new(egui::RichText::new(p.label()).size(1.0 * r).strong().color(crate::ui_kit::heading())).selectable(false).sense(egui::Sense::click()));
                             if name.clicked() { self.rows[i].open = !open; if open { self.rows[i].pasting = None; } else { self.expanded(i); } }
                             if name.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             let kind = match &plugin { Some(pl) => format!("plugin v{}  \u{b7}  {}", pl.manifest().version, if pl.running() { "running" } else { "idle" }), None => "built in".to_string() };
