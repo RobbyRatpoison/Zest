@@ -7,7 +7,8 @@ use egui::{RichText, Ui};
 pub enum TutOut { None, Close, /// Close the tutorial and open this dialog (a menu key).
     Open(&'static str) }
 
-pub struct TutorialDialog { at: Option<(usize, usize)>, query: String, jump: Option<(usize, usize)> }
+pub struct TutorialDialog { at: Option<(usize, usize)>, query: String, jump: Option<(usize, usize)>, /// what had the focus last frame (to see the focus arrive in the button row)
+    last_focus: Option<egui::Id> }
 
 /// One piece of a paragraph: plain text, bold text or a link.
 #[derive(Debug, PartialEq)]
@@ -139,7 +140,7 @@ fn find_step(section: &str, step: Option<&str>) -> Option<(usize, usize)> {
 
 impl TutorialDialog {
     /// `ZEST_TUT_AT=<section>,<step>` opens at a step (for screenshots).
-    pub fn new() -> Self { let at = std::env::var("ZEST_TUT_AT").ok().and_then(|v| { let (a, b) = v.split_once(',')?; let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?); SECTIONS.get(a)?.steps.get(b)?; Some((a, b)) }); TutorialDialog { at, query: String::new(), jump: None } }
+    pub fn new() -> Self { let at = std::env::var("ZEST_TUT_AT").ok().and_then(|v| { let (a, b) = v.split_once(',')?; let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?); SECTIONS.get(a)?.steps.get(b)?; Some((a, b)) }); TutorialDialog { at, query: String::new(), jump: None, last_focus: None } }
 
     /// The step's words can be selected and copied (every dialog's text can: ui_kit::modal_full; said here too so the tutorial keeps it if that changes).
     fn paragraph(&mut self, ui: &mut Ui, line: &str, r: f32, open: &mut Option<&'static str>) {
@@ -211,15 +212,19 @@ impl TutorialDialog {
                     });
                     ui.add_space(0.3 * r);
                     ui.horizontal(|ui| {
-                        if ui_kit::button(ui, "CONTENTS", Kind::Plain, accent, r).clicked() { back_to_list = true; }
+                        let rc = ui_kit::button(ui, "CONTENTS", Kind::Plain, accent, r); if rc.clicked() { back_to_list = true; }
                         // always there (on a section's first step it goes to the previous section), so NEXT never moves
-                        if ui_kit::button(ui, "BACK", Kind::Plain, accent, r).clicked() { prev = true; }
+                        let rb = ui_kit::button(ui, "BACK", Kind::Plain, accent, r); if rb.clicked() { prev = true; }
                         let last = ti + 1 == sec.steps.len();
-                        if ui_kit::button(ui, if last { if si + 1 < SECTIONS.len() { "NEXT SECTION" } else { "DONE" } } else { "NEXT" }, Kind::Primary, accent, r).clicked() { next = true; }
+                        let rn = ui_kit::button(ui, if last { if si + 1 < SECTIONS.len() { "NEXT SECTION" } else { "DONE" } } else { "NEXT" }, Kind::Primary, accent, r); if rn.clicked() { next = true; }
+                        // the focus arriving in this row from elsewhere (Down from the text or the cross) lands on NEXT, what you most likely want; Left / Right inside the row still reach the others
+                        let row = [rc.id, rb.id, rn.id];
+                        if (rc.has_focus() || rb.has_focus()) && !self.last_focus.is_some_and(|f| row.contains(&f)) { rn.request_focus(); }
                     });
                 }
             });
         });
+        self.last_focus = ctx.memory(|m| m.focused());
         if let Some(p) = pick { self.at = Some(p); }
         if let Some(j) = self.jump.take() { self.at = Some(j); }
         if back_to_list { self.at = None; }
