@@ -129,6 +129,9 @@ pub fn complete(query: &str) -> bool {
     results(query).first().is_some_and(|&(si, ti)| { let (sec, st) = (&SECTIONS[si], &SECTIONS[si].steps[ti]); let body = format!("{} {}", sec.title.to_lowercase(), plain(st)); terms.iter().all(|t| weight(&body, t) > 0) })
 }
 
+/// What a step view adds around its text area (the section line, the title, gaps, the button row), in rem: the contents list is made that much taller, so both views are one size.
+const STEP_EXTRA: f32 = 7.2;
+
 fn find_step(section: &str, step: Option<&str>) -> Option<(usize, usize)> {
     let si = SECTIONS.iter().position(|s| s.id == section)?;
     Some((si, step.and_then(|t| SECTIONS[si].steps.iter().position(|x| x.title == t)).unwrap_or(0)))
@@ -159,12 +162,16 @@ impl TutorialDialog {
         let mut pick: Option<(usize, usize)> = None;
         let at = self.at;
         let res = ui_kit::modal(ctx, "tutorial", "Tutorial", 46.0, |ui, r| {
-            match at {
+            // one height for every view, so going from step to step (or to the contents) never resizes the dialog or moves its buttons
+            let body_h = (ctx.content_rect().height() * 0.5).clamp(12.0 * r, 30.0 * r);
+            // each view (the contents, every step) gets ids of its own: with shared ones, the contents' search box id became a line of a step's text, and the pad's focus landed on it and vanished
+            ui.push_id(at, |ui| match at {
                 None => {
                     ui_kit::style_fields(ui);
                     ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search the tutorial").desired_width(f32::INFINITY));
                     ui.add_space(0.3 * r);
-                    egui::ScrollArea::vertical().max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
+                    let list_h = body_h + STEP_EXTRA * r - ui.spacing().interact_size.y;   // as tall as a step's text area plus its header and buttons, less the search box above
+                    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                         if self.query.trim().is_empty() {
                             for (i, sec) in SECTIONS.iter().enumerate() {
                                 ui.horizontal(|ui| {
@@ -193,7 +200,7 @@ impl TutorialDialog {
                     ui.label(ui_kit::muted(format!("{}  -  step {} of {}", sec.title, ti + 1, sec.steps.len()), 0.8 * r));
                     ui.add(egui::Label::new(RichText::new(step.title).size(1.25 * r).strong().color(crate::ui_kit::heading())).selectable(true));
                     ui.add_space(0.4 * r);
-                    egui::ScrollArea::vertical().max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
                         for para in step.body.split("\n\n") {
                             for line in para.split('\n') {
                                 if let Some(b) = line.strip_prefix("- ") { ui.horizontal_wrapped(|ui| { ui.label(RichText::new("\u{2022} ").size(0.92 * r).color(ui_kit::MUTED())); self.paragraph(ui, b, r, &mut open); }); }
@@ -205,18 +212,19 @@ impl TutorialDialog {
                     ui.add_space(0.3 * r);
                     ui.horizontal(|ui| {
                         if ui_kit::button(ui, "CONTENTS", Kind::Plain, accent, r).clicked() { back_to_list = true; }
-                        if ti > 0 && ui_kit::button(ui, "BACK", Kind::Plain, accent, r).clicked() { prev = true; }
+                        // always there (on a section's first step it goes to the previous section), so NEXT never moves
+                        if ui_kit::button(ui, "BACK", Kind::Plain, accent, r).clicked() { prev = true; }
                         let last = ti + 1 == sec.steps.len();
                         if ui_kit::button(ui, if last { if si + 1 < SECTIONS.len() { "NEXT SECTION" } else { "DONE" } } else { "NEXT" }, Kind::Primary, accent, r).clicked() { next = true; }
                     });
                 }
-            }
+            });
         });
         if let Some(p) = pick { self.at = Some(p); }
         if let Some(j) = self.jump.take() { self.at = Some(j); }
         if back_to_list { self.at = None; }
         if let Some((si, ti)) = self.at {
-            if prev { self.at = Some((si, ti - 1)); }
+            if prev { self.at = if ti > 0 { Some((si, ti - 1)) } else if si > 0 { Some((si - 1, SECTIONS[si - 1].steps.len() - 1)) } else { None }; }
             if next { self.at = if ti + 1 < SECTIONS[si].steps.len() { Some((si, ti + 1)) } else if si + 1 < SECTIONS.len() { Some((si + 1, 0)) } else { None }; }
         }
         if let Some(k) = open { out = TutOut::Open(k); }
