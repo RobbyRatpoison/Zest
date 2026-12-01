@@ -101,7 +101,10 @@ impl PluginsDialog {
             ui_kit::source_tabs(ui, "plugins", r);
             ui.label(ui_kit::muted("Library sources: the stores built into Zest, and plugins that add more. A plugin is a folder with a plugin.json; put it in the folder below and restart Zest.", 0.85 * r));
             ui.add_space(0.3 * r);
-            if let Some((label, total, done, wait)) = &working { ui.label(egui::RichText::new(format!("Working: {label}  {done} / {total}{}", wait.as_ref().map(|w| format!("  \u{b7}  {w}")).unwrap_or_default())).size(0.85 * r).color(accent)); ui.add_space(0.4 * r); }
+            if let Some((label, total, done, wait)) = &working {
+                // a store's sync is one task of unknown size: it counts the games it brought in ("33 games", not "33 / 1"), as the status pill does
+                let count = if *done > *total || (label.starts_with("Syncing ") && *total <= 1) { format!("{done} game{}", if *done == 1 { "" } else { "s" }) } else { format!("{done} / {total}") };
+                ui.label(egui::RichText::new(format!("Working: {label}  {count}{}", wait.as_ref().map(|w| format!("  \u{b7}  {w}")).unwrap_or_default())).size(0.85 * r).color(accent)); ui.add_space(0.4 * r); }
             { let id = egui::Id::new("psn_busy_note");
               if working.is_none() { ui.ctx().data_mut(|d| d.remove::<String>(id)); }
               else if let Some(n) = ui.ctx().data(|d| d.get_temp::<String>(id)) { ui.label(egui::RichText::new(n).size(0.85 * r).color(egui::Color32::from_rgb(230, 170, 60))); ui.add_space(0.4 * r); } }

@@ -251,10 +251,16 @@ fn host_install_path(prefix: Option<&std::path::Path>, loc: &str) -> String {
     match prefix { Some(p) if cfg!(target_os = "linux") => super::legacy_games::win_path_to_host(p, loc), _ => loc.to_string() }
 }
 
-pub struct EpicSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, token: Mutex<Option<(String, Instant)>>, tags: Mutex<HashMap<String, String>> }
+pub struct EpicSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, token: Mutex<Option<(String, Instant)>>, tags: Mutex<HashMap<String, String>>,
+    /// The store's GraphQL refusing in a row (HTTP 403), and until when it is left alone after too many: a sync asks once per game, and 650 refused requests
+    /// helped nobody (seen 2026-11-30 on Windows and macOS).
+    store_refused: Mutex<(u32, Option<Instant>)> }
+/// Refusals in a row before the store is left alone, and for how long.
+const STORE_REFUSALS: u32 = 5;
+const STORE_PAUSE: Duration = Duration::from_secs(600);
 
 impl EpicSource {
-    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { EpicSource { http, config_dir, db, token: Mutex::new(None), tags: Mutex::new(HashMap::new()) } }
+    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { EpicSource { http, config_dir, db, token: Mutex::new(None), tags: Mutex::new(HashMap::new()), store_refused: Mutex::new((0, None)) } }
 
     // ---- native install (epic_install.rs does the files; these are the signed-in calls it needs)
 
@@ -414,9 +420,19 @@ impl EpicSource {
         Ok(r)
     }
     fn gql(&self, query: &str, vars: Value, timeout: u64) -> Option<Value> {
+        if let Some(until) = self.store_refused.lock().unwrap().1 { if Instant::now() < until { return None; } }
         let body = json!({"query": query, "variables": vars}).to_string();
         match self.http.post(GRAPHQL, GQL_HEADERS, &body, Duration::from_secs(timeout)) {
-            Ok(r) if r.status == 200 => serde_json::from_str(&r.body).ok(),
+            Ok(r) if r.status == 200 => { *self.store_refused.lock().unwrap() = (0, None); serde_json::from_str(&r.body).ok() }
+            Ok(r) if r.status == 403 || r.status == 429 => {
+                let mut g = self.store_refused.lock().unwrap();
+                g.0 += 1;
+                if g.0 >= STORE_REFUSALS {
+                    g.1 = Some(Instant::now() + STORE_PAUSE); g.0 = 0;
+                    log(&format!("Epic store: refused {STORE_REFUSALS} requests in a row (HTTP {}); store tags, descriptions and release dates are skipped for {} minutes (the catalog's details still come in)", r.status, STORE_PAUSE.as_secs() / 60));
+                } else { log(&format!("Epic store: HTTP {}", r.status)); }
+                None
+            }
             Ok(r) => { log(&format!("Epic store: HTTP {}", r.status)); None }
             Err(e) => { log(&format!("Epic store: not reachable ({e})")); None }
         }
@@ -728,10 +744,13 @@ impl LibrarySource for EpicSource {
                     if !store_cache.contains_key(&key) { let d = self.store_data(ns, Some(&name)); store_cache.insert(key.clone(), d); }
                     let store = &store_cache[&key];
                     let meta = extract_metadata(&entry);
+                    let catalog_desc = sv(&entry, "description").map(|d| d.trim().to_string()).filter(|d| !d.is_empty() && d != &name);
                     batch.push(GameRecord {
                         platform_id: cid.to_string(), name, slug: store.slug.clone().or(meta.slug.clone()), appname: Some(appname).filter(|a| !a.is_empty()), namespace: Some(ns.clone()),
                         date_added: cid_dates.get(*cid).or_else(|| ns_dates.get(ns)).copied(), release_date: store.release,
-                        developers: meta.developers, publishers: meta.publishers, genres: meta.genres, tags: store.tags.clone(), description: store.description.clone(), ..Default::default()
+                        developers: meta.developers, publishers: meta.publishers, genres: meta.genres, tags: store.tags.clone(),
+                        // the catalog's own short description when the store gave none (the store refused, or the game is not on it)
+                        description: store.description.clone().or(catalog_desc), ..Default::default()
                     });
                 }
                 self.disambiguate(&mut batch);
@@ -757,7 +776,10 @@ impl LibrarySource for EpicSource {
     fn description(&self, _cx: &SourceCtx, g: &GameRef) -> Option<String> {
         let (ns, _) = self.game_row(g.appid);
         if ns.is_empty() { return None; }
-        self.store_data(&ns, Some(&g.name)).description
+        // the store's description, else the catalog's own (the store sits behind a browser check that refuses Zest at times)
+        self.store_data(&ns, Some(&g.name)).description.or_else(|| {
+            self.catalog_item(&ns, &g.platform_id).and_then(|e| sv(&e, "description").map(|d| d.trim().to_string())).filter(|d| !d.is_empty() && d != &g.name)
+        })
     }
 }
 
@@ -767,8 +789,8 @@ mod behaviour {
     use crate::net::{NetError, Response};
 
     /// A fake Epic: token endpoint, launcher assets, catalog, entitlements and store GraphQL. Records what was asked.
-    struct Site { token_ok: bool, refresh_ok: bool, assets_status: u16, token_posts: Mutex<Vec<String>>, asked: Mutex<Vec<String>> }
-    fn site() -> Site { Site { token_ok: true, refresh_ok: true, assets_status: 200, token_posts: Mutex::new(vec![]), asked: Mutex::new(vec![]) } }
+    struct Site { token_ok: bool, refresh_ok: bool, assets_status: u16, gql_status: u16, token_posts: Mutex<Vec<String>>, asked: Mutex<Vec<String>> }
+    fn site() -> Site { Site { token_ok: true, refresh_ok: true, assets_status: 200, gql_status: 200, token_posts: Mutex::new(vec![]), asked: Mutex::new(vec![]) } }
     fn r(s: u16, b: Value) -> Result<Response, NetError> { Ok(Response { status: s, retry_after: None, body: b.to_string() }) }
     fn q_vars_ns(q: &Value) -> String { q["variables"]["namespace"].as_str().unwrap_or("").to_string() }
     fn offer() -> Value { json!({"title": "Game One", "namespace": "ns1", "offerType": "BASE_GAME", "description": "Blurb", "tags": [{"id": "t1"}], "pcReleaseDate": "2020-01-02T00:00:00Z",
@@ -789,6 +811,7 @@ mod behaviour {
             }
             let q0: Value = serde_json::from_str(body).unwrap(); let q = q0["query"].as_str().unwrap();
             self.asked.lock().unwrap().push(format!("gql:{}", q.split_whitespace().nth(1).unwrap_or("")));
+            if self.gql_status != 200 { return Ok(Response { status: self.gql_status, retry_after: None, body: "<html>cf_challenge</html>".into() }); }
             if q.contains("catalogTags") { return r(200, json!({"data": {"Catalog": {"tags": {"elements": [{"id": "t1", "name": "Co-op"}]}}}})); }
             if q.contains("getProductResult") { return r(200, json!({"data": {"RatingsPolls": {"getProductResult": {"averageRating": 4.5, "pollResult": [{"total": 100}]}}}})); }
             let ns = q_vars_ns(&q0);
@@ -812,7 +835,7 @@ mod behaviour {
             }
             if u == EXCHANGE_URL { return r(200, json!({"code": "EX1", "expiresInSeconds": 300})); }
             if u.contains("/entitlements") { return r(200, json!([{"namespace": "ns1", "catalogItemId": "x", "grantDate": "2021-03-04T05:06:07Z"}])); }
-            if u.contains("/ns1/bulk/items") { return r(200, json!({"c1": {"title": "Game One", "urlSlug": "game-one/home", "customAttributes": {"developerName": {"value": "Dev"}, "genres": {"value": "Action,RPG"}}}})); }
+            if u.contains("/ns1/bulk/items") { return r(200, json!({"c1": {"title": "Game One", "description": "Catalog blurb", "urlSlug": "game-one/home", "customAttributes": {"developerName": {"value": "Dev"}, "genres": {"value": "Action,RPG"}}}})); }
             if u.contains("/ns2/bulk/items") { return r(200, json!({"c2": {"title": "Game Two Soundtrack", "categories": [{"path": "digitalextras"}]}})); }
             r(404, json!({}))
         }
@@ -944,6 +967,19 @@ mod behaviour {
         // a folder Zest downloaded counts whatever the launcher says; one whose folder is gone does not
         assert_eq!(rows.iter().map(|r| (r.platform_id.as_str(), r.installed)).collect::<Vec<_>>(), vec![("1", true), ("2", false), ("3", false), ("5", false), ("4", true)]);
         assert_eq!(rows[0].install_path.as_deref(), Some(&*pfx.join("drive_c/Program Files/Epic Games/GameOne").to_string_lossy()));
+    }
+    #[test] fn with_the_store_refusing_a_sync_still_brings_the_catalog_details_and_description() {
+        let (s, site, d) = setup("sync403", Site { gql_status: 403, ..site() }, true);
+        let mut got = vec![]; s.sync(&cx(&d, site.clone()), &mut |b| got.extend(b), &Cancel::new()).unwrap();
+        let g = got.iter().find(|g| g.platform_id == "c1").expect("the new game");
+        assert_eq!((g.developers.as_deref(), g.genres.as_deref(), g.description.as_deref(), g.tags.as_deref()), (Some("Dev"), Some("Action,RPG"), Some("Catalog blurb"), None));
+    }
+    #[test] fn a_store_that_refuses_is_left_alone_after_a_few_tries() {
+        // Cloudflare in front of the store answers a challenge page (HTTP 403) to Zest's client (2026-11-30): a sync must not ask 650 more times
+        let (s, site, _) = setup("refused", Site { gql_status: 403, ..site() }, true);
+        for _ in 0..8 { assert_eq!(s.store_data("ns1", Some("Game One")), StoreData::default()); }
+        let asked = site.asked.lock().unwrap().iter().filter(|a| a.starts_with("gql:")).count();
+        assert_eq!(asked, STORE_REFUSALS as usize, "after {STORE_REFUSALS} refusals in a row nothing more is asked");
     }
     #[test] fn a_lost_account_id_comes_back_with_the_next_token_refresh() {
         // the tokens survived in the keyring but config.json lost the id and name (a restore, a copied folder): a launch would refuse without the id
