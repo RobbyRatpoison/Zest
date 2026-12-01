@@ -6,7 +6,7 @@ Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` secti
 Epic games without the Epic Games Launcher, plus fixes.
 
 ### New
-- Epic Games: Zest can download, update and start Epic games itself, no Epic Games Launcher needed. Opt in under Plugins > Epic Games. Games run through Proton or Wine outside Windows.
+- Epic Games: Zest can download, update and start Epic games itself, no Epic Games Launcher needed. Opt in under Game Sources > Stores > Epic Games. On a Mac, the game's Mac version is used when Epic has one; otherwise games run through Proton or Wine outside Windows. On Windows, Zest installs the Microsoft Visual C++ runtime and a game's listed prerequisites when needed (Windows asks for permission).
 
 ### Improvements
 - A shorter menu. Stores, Emulators and Add Game are tabs of one Game Sources window, with Steam at the top of Stores. Duplicates, Blacklist & Junk Finder and HowLongToBeat Matches are under Library Tools.
@@ -14,6 +14,7 @@ Epic games without the Epic Games Launcher, plus fixes.
 - Settings regrouped: Game Cards (badges, outlines, tooltip, mouse actions), Pages (startup page, Edit Home Layout) and Updates are their own groups. Send Log to Developer is at the bottom of the list.
 
 ### Fixes
+- Launch on a game to install while another job runs now waits its turn instead of doing nothing, and the same job is never queued twice.
 - Horizontal Library: replaced cover art now shows on the cards (it stayed on the old picture).
 - Card tooltip: the other-orientation cover shows again.
 - Card tooltip: no longer appears on hover when a mouse action is set to show it.

@@ -295,6 +295,22 @@ pub fn decode_chunk(bytes: &[u8], want: &ChunkInfo) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+/// Microsoft's Visual C++ runtime (2015-2022, x64): the Epic Games Launcher installs it before a game's first start, and most games (and Epic's own
+/// online services library) cannot load without it. A clean Windows does not have it.
+pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+pub const VC_REDIST_ARGS: [&str; 3] = ["/install", "/quiet", "/norestart"];
+/// Is the runtime there (its main library in System32)?
+pub fn vc_runtime_present(system32: &Path) -> bool { ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"].iter().all(|f| system32.join(f).is_file()) }
+
+/// A PowerShell command that runs `exe` with `args` as administrator and waits, exiting with its exit code. Installers like the Visual C++ runtime need the
+/// rights a plain start cannot ask for (Windows refuses with "elevation required"); `-Verb RunAs` shows the usual admin prompt. Every value is single-quoted.
+pub fn runas_command(exe: &Path, args: &[String]) -> Vec<String> {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let list = if args.is_empty() { String::new() } else { format!(" -ArgumentList {}", args.iter().map(|a| q(a)).collect::<Vec<_>>().join(",")) };
+    vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+        format!("$p = Start-Process -FilePath {}{} -Verb RunAs -Wait -PassThru; exit $p.ExitCode", q(&exe.to_string_lossy()), list)]
+}
+
 /// Which of Epic's builds to try, best first. A Mac takes its own build when the game has one.
 pub fn native_platforms(mac: bool) -> Vec<&'static str> { if mac { vec!["Mac", "Windows"] } else { vec!["Windows"] } }
 
@@ -613,6 +629,15 @@ pub mod tests {
         assert!(!launch_args("", "A", "n", "a", "d", "c", None).iter().any(|x| x.starts_with("-epicovt")));
         assert_eq!(native_platforms(true), ["Mac", "Windows"], "a Mac tries the game's Mac build first");
         assert_eq!(native_platforms(false), ["Windows"]);
+        let c = runas_command(Path::new(r"C:\Games\It's\setup.exe"), &["/quiet".into(), "/norestart".into()]);
+        assert_eq!(c[2], "-Command");
+        assert_eq!(c[3], r"$p = Start-Process -FilePath 'C:\Games\It''s\setup.exe' -ArgumentList '/quiet','/norestart' -Verb RunAs -Wait -PassThru; exit $p.ExitCode", "quotes doubled, every value single-quoted");
+        assert!(!runas_command(Path::new("a.exe"), &[])[3].contains("ArgumentList"));
+        let sys = root("sys32"); std::fs::create_dir_all(&sys).unwrap();
+        assert!(!vc_runtime_present(&sys));
+        for f in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] { std::fs::write(sys.join(f), b"MZ").unwrap(); }
+        assert!(vc_runtime_present(&sys));
+        let _ = std::fs::remove_dir_all(&sys);
         assert!(needs_ownership_token(&serde_json::json!({"customAttributes": {"OwnershipToken": {"type": "STRING", "value": "true"}}})));
         assert!(!needs_ownership_token(&serde_json::json!({"customAttributes": {"OwnershipToken": {"value": "false"}}})) && !needs_ownership_token(&serde_json::json!({})));
         let d = root("exe"); std::fs::create_dir_all(d.join("Bin")).unwrap(); std::fs::write(d.join("Bin/Game.exe"), b"MZ").unwrap();

@@ -328,6 +328,46 @@ impl EpicSource {
             else { crate::wine::launch_action_full(&exe, &self.native_prefix(g.appid), &args, Some(&cwd), &[])? };
         Ok(Launch { action, record: true })
     }
+    /// Windows: what Epic's launcher installs before a game's first start. The Visual C++ runtime once per PC (when System32 lacks it), then the game's own
+    /// prerequisite installer when its manifest lists one and it has not run for these prerequisites yet. Both ask for administrator rights (one prompt each).
+    /// None = all done; Some(text) = what is missing, for the end-of-install message (the install itself still counts).
+    fn windows_prerequisites(&self, dir: &std::path::Path, m: &super::epic_install::Manifest, old_marker: Option<Value>, name: &str, progress: &mut dyn FnMut(&str, u64, u64)) -> Option<String> {
+        use super::epic_install as ei;
+        let mut missing = vec![];
+        let run = |exe: &std::path::Path, args: Vec<String>| -> Result<i32, String> {
+            let st = std::process::Command::new("powershell").args(ei::runas_command(exe, &args)).status().map_err(|e| e.to_string())?;
+            Ok(st.code().unwrap_or(-1))
+        };
+        let sys32 = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32");
+        if !ei::vc_runtime_present(&sys32) {
+            progress(&format!("{name}: installing the Microsoft Visual C++ runtime (Windows asks for permission)"), 0, 0);
+            let file = std::env::temp_dir().join("zest_vc_redist.x64.exe");
+            let got = self.http.get_bytes(ei::VC_REDIST_URL, &[("User-Agent", "Zest")], Duration::from_secs(120)).map_err(|e| e.to_string())
+                .and_then(|(st, b)| if st == 200 && b.len() > 1_000_000 { std::fs::write(&file, b).map_err(|e| e.to_string()) } else { Err(format!("HTTP {st}")) });
+            match got.and_then(|_| run(&file, ei::VC_REDIST_ARGS.iter().map(|s| s.to_string()).collect())) {
+                // 0 done, 3010 done but wants a restart, 1638 a newer one is already there
+                Ok(0) | Ok(3010) | Ok(1638) => log("Epic install: Visual C++ runtime installed"),
+                Ok(c) => { log(&format!("Epic install: Visual C++ runtime installer ended with code {c}")); missing.push("the Microsoft Visual C++ runtime"); }
+                Err(e) => { log(&format!("Epic install: Visual C++ runtime not installed: {e}")); missing.push("the Microsoft Visual C++ runtime"); }
+            }
+            let _ = std::fs::remove_file(&file);
+        }
+        let done_ids = old_marker.as_ref().and_then(|mk| mk.get("prereqs").and_then(|p| p.as_str()).map(String::from));
+        if !m.prereq_path.is_empty() && done_ids.as_deref() != Some(m.prereq_ids.join(",").as_str()) {
+            match ei::launch_exe_path(dir, &m.prereq_path) {
+                Some(exe) => {
+                    progress(&format!("{name}: running its prerequisites installer (Windows asks for permission)"), 0, 0);
+                    match run(&exe, ei::split_command(&m.prereq_args)) {
+                        Ok(0) | Ok(3010) | Ok(1638) => log(&format!("Epic install: {name:?} prerequisites ({}) installed", m.prereq_name)),
+                        Ok(c) => { log(&format!("Epic install: {name:?} prerequisites ({}) ended with code {c}", m.prereq_name)); missing.push("its prerequisites"); }
+                        Err(e) => { log(&format!("Epic install: {name:?} prerequisites not run: {e}")); missing.push("its prerequisites"); }
+                    }
+                }
+                None => log(&format!("Epic install: {name:?} lists prerequisites at {:?}, which is not in the download", m.prereq_path)),
+            }
+        }
+        (!missing.is_empty()).then(|| format!("Not installed: {} (the game may not start). Install the game again to retry.", missing.join(" and ")))
+    }
     /// (account id, display name) of the connected account, for the game's own login.
     pub fn account(&self) -> Option<(String, String)> { Some((self.secret("account_id")?, self.secret("display_name").unwrap_or_default())) }
     /// Hands a launcher link to the system: Windows and macOS open it; on Linux the launcher runs in its Wine prefix, which takes the link through `wine start`.
@@ -540,12 +580,14 @@ impl LibrarySource for EpicSource {
             log(&format!("Epic update: {:?} {} -> {}, {n} files the new build no longer has removed", g.name, old.build_version, m.build_version));
         }
         let _ = std::fs::write(dir.join(NATIVE_MANIFEST), &raw);
-        if !m.prereq_path.is_empty() { log(&format!("Epic install: {:?} lists a prerequisite installer ({} {}), not run", g.name, m.prereq_path, m.prereq_args)); }
+        let prereq_note = if platform == "Windows" && cfg!(windows) { self.windows_prerequisites(&dir, &m, Self::native_marker(g).map(|(_, mk)| mk), &g.name, progress) } else { None };
         let ownership = self.catalog_item(&ns, &cid).map_or(false, |e| ei::needs_ownership_token(&e));
-        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "platform": platform, "build_version": build.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
+        let prereqs_ran = !m.prereq_path.is_empty() && prereq_note.is_none();
+        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "platform": platform, "prereqs": if prereqs_ran { json!(m.prereq_ids.join(",")) } else { Value::Null }, "build_version": build.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
         std::fs::write(dir.join(NATIVE_MARKER), serde_json::to_string_pretty(&marker).unwrap_or_default()).map_err(|e| format!("Could not finish the install: {e}"))?;
         let note = if m.launch_exe.to_lowercase().contains("uplaylaunch") { Some(format!("Installed {}. It starts through Ubisoft Connect, which needs to be installed too.", g.name)) }
             else if old.is_some() { Some(format!("Updated {} to {}. Launch it again to play.", g.name, build.build_version)) } else { None };
+        let note = match (note, prereq_note) { (n, None) => n, (Some(n), Some(p)) => Some(format!("{n} {p}")), (None, Some(p)) => Some(format!("Installed {}. {p}", g.name)) };
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(m.launch_exe.replace('\\', "/")), note })
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
