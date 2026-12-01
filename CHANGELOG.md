@@ -2,6 +2,18 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings such as `### New`, `### Improvements` or `### Fixes`.
 
+## v2026.11.2
+Epic games without the Epic Games Launcher, plus fixes.
+
+### New
+- Epic Games: Zest can download, update and start Epic games itself, no Epic Games Launcher needed. Opt in under Plugins > Epic Games. Games run through Proton or Wine outside Windows.
+
+### Fixes
+- Horizontal Library: replaced cover art now shows on the cards (it stayed on the old picture).
+- Card tooltip: the other-orientation cover shows again.
+- Card tooltip: no longer appears on hover when a mouse action is set to show it.
+- First start: a portable PlayDate next to the Zest folder is found for import.
+
 ## v2026.11.1
 Welcome to Zest!
 
