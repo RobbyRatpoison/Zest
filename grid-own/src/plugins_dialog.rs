@@ -21,6 +21,8 @@ struct Row { /// The card is expanded (collapsed shows the name and a one-line s
 pub struct Entry { pub src: Arc<dyn LibrarySource>, pub plugin: Option<Arc<PluginSource>> }
 
 pub struct PluginsDialog {
+    /// Steam, pinned first: the library's Steam account as shown (name or SteamID), None = no Steam account.
+    pub steam: Option<String>,
     plugins: Vec<Entry>,
     errors: Vec<(String, String)>,
     legacy: Vec<pd_filter::plugin::manifest::Legacy>,
@@ -47,7 +49,8 @@ pub enum PluginsOut { None, Close, OpenUrl(String), Sync(String), OpenFolder, Co
     StartLauncher(String), /// Remove the installed launcher (its prefix folder).
     UninstallLauncher(String), /// Xbox: ask Xodus Nexus which games the account owns.
     /// Sync this store's library when Zest starts: on or off.
-    StartupSync(String, bool), /// Zest downloads this store's games itself (on) or leaves them to the store's launcher (off).
+    StartupSync(String, bool), /// Steam's row: POPULATE ZEST ("populate") or its account settings ("settings_account").
+    Steam(&'static str), /// Zest downloads this store's games itself (on) or leaves them to the store's launcher (off).
     NativeInstall(String, bool), /// Xbox: run the Nexus import in this mode (group, add, replace), chosen just now.
     XboxMode(String), /// Xbox: delete the games Nexus does not report, as listed.
     XboxApprove, /// Xbox: keep them (deletes nothing).
@@ -60,7 +63,7 @@ impl PluginsDialog {
         let rows = plugins.iter().map(|_| Row::default()).collect();
         let mut order: Vec<usize> = (0..plugins.len()).collect();
         order.sort_by_key(|&i| plugins[i].src.label().to_lowercase());
-        let d = PluginsDialog { plugins, errors, legacy, folder, rows, order, tx, rx, ctx: ctx.clone(), xbox_cache: None, pending_url: None, seen_gen: 0, startup: Vec::new(), runner: pd_filter::wine::describe(&pd_filter::installdir::home(), pd_filter::wine::SYSTEM_COMPAT_DIRS, pd_filter::wine::WINE_DIRS, &std::env::var_os("PATH").unwrap_or_default()) };
+        let d = PluginsDialog { steam: None, plugins, errors, legacy, folder, rows, order, tx, rx, ctx: ctx.clone(), xbox_cache: None, pending_url: None, seen_gen: 0, startup: Vec::new(), runner: pd_filter::wine::describe(&pd_filter::installdir::home(), pd_filter::wine::SYSTEM_COMPAT_DIRS, pd_filter::wine::WINE_DIRS, &std::env::var_os("PATH").unwrap_or_default()) };
         d   // nothing is asked yet: a row looks up its sign-in when it is opened
     }
     fn spawn(&self, f: impl FnOnce(&dyn LibrarySource, &mpsc::Sender<Msg>) + Send + 'static, i: usize) {
@@ -94,7 +97,8 @@ impl PluginsDialog {
         let accent = ui_kit::accent();
         let mut out = PluginsOut::None;
         if let Some(u) = self.pending_url.take() { out = PluginsOut::OpenUrl(u); }
-        let res = ui_kit::modal(ctx, "plugins", "Plugins and libraries", 46.0, |ui, r| {
+        let res = ui_kit::modal(ctx, "game_sources", ui_kit::SOURCES_TITLE, ui_kit::SOURCES_WIDTH, |ui, r| {
+            ui_kit::source_tabs(ui, "plugins", r);
             ui.label(ui_kit::muted("Library sources: the stores built into Zest, and plugins that add more. A plugin is a folder with a plugin.json; put it in the folder below and restart Zest.", 0.85 * r));
             ui.add_space(0.3 * r);
             if let Some((label, total, done, wait)) = &working { ui.label(egui::RichText::new(format!("Working: {label}  {done} / {total}{}", wait.as_ref().map(|w| format!("  \u{b7}  {w}")).unwrap_or_default())).size(0.85 * r).color(accent)); ui.add_space(0.4 * r); }
@@ -103,6 +107,21 @@ impl PluginsDialog {
               else if let Some(n) = ui.ctx().data(|d| d.get_temp::<String>(id)) { ui.label(egui::RichText::new(n).size(0.85 * r).color(egui::Color32::from_rgb(230, 170, 60))); ui.add_space(0.4 * r); } }
             let max_h = (ui.ctx().content_rect().height() - 16.0 * r).max(12.0 * r);
             egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                // Steam first, always: it is the core library, not one of the stores below
+                if let Some(acct) = self.steam.clone() {
+                    egui::Frame::new().fill(crate::ui_kit::INPUT()).stroke(egui::Stroke::new(1.0_f32, accent)).corner_radius(4).inner_margin(egui::Margin::same((0.8 * r) as i8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Steam").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+                            ui.label(ui_kit::muted(format!("built in  \u{b7}  account {acct}"), 0.75 * r));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui_kit::button(ui, "POPULATE ZEST", Kind::Primary, accent, r).on_hover_text("Adds new Steam games and fills in their details, as the menu's POPULATE ZEST").clicked() { out = PluginsOut::Steam("populate"); }
+                            if ui_kit::button(ui, "ACCOUNT SETTINGS", Kind::Plain, accent, r).on_hover_text("Steam accounts, API key and sign-in (Settings > Account)").clicked() { out = PluginsOut::Steam("settings_account"); }
+                        });
+                    });
+                    ui.add_space(0.5 * r);
+                }
                 // the folder button scrolls with the list: above it, the pad's Up from the first visible plugin went to the button and skipped the plugins scrolled out of view
                 if ui_kit::button(ui, "OPEN PLUGIN FOLDER", Kind::Plain, accent, r).clicked() { out = PluginsOut::OpenFolder; }
                 ui.label(ui_kit::muted(self.folder.clone(), 0.7 * r));

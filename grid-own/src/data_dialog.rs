@@ -74,7 +74,7 @@ impl DataDialog {
             }
         }
         let live = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
-        let res = ui_kit::modal(ctx, "data", "Data", 36.0, |ui, r| {
+        let res = ui_kit::modal(ctx, "data", "Backup & Data", 36.0, |ui, r| {
             ui.label(egui::RichText::new("Backup").color(ui_kit::TEXT()).strong().size(r));
             ui.label(ui_kit::muted("Saves your library, settings and (optionally) every cover into one zip. PlayDate can restore it too.", 0.82 * r));
             ui.add_space(0.3 * r);

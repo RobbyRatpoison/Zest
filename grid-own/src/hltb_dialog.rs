@@ -69,7 +69,7 @@ impl HltbDialog {
         let mut out = HltbOut::None;
         let (mut confirm, mut clear, mut other, mut pick, mut select_manual): (Option<i64>, Option<i64>, Option<(i64, String)>, Option<(i64, i64, Option<i64>)>, Option<i64>) = (None, None, None, None, None);
         let (mut back, mut research) = (false, None::<String>);
-        let res = ui_kit::modal(ctx, "hltb", "HLTB Data", 58.0, |ui, r| {
+        let res = ui_kit::modal(ctx, "hltb", "HowLongToBeat Matches", 58.0, |ui, r| {
             ui_kit::style_fields(ui);
             let review: Vec<usize> = self.ov.matches.iter().enumerate().filter(|(_, m)| m.fetched == "unconfirmed").map(|(i, _)| i).collect();
             let done_rows: Vec<usize> = self.ov.matches.iter().enumerate().filter(|(_, m)| m.fetched != "unconfirmed").map(|(i, _)| i).collect();

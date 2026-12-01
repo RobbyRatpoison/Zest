@@ -410,6 +410,20 @@ pub fn focus_mark(ui: &Ui, resp: &egui::Response, _rect: Rect) {
 }
 
 /// A small toggle pill (Ascending / Descending, status filters): accent fill when on.
+/// Game Sources is one window with three tabs, each an existing dialog (Plugins, Emulators, Add Game). A tab press is left here for the app, which opens that dialog in place.
+static SOURCE_TAB: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+pub const SOURCE_TABS: [(&str, &str); 3] = [("plugins", "STORES"), ("emulators", "EMULATORS"), ("add_game", "MANUAL")];
+/// The tab row at the top of each Game Sources tab; `active` is that dialog's menu key.
+pub fn source_tabs(ui: &mut Ui, active: &str, r: f32) {
+    ui.horizontal(|ui| {
+        for (key, name) in SOURCE_TABS { if pill(ui, name, key == active, accent(), 0.8 * r).clicked() && key != active { if let Ok(mut t) = SOURCE_TAB.lock() { *t = Some(key); } } }
+    });
+    ui.add_space(0.5 * r);
+}
+pub fn take_source_tab() -> Option<&'static str> { SOURCE_TAB.lock().ok().and_then(|mut t| t.take()) }
+pub const SOURCES_TITLE: &str = "Game Sources";
+pub const SOURCES_WIDTH: f32 = 46.0;
+
 pub fn pill(ui: &mut Ui, text: &str, on: bool, accent: Color32, size: f32) -> egui::Response { pill_w(ui, text, on, accent, size, 0.0) }
 /// `pill` at least `min_w` wide (the text stays centered): a grid of pills whose columns line up.
 pub fn pill_w(ui: &mut Ui, text: &str, on: bool, accent: Color32, size: f32, min_w: f32) -> egui::Response {

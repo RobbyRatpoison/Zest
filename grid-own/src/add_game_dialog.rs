@@ -49,7 +49,8 @@ impl AddGameDialog {
             std::thread::spawn(move || { let _ = tx.send(Msg::Apps(pd_filter::installed_apps::scan())); ctx2.request_repaint(); });
         }
         let mut out = AddOut::None;
-        let res = ui_kit::modal(ctx, "add_game", "Add Game", 38.0, |ui, r| {
+        let res = ui_kit::modal(ctx, "game_sources", ui_kit::SOURCES_TITLE, ui_kit::SOURCES_WIDTH, |ui, r| {
+            ui_kit::source_tabs(ui, "add_game", r);
             ui.horizontal(|ui| {
                 if ui_kit::pill(ui, "STEAM GAME", self.steam, accent, 0.8 * r).clicked() { self.steam = true; self.status.clear(); }
                 if ui_kit::pill(ui, "MANUAL GAME", !self.steam, accent, 0.8 * r).clicked() { self.steam = false; self.status.clear(); }

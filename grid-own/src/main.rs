@@ -1262,11 +1262,15 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)> } }
+enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
-const MENU: [(&str, &str); 12] = [("add_game", "Add Game"), ("edit_home", "Edit Home Page"), ("duplicates", "Duplicates"), ("community", "Community Tools"), ("plugins", "Plugins"), ("data", "Data"), ("emulators", "Emulators"),
-    ("blacklist", "Blacklist / Junk Finder"), ("hltb", "HLTB"), ("settings", "Settings"), ("tutorial", "Tutorial"), ("update", "Check for Updates")];
+/// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools and Community Tools lists, Settings).
+const MENU: [(&str, &str); 7] = [("game_sources", "Game Sources \u{203A}"), ("library_tools", "Library Tools \u{203A}"), ("community", "Community Tools \u{203A}"), ("data", "Backup & Data"),
+    ("settings", "Settings \u{203A}"), ("tutorial", "Tutorial"), ("update", "Check for Updates")];
+/// Library Tools: (menu key, title, what it does).
+const LIBRARY_TOOLS: [(&str, &str, &str); 3] = [("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),
+    ("blacklist", "Blacklist & Junk Finder", "Remove soundtracks, demos and tools; bring back removed games"), ("hltb", "HowLongToBeat Matches", "Confirm or fix which HowLongToBeat page each game uses")];
 
 struct Auto { pass: usize, started: Instant, y: f32, last: Instant, fresh: bool, sharp: f64, any: f64, frames: u32 }
 
@@ -2294,7 +2298,7 @@ impl Own {
                 ui_kit::menu_sep(ui, r);
                 for (i, (key, label)) in MENU.iter().enumerate() {
                     if ui_kit::menu_item(ui, label, ui_kit::TEXT(), false, r) { chosen = Some(*key); }
-                    if matches!(i, 0 | 6 | 7 | 8) { ui_kit::menu_sep(ui, r); }
+                    if matches!(i, 2 | 4) { ui_kit::menu_sep(ui, r); }
                 }
                 ui_kit::menu_sep(ui, r);
                 if ui_kit::menu_item(ui, "Discord \u{2197}", ui_kit::TEXT(), false, r) { chosen = Some("discord"); }
@@ -2731,6 +2735,8 @@ impl Own {
 
     /// Open what the menu chose, and draw the open dialog.
     fn modal_ui(&mut self, ui: &mut egui::Ui, hs: &mut HomeState) {
+        // a Game Sources tab was pressed: that tab's dialog takes the window's place
+        if let Some(k) = ui_kit::take_source_tab() { self.modal = None; self.menu_action = Some(k); }
         if let Some(a) = self.menu_action.take() {
             match a {
                 "discord" => open_url("https://discord.gg/ESqXvFWkFe"),
@@ -2752,12 +2758,13 @@ impl Own {
                 "playnite" => self.modal = Some(Modal::Playnite(Box::new(playnite_dialog::PlayniteDialog::new(hs.data.db_path(), hs.data.root_dir())))),
                 "emulators" => self.modal = Some(Modal::Emulators(Box::new(emulators_dialog::EmulatorsDialog::new(&ui.ctx().clone(), hs.data.root_dir(), hs.data.db_path())))),
                 "community" => self.modal = Some(Modal::Community),
+                "library_tools" => self.modal = Some(Modal::LibraryTools),
                 "junk" => self.modal = Some(Modal::Junk(Box::new(junk_dialog::JunkDialog::new(&ui.ctx().clone(), hs.data.db_path(), hs.data.root_dir())))),
                 "blacklist" => self.modal = Some(Modal::Blacklist { entries: hs.data.blacklist(), query: String::new() }),
-                "duplicates" => self.modal = Some(Modal::Duplicates { items: hs.data.dup_suggestions().into_iter().map(|s| (s, false)).collect() }),
+                "duplicates" => self.modal = Some(Modal::Duplicates { items: hs.data.dup_suggestions().into_iter().map(|s| (s, false)).collect(), tab: 0, order: hs.data.priority_platforms(), hide: hs.data.state_bool("hide_duplicates", true), status: None }),
                 "populate" => { let ctx = ui.ctx().clone(); hs.start_sync(&ctx, sync::Kind::Populate, vec![0], "Adding new games", None); }
-                "settings" => self.modal = Some(Modal::Settings(Box::new(settings_dialog::SettingsDialog::open(hs.data.root_dir(), hs.data.state_json(), hs.data.priority_platforms()).with_db(hs.data.db_path()).with_art_platforms(hs.data.priority_platforms().into_iter().map(|p| { let l = hs.sources.label(&p); let st = p != "steam" && hs.sources.caps(&p).art; (p, l, st) }).collect())))),
-                "plugins" => { let mut d0 = Box::new(plugins_dialog::PluginsDialog::open(&ui.ctx().clone(), hs.sources.all().iter().filter(|s| s.id() != "steam").map(|s| plugins_dialog::Entry { src: s.clone(), plugin: hs.plugins.iter().find(|p| p.manifest().platform == s.id()).cloned() }).collect(), hs.plugin_errors.clone(), pd_filter::plugin::manifest::discover_legacy(&hs.data.root_dir().join("plugins")), hs.data.root_dir().join("plugins").to_string_lossy().into_owned())); d0.startup = pd_filter::startup_sync::enabled(hs.data.state_json()); self.modal = Some(Modal::Plugins(d0)); }
+                "settings" | "settings_account" => { self.modal = Some(Modal::Settings(Box::new(settings_dialog::SettingsDialog::open(hs.data.root_dir(), hs.data.state_json()).with_db(hs.data.db_path()).with_art_platforms(hs.data.priority_platforms().into_iter().map(|p| { let l = hs.sources.label(&p); let st = p != "steam" && hs.sources.caps(&p).art; (p, l, st) }).collect())))); if a == "settings_account" { if let Some(Modal::Settings(d)) = &mut self.modal { d.show_account(); } } }
+                "plugins" | "game_sources" => { let mut d0 = Box::new(plugins_dialog::PluginsDialog::open(&ui.ctx().clone(), hs.sources.all().iter().filter(|s| s.id() != "steam").map(|s| plugins_dialog::Entry { src: s.clone(), plugin: hs.plugins.iter().find(|p| p.manifest().platform == s.id()).cloned() }).collect(), hs.plugin_errors.clone(), pd_filter::plugin::manifest::discover_legacy(&hs.data.root_dir().join("plugins")), hs.data.root_dir().join("plugins").to_string_lossy().into_owned())); d0.startup = pd_filter::startup_sync::enabled(hs.data.state_json()); d0.steam = pd_filter::account::load_account(&hs.data.root_dir()).filter(|a| !a.steam_id.is_empty()).map(|a| if a.label.is_empty() { a.steam_id } else { a.label }); self.modal = Some(Modal::Plugins(d0)); }
                 key => { if let Some((_, label)) = MENU.iter().find(|m| m.0 == key) { self.modal = Some(Modal::Placeholder(label)); } }
             }
         }
@@ -2797,13 +2804,6 @@ impl Own {
                     settings_dialog::SettingsOut::Close => None,
                     settings_dialog::SettingsOut::EditHome => { self.menu_action = Some("edit_home"); None }
                     settings_dialog::SettingsOut::Menu(k) => { self.menu_action = Some(k); None }
-                    settings_dialog::SettingsOut::Priority(order) => {
-                        match hs.data.save_priority(order) {
-                            Ok(n) => { hs.dirty = true; hs.data.refresh_info(); d.priority_saved(if n == 0 { "Saved. No duplicate links needed to move.".to_string() } else { format!("Saved. {n} duplicate link{} moved.", if n == 1 { "" } else { "s" }) }); }
-                            Err(e) => d.priority_saved(format!("Could not save: {e}")),
-                        }
-                        Some(Modal::Settings(d))
-                    }
                     settings_dialog::SettingsOut::Appearance(a) => {
                         use appearance::AppearanceOut as A;
                         match a {
@@ -2874,6 +2874,10 @@ impl Own {
                         d.folder_changed();
                         Some(Modal::Plugins(d))
                     }
+                    plugins_dialog::PluginsOut::Steam(k) => {
+                        if k == "populate" { let ctx = ui.ctx().clone(); hs.start_sync(&ctx, sync::Kind::Populate, vec![0], "Adding new games", None); Some(Modal::Plugins(d)) }
+                        else { self.menu_action = Some(k); None }
+                    }
                     plugins_dialog::PluginsOut::NativeInstall(platform, on) => {
                         if let Some(src) = hs.sources.get(&platform).cloned() {
                             match src.set_native_install(on) {
@@ -2926,6 +2930,19 @@ impl Own {
                     plugins_dialog::PluginsOut::Sync(platform) => { hs.start_sync_with(&self.ctx, sync::Kind::PluginSync, None, Some(platform.clone()), vec![0], &format!("Syncing {}", hs.sources.label(&platform)), None); Some(Modal::Plugins(d)) }
                 }
             }
+            Modal::LibraryTools => {
+                // a short list like the Settings groups: each row opens its tool in this window's place
+                let mut pick = None;
+                let out = ui_kit::modal(&ctx, "library_tools", "Library Tools", 26.0, |ui, r| {
+                    ui.spacing_mut().item_spacing.y = 0.25 * r;
+                    for (key, title, what) in LIBRARY_TOOLS {
+                        if ui_kit::settings_row(ui, title, r, false).clicked() { pick = Some(key); }
+                        ui.label(ui_kit::muted(what, 0.78 * r));
+                        ui.add_space(0.5 * r);
+                    }
+                });
+                if let Some(k) = pick { self.menu_action = Some(k); None } else if out.closed { None } else { Some(Modal::LibraryTools) }
+            }
             Modal::Community => {
                 // Play or Pay: the thread's answer, then the group edits on the library
                 if let Some(rx) = &self.pop_rx {
@@ -2940,7 +2957,7 @@ impl Own {
                 let busy = self.pop_rx.is_some();
                 let confirm = self.pop_plan.as_ref().map(|p| p.1.clone());
                 let status = self.pop_status.clone();
-                let out = ui_kit::modal(&ctx, "community", "Community", 26.0, |ui, r| {
+                let out = ui_kit::modal(&ctx, "community", "Community Tools", 26.0, |ui, r| {
                     ui.vertical(|ui| {
                         for (key, label) in [("pag", "PAGYWOSG Filter Builder"), ("miam", "Monthly in a Month Filter Builder"), ("santa", "Secret Santa / Snowballs")] {
                             if ui_kit::button(ui, label, ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(key); }
@@ -3177,7 +3194,7 @@ impl Own {
             Modal::Blacklist { mut entries, mut query } => {
                 let mut remove = None;
                 let mut open_junk = false;
-                let out = ui_kit::modal(&ctx, "blacklist", "Blacklist", 40.0, |ui, r| {
+                let out = ui_kit::modal(&ctx, "blacklist", "Blacklist & Junk Finder", 40.0, |ui, r| {
                     ui.label(ui_kit::muted("Games a sync must not bring back. Remove one to allow it again.", 0.85 * r));
                     ui.add_space(0.5 * r);
                     if ui_kit::button(ui, "FIND LIBRARY JUNK", ui_kit::Kind::Plain, accent, r).clicked() { open_junk = true; }
@@ -3230,9 +3247,43 @@ impl Own {
                     }
                 }
             }
-            Modal::Duplicates { mut items } => {
+            Modal::Duplicates { mut items, mut tab, mut order, mut hide, mut status } => {
                 let (mut approve, mut reject, mut all) = (false, false, None::<bool>);
-                let out = ui_kit::modal(&ctx, "duplicates", "Possible duplicates", 56.0, |ui, r| {
+                let (mut save_order, mut hide_changed) = (false, false);
+                let out = ui_kit::modal(&ctx, "duplicates", "Duplicates", 56.0, |ui, r| {
+                    ui.horizontal(|ui| {
+                        for (i, name) in [(0u8, "SUGGESTIONS"), (1u8, "PRIORITY & HIDING")] { if ui_kit::pill(ui, name, tab == i, accent, 0.8 * r).clicked() { tab = i; } }
+                    });
+                    ui.add_space(0.5 * r);
+                    if tab == 1 {
+                        // which store's copy is shown, and whether the other copies are hidden at all (these were Settings > Library > Duplicates)
+                        if ui.checkbox(&mut hide, egui::RichText::new("Hide duplicate entries").size(0.9 * r)).changed() { hide_changed = true; }
+                        ui.label(ui_kit::muted("A game you own in several libraries is shown once, as its best-ranked copy. Turn this off to show every copy.", 0.78 * r));
+                        ui.add_space(0.7 * r);
+                        ui.label(egui::RichText::new("Platform priority").size(1.0 * r).strong().color(ui_kit::heading()));
+                        ui.label(ui_kit::muted("The top platform wins: its copy is the one shown. Move a platform up or down, then save. Saving re-points the existing duplicate links to match.", 0.8 * r));
+                        ui.add_space(0.3 * r);
+                        let n = order.len();
+                        let mut mv: Option<(usize, usize)> = None;
+                        egui::ScrollArea::vertical().max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
+                            for (i, p) in order.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(egui::vec2(2.0 * r, 1.6 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(2.0 * r); ui.label(ui_kit::muted(format!("{}", i + 1), 0.85 * r)); });
+                                    ui.allocate_ui_with_layout(egui::vec2(14.0 * r, 1.6 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(14.0 * r); ui.label(egui::RichText::new(home::platform_label(p)).size(0.9 * r).color(ui_kit::TEXT())); });
+                                    // the first can only go down and the last only up; the other button stays, dimmed, so the columns line up
+                                    if ui.add_enabled_ui(i > 0, |ui| ui_kit::button(ui, "UP", ui_kit::Kind::Plain, accent, r)).inner.clicked() { mv = Some((i, i - 1)); }
+                                    if ui.add_enabled_ui(i + 1 < n, |ui| ui_kit::button(ui, "DOWN", ui_kit::Kind::Plain, accent, r)).inner.clicked() { mv = Some((i, i + 1)); }
+                                });
+                            }
+                        });
+                        if let Some((a, b)) = mv { order.swap(a, b); status = None; }
+                        ui.add_space(0.5 * r);
+                        ui.horizontal(|ui| {
+                            if ui_kit::button(ui, "SAVE ORDER", ui_kit::Kind::Primary, accent, r).clicked() { save_order = true; }
+                            if let Some(m) = &status { ui.label(ui_kit::muted(m.clone(), 0.82 * r)); }
+                        });
+                        return;
+                    }
                     ui.label(ui_kit::muted("Games that match another library's copy only after an edition name is ignored (\"Game - Remastered\" and \"Game\"). Nothing is hidden until you approve it. Approved games are hidden under the copy that ranks first in your platform order.", 0.85 * r));
                     ui.add_space(0.5 * r);
                     let sel = items.iter().filter(|i| i.1).count();
@@ -3274,7 +3325,14 @@ impl Own {
                         match hs.data.dup_reject(&ids) { Ok(()) => { hs.toast(format!("Marked {} games as not duplicates", ids.len())); items = hs.data.dup_suggestions().into_iter().map(|s| (s, false)).collect(); } Err(e) => hs.toast(format!("Could not save: {e}")) }
                     }
                 }
-                if out.closed { None } else { Some(Modal::Duplicates { items }) }
+                if hide_changed { hs.data.save_pref("hide_duplicates", serde_json::json!(hide)); hs.dirty = true; }
+                if save_order {
+                    status = Some(match hs.data.save_priority(order.clone()) {
+                        Ok(n) => { hs.dirty = true; hs.data.refresh_info(); if n == 0 { "Saved. No duplicate links needed to move.".to_string() } else { format!("Saved. {n} duplicate link{} moved.", if n == 1 { "" } else { "s" }) } }
+                        Err(e) => format!("Could not save: {e}"),
+                    });
+                }
+                if out.closed { None } else { Some(Modal::Duplicates { items, tab, order, hide, status }) }
             }
         };
     }
@@ -5457,7 +5515,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     if let Some(id) = arg("--card-menu").and_then(|v| v.parse::<i64>().ok()) { if let Some(h) = app.home.as_mut() { h.menu = Some((id, egui::pos2(300.0, 260.0))); } app.pad_show = true; }   // test hook: the card context menu, as if opened by the pad
     if let Some(id) = arg("--edit").and_then(|v| v.parse::<i64>().ok()) { app.edit_arg = Some((id, arg("--edit-tab").as_deref() == Some("info"))); }
     if arg("--modal").as_deref() == Some("pagywosg") { app.pag_open = true; }   // test hook: the PAGYWOSG builder has no menu entry of its own
-    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home"].into_iter().find(|k| *k == m); }
+    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "duplicates", "community"].into_iter().find(|k| *k == m); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app
 }

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { Accounts, Library, Art, Outlines, Badges, Duplicates, Mouse, Gamepad, Appearance, Tuning, Advanced }
+enum Tab { Accounts, Library, Art, Outlines, Badges, Mouse, Gamepad, Appearance, Tuning, Updates, Cards, Pages }
 
 /// Appearance's own dialogs, opened from its list.
 #[derive(Clone, Copy, PartialEq)]
@@ -18,17 +18,19 @@ impl AppSub { fn title(self) -> &'static str { match self { AppSub::Background =
 
 /// The Settings list as PlayDate shows it (Account, Appearance, Library, Gamepad, Tuning): each entry opens its own dialog, here the tabs it owns.
 #[derive(Clone, Copy, PartialEq)]
-enum Group { Account, Appearance, Library, Gamepad, Tuning, Advanced }
+enum Group { Account, Appearance, Cards, Pages, Library, Gamepad, Updates, Tuning }
 impl Group {
-    const ALL: [Group; 6] = [Group::Account, Group::Appearance, Group::Library, Group::Gamepad, Group::Tuning, Group::Advanced];
-    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Library => "Library", Group::Gamepad => "Gamepad", Group::Tuning => "Tuning", Group::Advanced => "Advanced" } }
+    const ALL: [Group; 8] = [Group::Account, Group::Appearance, Group::Cards, Group::Pages, Group::Library, Group::Gamepad, Group::Updates, Group::Tuning];
+    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Pages => "Pages", Group::Library => "Library", Group::Gamepad => "Gamepad", Group::Updates => "Updates", Group::Tuning => "Tuning" } }
     fn tabs(self) -> &'static [(Tab, &'static str)] { match self {
         Group::Account => &[(Tab::Accounts, "ACCOUNTS")],
         Group::Appearance => &[(Tab::Appearance, "APPEARANCE")],
-        Group::Library => &[(Tab::Library, "LIBRARY"), (Tab::Art, "ART"), (Tab::Duplicates, "DUPLICATES"), (Tab::Mouse, "MOUSE")],
+        Group::Cards => &[(Tab::Cards, "CARDS"), (Tab::Mouse, "MOUSE")],
+        Group::Pages => &[(Tab::Pages, "PAGES")],
+        Group::Library => &[(Tab::Library, "LIBRARY"), (Tab::Art, "ART")],
         Group::Gamepad => &[(Tab::Gamepad, "GAMEPAD")],
         Group::Tuning => &[(Tab::Tuning, "TUNING")],
-        Group::Advanced => &[(Tab::Advanced, "ADVANCED")],
+        Group::Updates => &[(Tab::Updates, "UPDATES")],
     } }
 }
 
@@ -80,12 +82,12 @@ fn read_tip(v: &Value) -> ([bool; 3], Vec<&'static str>) {
 /// A plain on/off setting in `state.json` (PlayDate's Library modal: Artwork Sources and Completion Sync).
 struct Switch { key: &'static str, label: &'static str, hint: &'static str }
 const SWITCHES: &[(&str, &[Switch])] = &[
-    ("Artwork Sources", &[Switch { key: "art_prefer_fit", label: "Prefer art with the right shape over the source order", hint: "Tries the sources in order but takes the first image that fits the card (2:3 covers, 616x353 wide art). If none fits, the first image found is used. Turn off to always use the first source that has art." }]),
     ("Completion Sync", &[
         Switch { key: "auto_promote_unfinished", label: "Mark games as Unfinished when playtime > 0", hint: "On startup, promotes Never Played games to Unfinished if Steam shows any playtime. Disable if you use BLAEO to manage Never Played status." },
         Switch { key: "auto_complete_on_100pct", label: "Mark games as Completed at 100% achievements", hint: "Applies whenever achievement data is synced or re-scraped." },
         Switch { key: "auto_downgrade_completed", label: "Downgrade Completed games back to Beaten if no longer 100%", hint: "Catches games where the developer added achievements after you'd already 100%'d it." },
     ]),
+    ("Artwork Sources", &[Switch { key: "art_prefer_fit", label: "Prefer art with the right shape over the source order", hint: "Tries the sources in order but takes the first image that fits the card (2:3 covers, 616x353 wide art). If none fits, the first image found is used. Turn off to always use the first source that has art." }]),
 ];
 
 pub struct SettingsDialog {
@@ -119,8 +121,6 @@ pub struct SettingsDialog {
     tab: Tab, vals: HashMap<&'static str, f64>, flags: HashMap<&'static str, bool>,
     /// What each (button, click) does: the saved rule's action, or None for no rule. One row per pair, so two rules can never claim the same one.
     mouse: Vec<(Button, Click, Option<String>)>,
-    /// The platform order that decides which copy of a game is shown, as it is being edited.
-    order: Vec<String>, hide_dups: bool,
     /// The card tooltip: shown on [Library, Home, Pick 6], and the details it includes.
     tip_pages: [bool; 3], tip_fields: Vec<&'static str>,
     /// The page Zest opens on: home, library or pick.
@@ -135,7 +135,6 @@ pub struct SettingsDialog {
     pad_labels: std::collections::HashMap<String, crate::gamepad::PadLabels>, names_open: bool, pad_assign: Vec<Option<u8>>, pad_capture: Option<usize>, pad_msg: Option<String>, sdl_text: String, sdl_msg: Option<String>, pad_swap_xy: bool,
     /// The line under a Tuning section's buttons.
     tune_status: HashMap<&'static str, String>,
-    dup_status: Option<String>,
     /// Every account in config.json, and the one asked to be removed (a second press confirms).
     accts: Vec<(Account, bool)>, remove_ask: Option<String>,
     appearance: crate::appearance::Appearance,
@@ -146,8 +145,6 @@ pub enum SettingsOut {
     None, Close,
     /// Keys to write into `state.json`; `tags` / `reviews` ask for the matching recalculation afterwards.
     Apply { updates: Vec<(String, Value)>, tags: bool, reviews: bool, section: Option<&'static str> },
-    /// A new platform order (best first) to save; the app re-points the duplicate links and says how many changed.
-    Priority(Vec<String>),
     /// The theme, background or scale changed; the app reloads it.
     Appearance(crate::appearance::AppearanceOut),
     /// Close Settings and open the Home page editor.
@@ -157,7 +154,9 @@ pub enum SettingsOut {
 }
 
 impl SettingsDialog {
-    pub fn open(dir: PathBuf, state: &Value, order: Vec<String>) -> Self {
+    /// Opens straight on Account (Game Sources' Steam row: its account settings).
+    pub fn show_account(&mut self) { self.group = Some(Group::Account); self.tab = Tab::Accounts; }
+    pub fn open(dir: PathBuf, state: &Value) -> Self {
         let a = account::load_account(&dir).unwrap_or_default();
         let dir_for_accts = dir.clone();
         let mut vals = HashMap::new();
@@ -166,12 +165,11 @@ impl SettingsDialog {
         for (_, sw) in SWITCHES { for s in *sw { flags.insert(s.key, state.get(s.key).and_then(|v| v.as_bool()).unwrap_or(true)); } }
         let rules = card_actions::rules_from_state(state);
         let mouse = card_actions::BUTTONS.iter().flat_map(|b| [Click::Single, Click::Double].map(|c| (*b, c))).map(|(b, c)| (b, c, rules.iter().find(|r| r.button == b && r.click == c).map(|r| r.action.clone()))).collect();
-        let hide_dups = state.get("hide_duplicates").and_then(|v| v.as_bool()).unwrap_or(true);
         let (tip_pages, tip_fields) = read_tip(state.get("hover_tooltip").unwrap_or(&Value::Null));
         let startup = state.get("startup_page").and_then(|v| v.as_str()).filter(|p| matches!(*p, "home" | "library" | "pick")).unwrap_or("home").to_string();
         let kr = state.get("keyring_fallback").and_then(|v| v.as_str()).unwrap_or("ask").to_string();
         let pins = pd_filter::tagaffinity::normalize_overrides(state.get("tag_similarity_overrides").unwrap_or(&Value::Null)).as_object().cloned().unwrap_or_default();
-        SettingsDialog { group: None, saved_vals: vals.clone(), outlines: state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, order, hide_dups, tip_pages, tip_fields, startup, kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false, adv_auto: state.get("check_updates").and_then(|v| v.as_bool()).unwrap_or(true), adv_beta: state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(pd_filter::updater::VERSION.contains('-')), form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("duplicates") => Tab::Duplicates, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), dup_status: None, accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
+        SettingsDialog { group: None, saved_vals: vals.clone(), outlines: state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, tip_pages, tip_fields, startup, kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false, adv_auto: state.get("check_updates").and_then(|v| v.as_bool()).unwrap_or(true), adv_beta: state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(pd_filter::updater::VERSION.contains('-')), form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
     }
     /// The stores of the library as (platform, label, has its own art), for the Artwork Sources lists.
     pub fn with_art_platforms(mut self, p: Vec<(String, String, bool)>) -> Self { self.art_plats = p; self }
@@ -189,8 +187,6 @@ impl SettingsDialog {
     }
     /// The app saved a Tuning section: say so (and how many games were rescored).
     pub fn saved(&mut self, section: &'static str, message: String) { self.tune_status.insert(section, message); }
-    /// The app saved the platform order (and how many duplicate links it moved).
-    pub fn priority_saved(&mut self, message: String) { self.dup_status = Some(message); }
 
     fn save(&mut self) {
         let id = self.form.steam_id.trim().to_string();
@@ -237,36 +233,44 @@ impl SettingsDialog {
         if self.tab != Tab::Gamepad { crate::gamepad::set_test(false); }
         let Some(group) = self.group else {
             let mut pick = None;
+            let mut send_log = false;
             
             ui_kit::NO_FOOTER.store(true, std::sync::atomic::Ordering::Relaxed);
             let res = ui_kit::modal_full(ctx, "settings", "Settings", 22.5,
                 |ui, r| { ui.label(ui_kit::muted(format!("v{}", pd_filter::updater::VERSION), 0.78 * r)); },
-                |ui, r| { ui.spacing_mut().item_spacing.y = 0.4 * r; for g in Group::ALL.iter() { if ui_kit::settings_row(ui, g.title(), r, false).clicked() { pick = Some(*g); } } },
+                |ui, r| {
+                    ui.spacing_mut().item_spacing.y = 0.4 * r;
+                    for g in Group::ALL.iter() { if ui_kit::settings_row(ui, g.title(), r, false).clicked() { pick = Some(*g); } }
+                    ui.add_space(0.6 * r);
+                    if ui_kit::button(ui, "SEND LOG TO DEVELOPER", Kind::Plain, accent, r).on_hover_text("Sends Zest's log (never your sign-ins or keys) so a problem can be looked into").clicked() { send_log = true; }
+                },
                 |_, _| {});
+            if send_log { return (SettingsOut::Menu("send_log"), None); }
             if let Some(g) = pick { self.group = Some(g); self.tab = g.tabs()[0].0; self.focus_tab = true; ctx.request_repaint(); return (SettingsOut::None, None); }
             return (if res.closed { SettingsOut::Close } else { SettingsOut::None }, None);
         };
-        let title = match (group, self.tune_sec, self.app_sub, self.pad_sub) { (Group::Tuning, Some(i), _, _) => SECTIONS[i].title, (Group::Appearance, _, Some(a), _) => a.title(), (Group::Gamepad, _, _, Some(1)) => "Gamepad Controls", (Group::Gamepad, _, _, Some(_)) => "Gamepad Setup", _ => group.title() };
-        let width = if (group == Group::Tuning && self.tune_sec.is_none()) || (group == Group::Appearance && self.app_sub.is_none()) || (group == Group::Gamepad && self.pad_sub.is_none()) { 24.0 } else if group == Group::Appearance && self.app_sub == Some(AppSub::Editor) { 62.0 } else { 56.0 };
+        let title = match (group, self.tune_sec, self.app_sub, self.pad_sub) { (Group::Tuning, Some(i), _, _) => SECTIONS[i].title, (Group::Appearance | Group::Cards, _, Some(a), _) => a.title(), (Group::Gamepad, _, _, Some(1)) => "Gamepad Controls", (Group::Gamepad, _, _, Some(_)) => "Gamepad Setup", _ => group.title() };
+        let width = if (group == Group::Tuning && self.tune_sec.is_none()) || (group == Group::Appearance && self.app_sub.is_none()) || (group == Group::Gamepad && self.pad_sub.is_none()) || group == Group::Pages || group == Group::Updates { 24.0 } else if group == Group::Appearance && self.app_sub == Some(AppSub::Editor) { 62.0 } else { 56.0 };
         ui_kit::NO_FOOTER.store(true, std::sync::atomic::Ordering::Relaxed);
         let art_open = self.art_edit.is_some();   // Esc or a click outside that closes the artwork dialog must not also close this one
         let res = ui_kit::modal(ctx, "settings", title, width, |ui, r| {
             ui_kit::style_fields(ui);
-            if group.tabs().len() > 1 && group != Group::Library { ui.horizontal(|ui| {
+            if group.tabs().len() > 1 && group != Group::Library && group != Group::Cards { ui.horizontal(|ui| {
                 for (t, name) in group.tabs().iter().copied() { let resp = ui_kit::pill(ui, name, self.tab == t, accent, 0.8 * r); if self.tab == t && std::mem::take(&mut self.focus_tab) { resp.request_focus(); } if resp.clicked() { self.tab = t; self.focus_tab = true; ui.ctx().request_repaint(); } }
             }); }
             ui.add_space(0.5 * r);
             // PlayDate's Library dialog is one page; the four sections it covers are drawn one after another in a single scroll area
-            let flat = group == Group::Library;
+            let flat = group == Group::Library || (group == Group::Cards && self.app_sub.is_none());
             self.flat = flat;
-            let tabs_now: Vec<Tab> = if flat { vec![Tab::Library, Tab::Art, Tab::Duplicates, Tab::Mouse] } else { vec![self.tab] };
+            // Library and Game Cards are one page each: their sections are drawn one after another in a single scroll area
+            let tabs_now: Vec<Tab> = match (flat, group) { (true, Group::Cards) => vec![Tab::Cards, Tab::Mouse], (true, _) => vec![Tab::Library, Tab::Art], (false, Group::Cards) => vec![Tab::Cards], _ => vec![self.tab] };
             let outer_h = f32::INFINITY;
             let mut first_tab = true;
             let draw_tabs = |ui: &mut egui::Ui| {
             for tab_now in tabs_now {
             if !std::mem::take(&mut first_tab) { ui.add_space(1.0 * r); ui.separator(); ui.add_space(0.6 * r); }
             match tab_now {
-                Tab::Appearance if self.app_sub.is_some() => {
+                Tab::Appearance | Tab::Cards if self.app_sub.is_some() => {
                     use crate::appearance::Part;
                     match self.app_sub {
                         Some(AppSub::Background) | Some(AppSub::Theme) | Some(AppSub::Editor) => {
@@ -282,48 +286,53 @@ impl SettingsDialog {
                 Tab::Appearance => {
                     let small = |ui: &mut egui::Ui, t: &str| { ui.add_space(0.4 * r); ui.label(egui::RichText::new(t).size(0.72 * r).color(ui_kit::MUTED())); ui.add_space(0.2 * r); };
                     egui::ScrollArea::vertical().id_salt("appearance_menu").max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
-                        if ui_kit::settings_row(ui, "Edit Home Layout", r, false).clicked() { out = SettingsOut::EditHome; }
-                        ui.add_space(0.5 * r);
                         for (name, sub) in [("Background & Opacity", AppSub::Background), ("Theme", AppSub::Theme), ("Theme Editor", AppSub::Editor)] {
                             if ui_kit::settings_row(ui, name, r, false).clicked() { if sub == AppSub::Editor { self.appearance.discard(); } self.app_sub = Some(sub); }   // the editor starts from the saved theme
                             ui.add_space(0.3 * r);
                         }
-                        small(ui, "STARTUP PAGE");
-                        ui.horizontal(|ui| {
-                            for (key, name) in [("home", "HOME"), ("library", "LIBRARY"), ("pick", "PICK 6")] {
-                                if ui_kit::pill(ui, name, self.startup == key, accent, 0.8 * r).clicked() && self.startup != key { self.startup = key.to_string(); out = SettingsOut::Apply { updates: vec![("startup_page".to_string(), json!(key))], tags: false, reviews: false, section: None }; }
-                            }
-                        });
                         small(ui, "UI SCALE");
                         ui.label(ui_kit::muted("Increase if text looks small on a high-DPI display.", 0.78 * r));
                         let o = self.appearance.show(ui, r, accent, crate::appearance::Part::Scale);
                         if o != crate::appearance::AppearanceOut::None { out = SettingsOut::Appearance(o); }
-                        small(ui, "CARD OUTLINES");
-                        ui.horizontal(|ui| {
-                            for (k, name, def) in [("home", "HOME", false), ("library", "LIBRARY", true), ("pick6", "PICK 6", true)] {
-                                let on = self.outlines.get("enabled").and_then(|e| e.get(k)).and_then(|v| v.as_bool()).unwrap_or(def);
-                                if ui_kit::pill(ui, name, on, accent, 0.75 * r).clicked() {
-                                    if !self.outlines.get("enabled").map_or(false, |e| e.is_object()) { self.outlines["enabled"] = json!({}); }
-                                    self.outlines["enabled"][k] = json!(!on);
-                                    out = SettingsOut::Apply { updates: vec![("card_outlines".to_string(), self.outlines.clone())], tags: false, reviews: false, section: None };
-                                }
+                    });
+                }
+                Tab::Cards => {
+                    let small = |ui: &mut egui::Ui, t: &str| { ui.add_space(0.4 * r); ui.label(egui::RichText::new(t).size(0.72 * r).color(ui_kit::MUTED())); ui.add_space(0.2 * r); };
+                    small(ui, "CARD OUTLINES");
+                    ui.horizontal(|ui| {
+                        for (k, name, def) in [("home", "HOME", false), ("library", "LIBRARY", true), ("pick6", "PICK 6", true)] {
+                            let on = self.outlines.get("enabled").and_then(|e| e.get(k)).and_then(|v| v.as_bool()).unwrap_or(def);
+                            if ui_kit::pill(ui, name, on, accent, 0.75 * r).clicked() {
+                                if !self.outlines.get("enabled").map_or(false, |e| e.is_object()) { self.outlines["enabled"] = json!({}); }
+                                self.outlines["enabled"][k] = json!(!on);
+                                out = SettingsOut::Apply { updates: vec![("card_outlines".to_string(), self.outlines.clone())], tags: false, reviews: false, section: None };
                             }
-                            if ui_kit::pill(ui, "EDIT RULES", false, accent, 0.75 * r).clicked() { self.app_sub = Some(AppSub::Outlines); }
-                        });
-                        small(ui, "CARD BADGES");
-                        ui.horizontal(|ui| {
-                            for (k, name) in [("home", "HOME"), ("library", "LIBRARY"), ("pick6", "PICK 6")] {
-                                let on = self.badges.get("enabled").and_then(|e| e.get(k)).and_then(|v| v.as_bool()).unwrap_or(true);
-                                if ui_kit::pill(ui, name, on, accent, 0.75 * r).clicked() {
-                                    if !self.badges.get("enabled").map_or(false, |e| e.is_object()) { self.badges["enabled"] = json!({}); }
-                                    self.badges["enabled"][k] = json!(!on);
-                                    out = SettingsOut::Apply { updates: vec![("card_badges".to_string(), self.badges.clone()), ("edit_button".to_string(), self.edit_button.clone())], tags: false, reviews: false, section: None };
-                                }
+                        }
+                        if ui_kit::pill(ui, "EDIT RULES", false, accent, 0.75 * r).clicked() { self.app_sub = Some(AppSub::Outlines); }
+                    });
+                    small(ui, "CARD BADGES");
+                    ui.horizontal(|ui| {
+                        for (k, name) in [("home", "HOME"), ("library", "LIBRARY"), ("pick6", "PICK 6")] {
+                            let on = self.badges.get("enabled").and_then(|e| e.get(k)).and_then(|v| v.as_bool()).unwrap_or(true);
+                            if ui_kit::pill(ui, name, on, accent, 0.75 * r).clicked() {
+                                if !self.badges.get("enabled").map_or(false, |e| e.is_object()) { self.badges["enabled"] = json!({}); }
+                                self.badges["enabled"][k] = json!(!on);
+                                out = SettingsOut::Apply { updates: vec![("card_badges".to_string(), self.badges.clone()), ("edit_button".to_string(), self.edit_button.clone())], tags: false, reviews: false, section: None };
                             }
-                            if ui_kit::pill(ui, "CONFIGURE", false, accent, 0.75 * r).clicked() { self.app_sub = Some(AppSub::Badges); }
-                        });
-                        small(ui, "EDIT BUTTON");
-                        if self.edit_button_ui(ui, r, accent) { out = SettingsOut::Apply { updates: vec![("card_badges".to_string(), self.badges.clone()), ("edit_button".to_string(), self.edit_button.clone())], tags: false, reviews: false, section: None }; }
+                        }
+                        if ui_kit::pill(ui, "CONFIGURE", false, accent, 0.75 * r).clicked() { self.app_sub = Some(AppSub::Badges); }
+                    });
+                    small(ui, "EDIT BUTTON");
+                    if self.edit_button_ui(ui, r, accent) { out = SettingsOut::Apply { updates: vec![("card_badges".to_string(), self.badges.clone()), ("edit_button".to_string(), self.edit_button.clone())], tags: false, reviews: false, section: None }; }
+                }
+                Tab::Pages => {
+                    let small = |ui: &mut egui::Ui, t: &str| { ui.add_space(0.4 * r); ui.label(egui::RichText::new(t).size(0.72 * r).color(ui_kit::MUTED())); ui.add_space(0.2 * r); };
+                    if ui_kit::settings_row(ui, "Edit Home Layout", r, false).clicked() { out = SettingsOut::EditHome; }
+                    small(ui, "STARTUP PAGE");
+                    ui.horizontal(|ui| {
+                        for (key, name) in [("home", "HOME"), ("library", "LIBRARY"), ("pick", "PICK 6")] {
+                            if ui_kit::pill(ui, name, self.startup == key, accent, 0.8 * r).clicked() && self.startup != key { self.startup = key.to_string(); out = SettingsOut::Apply { updates: vec![("startup_page".to_string(), json!(key))], tags: false, reviews: false, section: None }; }
+                        }
                     });
                 }
                 Tab::Accounts => {
@@ -410,39 +419,12 @@ impl SettingsDialog {
                         }
                         ui.add_space(0.5 * r);
                     }
-                    ui.label(ui_kit::muted("The other settings from PlayDate are not in Zest yet.", 0.75 * r));
                 }
                 Tab::Badges => {
                     if self.badges_ui(ui, r, accent) { out = SettingsOut::Apply { updates: vec![("card_badges".to_string(), self.badges.clone()), ("edit_button".to_string(), self.edit_button.clone())], tags: false, reviews: false, section: None }; }
                 }
                 Tab::Art => {
                     if let Some(u) = self.art_ui(ui, r, accent) { out = SettingsOut::Apply { updates: vec![("art_source_prefs".to_string(), u)], tags: false, reviews: false, section: None }; }
-                }
-                Tab::Duplicates => {
-                    ui.label(egui::RichText::new("Duplicate Games").size(1.0 * r).strong().color(crate::ui_kit::heading()));
-                    if ui.checkbox(&mut self.hide_dups, egui::RichText::new("Hide duplicate entries").size(0.9 * r)).changed() { out = SettingsOut::Apply { updates: vec![("hide_duplicates".to_string(), json!(self.hide_dups))], tags: false, reviews: false, section: None }; }
-                    ui.label(ui_kit::muted("A game you own in several libraries is shown once, as its best-ranked copy. Turn this off to show every copy.", 0.78 * r));
-                    ui.add_space(0.7 * r);
-                    ui.label(egui::RichText::new("Platform priority").size(1.0 * r).strong().color(crate::ui_kit::heading()));
-                    ui.label(ui_kit::muted("The top platform wins: its copy is the one shown. Move a platform up or down, then save. Saving re-points the existing duplicate links to match.", 0.8 * r));
-                    ui.add_space(0.3 * r);
-                    let n = self.order.len();
-                    let mut mv: Option<(usize, usize)> = None;
-                    for (i, p) in self.order.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(egui::vec2(2.0 * r, 1.6 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(2.0 * r); ui.label(ui_kit::muted(format!("{}", i + 1), 0.85 * r)); });
-                            ui.allocate_ui_with_layout(egui::vec2(14.0 * r, 1.6 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(14.0 * r); ui.label(egui::RichText::new(crate::home::platform_label(p)).size(0.9 * r).color(ui_kit::TEXT())); });
-                            // the first can only go down and the last only up; the other button stays, dimmed, so the columns line up
-                            if ui.add_enabled_ui(i > 0, |ui| ui_kit::button(ui, "UP", Kind::Plain, accent, r)).inner.clicked() { mv = Some((i, i - 1)); }
-                            if ui.add_enabled_ui(i + 1 < n, |ui| ui_kit::button(ui, "DOWN", Kind::Plain, accent, r)).inner.clicked() { mv = Some((i, i + 1)); }
-                        });
-                    }
-                    if let Some((a, b)) = mv { self.order.swap(a, b); self.dup_status = None; }
-                    ui.add_space(0.5 * r);
-                    ui.horizontal(|ui| {
-                        if ui_kit::button(ui, "SAVE ORDER", Kind::Primary, accent, r).clicked() { out = SettingsOut::Priority(self.order.clone()); self.dup_status = Some("Saving...".into()); }
-                        if let Some(m) = &self.dup_status { ui.label(ui_kit::muted(m.clone(), 0.82 * r)); }
-                    });
                 }
                 Tab::Outlines => {
                     if self.outlines_ui(ui, r, accent) { out = SettingsOut::Apply { updates: vec![("card_outlines".to_string(), self.outlines.clone())], tags: false, reviews: false, section: None }; }
@@ -495,16 +477,11 @@ impl SettingsDialog {
                         out = SettingsOut::Apply { updates: vec![("hover_tooltip".to_string(), json!({"library": self.tip_pages[0], "home": self.tip_pages[1], "pick6": self.tip_pages[2], "fields": fields}))], tags: false, reviews: false, section: None };
                     }
                 }),
-                Tab::Advanced => {
-                    let small = |ui: &mut egui::Ui, t: &str| { ui.add_space(0.4 * r); ui.label(egui::RichText::new(t).size(0.72 * r).color(ui_kit::MUTED())); ui.add_space(0.2 * r); };
+                Tab::Updates => {
                     ui.spacing_mut().item_spacing.y = 0.4 * r;
-                    small(ui, "UPDATES");
                     if ui_kit::settings_row(ui, &format!("Auto-check Updates: {}", if self.adv_auto { "ON" } else { "OFF" }), r, false).clicked() { self.adv_auto = !self.adv_auto; out = SettingsOut::Apply { updates: vec![("check_updates".to_string(), json!(self.adv_auto))], tags: false, reviews: false, section: None }; }
                     if ui_kit::settings_row(ui, &format!("Beta updates: {}", if self.adv_beta { "ON" } else { "OFF" }), r, false).clicked() { self.adv_beta = !self.adv_beta; out = SettingsOut::Apply { updates: vec![("beta_updates".to_string(), json!(self.adv_beta))], tags: false, reviews: false, section: None }; }
-                    if ui_kit::settings_row(ui, "Check for Updates", r, false).clicked() { out = SettingsOut::Menu("update"); }
-                    small(ui, "SUPPORT");
-                    if ui_kit::settings_row(ui, "Send Log to Developer", r, false).clicked() { out = SettingsOut::Menu("send_log"); }
-                    if ui_kit::settings_row(ui, "Open Data Folder", r, false).clicked() { open_url = Some(self.dir.to_string_lossy().to_string()); }
+                    if ui_kit::settings_row(ui, "Check Now", r, false).clicked() { out = SettingsOut::Menu("update"); }
                 }
                 Tab::Tuning if self.tune_sec.is_none() => {
                     ui.label(ui_kit::muted("Adjust the formulas behind tag similarity, review scores and Pick 6. Solid lines show your current slider values; dashed lines show what's saved.", 0.8 * r));
@@ -1432,7 +1409,7 @@ mod tests {
     }
     #[test] fn the_dialog_starts_from_the_saved_state_and_clamps() {
         let st = json!({"pick6_staleness_cap_days": 99999, "tag_similarity_smoothing_k": 7, "auto_complete_on_100pct": false});
-        let d = SettingsDialog::open(std::env::temp_dir(), &st, vec!["steam".into(), "gog".into()]);
+        let d = SettingsDialog::open(std::env::temp_dir(), &st);
         assert_eq!(d.vals["pick6_staleness_cap_days"], 2000.0, "out of range: clamped to the slider");
         assert_eq!((d.vals["tag_similarity_smoothing_k"], d.vals["review_half_trust_count"]), (7.0, 10.0));
         assert_eq!((d.flags["auto_complete_on_100pct"], d.flags["auto_promote_unfinished"], d.flags["art_prefer_fit"]), (false, true, true));
@@ -1492,7 +1469,7 @@ mod badge_icon_tests {
         assert!(save_badge_icon(&src, &tmp, "Bad Id").is_err());
         std::fs::write(tmp.join("junk.png"), b"nope").unwrap();
         assert_eq!(save_badge_icon(&tmp.join("junk.png"), &tmp, "gog").unwrap_err(), "Could not process image.");
-        let mut d = SettingsDialog::open(tmp.clone(), &json!({}), vec![]);
+        let mut d = SettingsDialog::open(tmp.clone(), &json!({}));
         d.set_icon("installed", Some(name.clone())); d.set_icon("gog", Some(name.clone()));
         assert_eq!(d.badges["icons"]["installed"], json!(name)); assert_eq!(d.get_icon("gog"), Some(name.clone()));
         d.set_icon("gog", None);
@@ -1507,12 +1484,12 @@ mod edit_button_tests {
     use super::*;
     #[test]
     fn the_edit_button_defaults_to_top_right_and_claiming_a_corner_clears_its_badge() {
-        let mut d = SettingsDialog::open(std::env::temp_dir(), &json!({ "card_badges": { "slots": { "bottom_left": "installed", "top_right": null } } }), vec![]);
+        let mut d = SettingsDialog::open(std::env::temp_dir(), &json!({ "card_badges": { "slots": { "bottom_left": "installed", "top_right": null } } }));
         assert_eq!(d.edit_corner(), "top_right");
         assert_eq!(d.edit_button["pages"]["library"], json!(true));
         d.edit_button["corner"] = json!("bottom_left"); d.badges["slots"]["bottom_left"] = Value::Null;
         assert_eq!(d.edit_corner(), "bottom_left");
-        assert_eq!(SettingsDialog::open(std::env::temp_dir(), &json!({ "edit_button": { "corner": "nowhere" } }), vec![]).edit_corner(), "top_right", "an unknown corner falls back");
+        assert_eq!(SettingsDialog::open(std::env::temp_dir(), &json!({ "edit_button": { "corner": "nowhere" } })).edit_corner(), "top_right", "an unknown corner falls back");
     }
 }
 
@@ -1564,7 +1541,7 @@ mod outline_tests {
     #[test]
     fn the_tab_edits_rules_in_place_and_every_preset_key_is_a_real_filter() {
         for (k, _) in OUTLINE_PRESETS { assert!(pd_filter::shelf::BUILTIN_WHERE.iter().any(|(n, _)| *n == k), "{k}"); }
-        let d = SettingsDialog::open(std::env::temp_dir(), &json!({ "saved_filters": { "Wishlist": { "id": "abc", "tree": {} } } }), vec![]);
+        let d = SettingsDialog::open(std::env::temp_dir(), &json!({ "saved_filters": { "Wishlist": { "id": "abc", "tree": {} } } }));
         assert_eq!(d.outlines["rules"].as_array().unwrap().len(), 5);
         assert_eq!(d.outline_filter_label(Some(&json!({ "type": "saved", "filter_id": "abc" }))), "Wishlist");
         assert_eq!(d.outline_filter_label(Some(&json!({ "type": "saved", "filter_id": "gone" }))), "(deleted filter)");

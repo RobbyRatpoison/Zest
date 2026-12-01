@@ -109,7 +109,8 @@ impl EmulatorsDialog {
         let progress = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
         let (mut remove, mut scan_req, mut scan_all, mut to_add, mut custom_add, mut mode_switch) = (None::<String>, None::<(String, String)>, false, None::<String>, false, None::<Mode>);
         let mut cores_for: Option<(usize, String)> = None; let mut browse_prog: Option<usize> = None; let mut browse_dir: Option<(usize, String)> = None; let mut detect: Option<usize> = None;
-        let res = ui_kit::modal(ctx, "emulators", "Emulators", 46.0, |ui, r| {
+        let res = ui_kit::modal(ctx, "game_sources", ui_kit::SOURCES_TITLE, ui_kit::SOURCES_WIDTH, |ui, r| {
+            ui_kit::source_tabs(ui, "emulators", r);
             ui_kit::style_fields(ui);
             ui.horizontal(|ui| {
                 if ui_kit::pill(ui, "MY EMULATORS", self.mode == Mode::List, accent, 0.8 * r).clicked() { mode_switch = Some(Mode::List); }
