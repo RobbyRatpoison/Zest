@@ -476,10 +476,12 @@ impl SettingsDialog {
                     ui.add_space(0.8 * r);
                     ui.label(egui::RichText::new("Card Tooltip").size(1.0 * r).strong().color(crate::ui_kit::heading()));
                     ui.label(ui_kit::muted("Show an info tooltip when hovering a game cover. Off by default. Choose the pages it appears on, and the details to include. A mouse action above that shows the tooltip works on any page whatever is chosen here.", 0.8 * r));
+                    let click_tip = self.mouse.iter().any(|(_, _, a)| a.as_deref() == Some("tooltip"));
+                    if click_tip { ui.label(ui_kit::muted("Hover is off while a mouse action shows the tooltip.", 0.8 * r)); }
                     let mut tip_changed = false;
-                    ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!click_tip, |ui| ui.horizontal(|ui| {
                         for (i, name) in ["Library page (grid view)", "Home page", "Pick 6 page"].iter().enumerate() { if ui.checkbox(&mut self.tip_pages[i], egui::RichText::new(*name).size(0.88 * r)).changed() { tip_changed = true; } }
-                    });
+                    }));
                     ui.add_space(0.2 * r);
                     egui::Grid::new("tip_fields").num_columns(2).spacing([2.0 * r, 0.2 * r]).show(ui, |ui| {
                         for (n, (key, label)) in TIP_FIELDS.iter().enumerate() {

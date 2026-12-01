@@ -78,9 +78,16 @@ pub fn tip_date(s: &str) -> Option<String> {
     Some(format!("{} {}, {}", names.get(m.checked_sub(1)?)?, d, y))
 }
 
+/// Whether a mouse rule (`card_click_rules`) shows the tooltip; hover then stays off (PlayDate's card_actions.js).
+pub fn tooltip_on_click(state: &serde_json::Value) -> bool {
+    crate::card_actions::rules_from_state(state).iter().any(|r| r.action == "tooltip")
+}
+
 impl HomeData {
     /// The hover tooltip's field list when it is on for `page` (library, home, pick6), else None.
     pub fn tip_fields(&self, page: &str) -> Option<HashSet<String>> {
+        // PlayDate: hover is off on every page while a mouse action shows the tooltip (the page flags stay saved, greyed out in Settings)
+        if tooltip_on_click(&self.state) { return None; }
         let ht = self.state.get("hover_tooltip")?;
         if !ht.get(page).and_then(|v| v.as_bool()).unwrap_or(false) { return None; }
         Some(ht.get("fields").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default())
@@ -310,7 +317,7 @@ impl HomeData {
     /// The tooltip's field list regardless of the page flags (for the `tooltip` click rule).
     pub fn tip_fields_any(&self) -> HashSet<String> {
         self.state.get("hover_tooltip").and_then(|h| h.get("fields")).and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_else(|| ["description", "playtime", "hltb", "last_played", "date_added", "release_date", "platform", "community_score", "metacritic", "developers", "publishers"].iter().map(|s| s.to_string()).collect())
+            .unwrap_or_else(|| ["cover_alt", "description", "playtime", "hltb", "last_played", "date_added", "release_date", "platform", "community_score", "metacritic", "developers", "publishers"].iter().map(|s| s.to_string()).collect())
     }
     /// HLTB minutes (main, extras, completionist) for the tooltip's three-column block.
     pub fn tip_hltb(&self, appid: i64) -> [f64; 3] {

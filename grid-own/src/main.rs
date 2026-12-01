@@ -245,6 +245,15 @@ struct ResizeLog { recs: Vec<FrameRec>, last_w: usize, last_change: Option<Insta
 #[derive(Clone, Copy, PartialEq)]
 enum Page { Home, Library, Pick }
 
+/// An image filling `size` the way CSS `object-fit: cover` does: scaled to cover the frame, the overflow cropped evenly from both sides.
+fn cover_image(tex: &egui::TextureHandle, size: egui::Vec2) -> egui::Image<'static> {
+    let [w, h] = tex.size();
+    let (img, frame) = (w as f32 / h.max(1) as f32, size.x / size.y);
+    let uv = if img > frame { let u = frame / img; egui::Rect::from_min_max(egui::pos2((1.0 - u) / 2.0, 0.0), egui::pos2((1.0 + u) / 2.0, 1.0)) }
+             else { let v = img / frame; egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - v) / 2.0), egui::pos2(1.0, (1.0 + v) / 2.0)) };
+    egui::Image::new((tex.id(), size)).uv(uv).corner_radius(4)
+}
+
 /// The Home page's data, cover cache and what the last frame looked like.
 /// Watches the Steam library folders for manifest changes (a game installed, finished downloading, updated or removed) and wakes the UI.
 struct SteamWatch { _watcher: notify::RecommendedWatcher, rx: std::sync::mpsc::Receiver<()> }
@@ -1341,6 +1350,7 @@ struct Own {
     tip_quals: Option<(i64, Option<pagywosg_dialog::PagPanel>)>,
     tip_fields: Option<std::collections::HashSet<String>>,
     tip_since: Option<(i64, Instant)>,
+    tip_cover: Option<((i64, bool, Option<std::time::SystemTime>), Option<egui::TextureHandle>)>,   // the tooltip's other-orientation cover: (appid, tall, file mtime) and its texture
     list_mode: bool,   // the Library's list view (state artwork_orientation = list), chosen at start
     list_sel: Option<i64>,
     list_saved: Option<i64>,   // the selection last written to state.json (`zest_list_selected`)
@@ -1812,7 +1822,11 @@ impl Own {
         if fields.contains("publishers") && !f.publishers.is_empty() { rows.push(("Publisher".into(), f.publishers.split(',').collect::<Vec<_>>().join(", "))); }
         let desc = if fields.contains("description") && !f.description.is_empty() { let d = &f.description; Some(if d.chars().count() > 400 { format!("{}...", d.chars().take(397).collect::<String>().trim_end()) } else { d.clone() }) } else { None };
         let quals = self.tip_quals.as_ref().filter(|q| q.0 == id).and_then(|q| q.1.clone());
-        if rows.is_empty() && desc.is_none() && quals.is_none() && !(fields.contains("hltb") && hltb.iter().any(|v| *v > 0.0)) { return; }
+        // info_tip.js `cover_alt`: the cover in the other orientation. A horizontal Library shows the tall cover beside the text; everywhere else
+        // (vertical Library, Home, Pick 6) the wide art sits above it in the 616:353 card frame.
+        let tall = self.page == Page::Library && !self.list_mode && grid_core::is_horizontal();
+        let cover = if fields.contains("cover_alt") { self.tip_cover_texture(ctx, id, tall) } else { None };
+        if rows.is_empty() && desc.is_none() && quals.is_none() && cover.is_none() && !(fields.contains("hltb") && hltb.iter().any(|v| *v > 0.0)) { return; }
         let screen = ctx.content_rect();
         // last frame's size of this tooltip (a first guess before it has been drawn)
         let tip_size = ctx.memory(|m| m.area_rect(egui::Id::new(("card_tip", id)))).map_or(egui::vec2(330.0, 220.0), |r| r.size());
@@ -1821,7 +1835,8 @@ impl Own {
         egui::Area::new(egui::Id::new(("card_tip", id))).order(egui::Order::Tooltip).pivot(pivot).fixed_pos(pos).constrain(true).interactable(false).fade_in(false).show(ctx, |ui| {
             egui::Frame::new().fill(egui::Color32::from_rgb(t.bg_surface.0, t.bg_surface.1, t.bg_surface.2)).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(t.border.0, t.border.1, t.border.2)))
                 .corner_radius(7).inner_margin(egui::Margin::symmetric(12, 9)).shadow(egui::Shadow { offset: [0, 4], blur: 18, spread: 0, color: egui::Color32::from_black_alpha(115) }).show(ui, |ui| {
-                ui.set_max_width(330.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let body = |ui: &mut egui::Ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if let Some(d) = &desc { ui.label(egui::RichText::new(d).size(0.95 * r).color(bright)); ui.add_space(6.0); }
                 for (k, v) in &rows {
@@ -1842,8 +1857,38 @@ impl Own {
                     if !(rows.is_empty() && desc.is_none()) { ui.add_space(6.0); ui.separator(); ui.add_space(4.0); }
                     pagywosg_dialog::panel_ui(ui, r, p, true, dim, bright);
                 }
+                };
+                let has_text = !(rows.is_empty() && desc.is_none() && quals.is_none() && !(fields.contains("hltb") && hltb.iter().any(|v| *v > 0.0)));
+                match &cover {
+                    Some(tex) if tall => {
+                        // the tall cover at 2:3 beside the text (PlayDate: min 270px high, max 260px wide)
+                        ui.horizontal_top(|ui| {
+                            ui.add(cover_image(tex, egui::vec2(180.0, 270.0)));
+                            if has_text { ui.add_space(10.0); ui.vertical(|ui| { ui.set_max_width(340.0); body(ui); }); }
+                        });
+                    }
+                    Some(tex) => {
+                        ui.set_width(330.0);
+                        ui.add(cover_image(tex, egui::vec2(330.0, 330.0 * 353.0 / 616.0)));
+                        if has_text { ui.add_space(6.0); body(ui); }
+                    }
+                    None => { ui.set_max_width(330.0); body(ui); }
+                }
             });
         });
+    }
+
+    /// The other-orientation cover for the tooltip, decoded once per game (and again when the file changes). None when the game has no such art.
+    fn tip_cover_texture(&mut self, ctx: &egui::Context, appid: i64, tall: bool) -> Option<egui::TextureHandle> {
+        let path = self.root.join("static/img/library").join(if tall { "vertical" } else { "horizontal" }).join(format!("{appid}.jpg"));
+        let key = (appid, tall, std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+        if let Some((k, t)) = &self.tip_cover { if *k == key { return t.clone(); } }
+        let tex = key.2.and_then(|_| image::open(&path).ok()).map(|im| {
+            let rgba = im.thumbnail(660, 660).to_rgba8();   // twice the tooltip's width, sharp on a scaled display
+            ctx.load_texture(format!("tip_cover_{appid}_{tall}"), egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), egui::TextureOptions::LINEAR)
+        });
+        self.tip_cover = Some((key, tex.clone()));
+        tex
     }
 
     /// A badge icon from `static/img/badges/` (uploaded in the Card Badges settings), decoded once.
@@ -5337,7 +5382,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let mut app = Own {
         window: None, surface: None, ctx, egui_winit: None,
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: false, win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: false, win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
         next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
