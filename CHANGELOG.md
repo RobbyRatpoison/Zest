@@ -8,6 +8,11 @@ Epic games without the Epic Games Launcher, plus fixes.
 ### New
 - Epic Games: Zest can download, update and start Epic games itself, no Epic Games Launcher needed. Opt in under Plugins > Epic Games. Games run through Proton or Wine outside Windows.
 
+### Improvements
+- A shorter menu. Stores, Emulators and Add Game are tabs of one Game Sources window, with Steam at the top of Stores. Duplicates, Blacklist & Junk Finder and HowLongToBeat Matches are under Library Tools.
+- Duplicates: platform priority and hiding moved in from Settings, next to the suggestions.
+- Settings regrouped: Game Cards (badges, outlines, tooltip, mouse actions), Pages (startup page, Edit Home Layout) and Updates are their own groups. Send Log to Developer is at the bottom of the list.
+
 ### Fixes
 - Horizontal Library: replaced cover art now shows on the cards (it stayed on the old picture).
 - Card tooltip: the other-orientation cover shows again.
