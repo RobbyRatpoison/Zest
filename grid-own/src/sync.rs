@@ -201,6 +201,11 @@ impl JobQueue {
         let pending = kind.resume_name().map(|n| pd_filter::pending_jobs::add(&self.db, n, &label, None, &appids));
         self.items.push(Queued { ctx, kind, appids, label, platform: None, pending });
     }
+    /// An install asked for while another job runs: first in line (installs are not continued after a quit, so it has no entry in the pending file).
+    pub fn push_front_install(&mut self, ctx: egui::Context, platform: String, appid: i64, label: String) {
+        self.items.insert(0, Queued { ctx, kind: Kind::PluginInstall, appids: vec![appid], label, platform: Some(platform), pending: None });
+    }
+    pub fn has_label(&self, label: &str) -> bool { self.items.iter().any(|q| q.label == label) }
     /// A job left over from the last run: it keeps its entry (and id) in the file.
     pub fn push_resumed(&mut self, ctx: egui::Context, kind: Kind, e: pd_filter::pending_jobs::Entry) {
         pd_filter::pending_jobs::put_back(&self.db, &e);

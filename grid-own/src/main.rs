@@ -955,7 +955,7 @@ impl HomeState {
         }
         // covers of new games run beside the details being filled in: a queued cover job goes to its own slot at once, the job behind it starts in the main one
         if self.fill_art.is_none() && self.job_queue.first_kind() == Some(sync::Kind::Art) { if let Some(q) = self.job_queue.take_first() { self.art_to_fill = true; self.next_pending = q.pending; self.start_job(&q.ctx, q.kind, None, None, q.appids, &q.label, None); } }
-        if self.sync.is_none() { if let Some(q) = self.job_queue.take_first() { self.next_pending = q.pending; self.start_job(&q.ctx, q.kind, None, q.platform, q.appids, &q.label, None); } }
+        if self.sync.is_none() { if let Some(q) = self.job_queue.take_first() { self.next_pending = q.pending; if q.kind == sync::Kind::PluginInstall { self.install_target = q.appids.first().copied(); } self.start_job(&q.ctx, q.kind, None, q.platform, q.appids, &q.label, None); } }
         let Some(j) = self.sync.as_mut() else { return };
         let polled = j.poll();
         let (is_art, n_done) = (j.label.starts_with("Art"), j.done + j.failed);
@@ -1024,6 +1024,13 @@ impl HomeState {
     fn begin_install(&mut self, appid: i64, platform: &str, name: &str) {
         let label = format!("Installing {name}");
         let Some(ctx) = self.companion_ctx.clone() else { return };
+        // another job running: the install waits its turn instead of being dropped (it starts when the running job ends, ahead of the jobs already waiting)
+        if self.sync.is_some() {
+            if self.job_queue.has_label(&label) { self.toast(format!("{name} is already waiting to install")); return; }
+            self.job_queue.push_front_install(ctx, platform.to_string(), appid, label);
+            self.toast(format!("{name} will install when the current job ends"));
+            return;
+        }
         self.install_target = Some(appid);
         self.start_job(&ctx, sync::Kind::PluginInstall, None, Some(platform.to_string()), vec![appid], &label, None);
     }

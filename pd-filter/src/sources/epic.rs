@@ -311,8 +311,8 @@ impl EpicSource {
         use super::epic_install as ei;
         let s = |k: &str| marker.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let exe = ei::launch_exe_path(dir, &s("launch_exe")).ok_or_else(|| format!("{} is missing from the game folder; install the game again", s("launch_exe")))?;
+        let code = self.exchange_code()?;   // first: it refreshes the sign-in, which also restores a lost account id
         let (account, display) = self.account().ok_or("Connect your Epic Games account (Plugins) to play games Zest downloaded")?;
-        let code = self.exchange_code()?;
         let ovt = if marker.get("ownership_token").and_then(|v| v.as_bool()) == Some(true) {
             let tok = self.ownership_token(&s("namespace"), &s("catalog_id"))?;
             let file = dir.join(".zest-epic.ovt");
@@ -356,6 +356,10 @@ impl EpicSource {
         let j = self.token_post(&format!("grant_type=refresh_token&refresh_token={}", enc(&refresh))).map_err(|e| match e { EpicErr::Auth(_) => EpicErr::Auth(EXPIRED.into()), o => o })?;
         let at = sv(&j, "access_token").unwrap_or("").to_string();
         self.set("access_token", Some(&at));
+        // the account id and name live in config.json, the tokens in the keyring: a config.json replaced since the sign-in (a restore, a copied folder) loses only them,
+        // and a game Zest downloaded cannot start without the id. Every refresh answers with both, so they are put back here.
+        if self.secret("account_id").is_none() { if let Some(a) = sv(&j, "account_id").filter(|a| !a.is_empty()) { self.set("account_id", Some(a)); } }
+        if self.secret("display_name").is_none() { if let Some(n) = sv(&j, "displayName").filter(|n| !n.is_empty()) { self.set("display_name", Some(n)); } }
         if let Some(rt) = sv(&j, "refresh_token").filter(|r| !r.is_empty()) { self.set("refresh_token", Some(rt)); }
         let secs = j.get("expires_in").and_then(|e| e.as_i64().or_else(|| e.as_str()?.parse().ok())).unwrap_or(7200);
         *self.token.lock().unwrap() = Some((at.clone(), Instant::now() + Duration::from_secs((secs - 60).max(0) as u64)));
@@ -888,6 +892,14 @@ mod behaviour {
         // a folder Zest downloaded counts whatever the launcher says; one whose folder is gone does not
         assert_eq!(rows.iter().map(|r| (r.platform_id.as_str(), r.installed)).collect::<Vec<_>>(), vec![("1", true), ("2", false), ("3", false), ("5", false), ("4", true)]);
         assert_eq!(rows[0].install_path.as_deref(), Some(&*pfx.join("drive_c/Program Files/Epic Games/GameOne").to_string_lossy()));
+    }
+    #[test] fn a_lost_account_id_comes_back_with_the_next_token_refresh() {
+        // the tokens survived in the keyring but config.json lost the id and name (a restore, a copied folder): a launch would refuse without the id
+        let (s, _, d) = setup("lostid", site(), true);
+        for k in ["account_id", "display_name"] { crate::account::plugin_secret_set(&d, "epic_games", k, None).unwrap(); }
+        assert_eq!(s.account(), None);
+        assert_eq!(s.exchange_code().unwrap(), "EX1");
+        assert_eq!(s.account(), Some(("acc".to_string(), "Rob".to_string())));
     }
     #[test] fn with_the_opt_in_zest_downloads_starts_and_removes_a_game_itself() {
         let (s, site, d) = setup("native", site(), true);
