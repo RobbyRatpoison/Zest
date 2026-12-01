@@ -612,7 +612,9 @@ pub mod tests {
         assert!(!needs_ownership_token(&serde_json::json!({"customAttributes": {"OwnershipToken": {"value": "false"}}})) && !needs_ownership_token(&serde_json::json!({})));
         let d = root("exe"); std::fs::create_dir_all(d.join("Bin")).unwrap(); std::fs::write(d.join("Bin/Game.exe"), b"MZ").unwrap();
         assert_eq!(launch_exe_path(&d, "Bin\\Game.exe"), Some(d.join("Bin/Game.exe")));
-        assert_eq!(launch_exe_path(&d, "bin/GAME.EXE"), Some(d.join("Bin/Game.exe")), "case is ignored, as on Windows");
+        // case is ignored, as on Windows: on a case-sensitive disk the file's own spelling comes back; Windows and macOS disks find it under the manifest's spelling
+        let got = launch_exe_path(&d, "bin/GAME.EXE").expect("found whatever the case");
+        assert!(got.is_file() && got.to_string_lossy().to_lowercase() == d.join("Bin/Game.exe").to_string_lossy().to_lowercase(), "{got:?}");
         assert_eq!(launch_exe_path(&d, "../x.exe"), None); assert_eq!(launch_exe_path(&d, "Missing.exe"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
