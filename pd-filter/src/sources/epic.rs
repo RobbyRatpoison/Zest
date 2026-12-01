@@ -322,7 +322,9 @@ impl EpicSource {
         let args = ei::launch_args(&s("launch_command"), &s("app_name"), &s("namespace"), &account, &display, &code, ovt.as_deref());
         let cwd = exe.parent().map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
         log(&format!("Epic: starting {} ({}) from {}", g.name, s("app_name"), exe.display()));
-        let action = if cfg!(windows) { Action::Spawn { program: exe.to_string_lossy().to_string(), args, dir: Some(cwd.to_string_lossy().to_string()), env: vec![] } }
+        // a native build (the Mac build on a Mac) runs as it is; a Windows build outside Windows runs in the game's own prefix
+        let native = cfg!(windows) || (s("platform") == "Mac" && cfg!(target_os = "macos"));
+        let action = if native { Action::Spawn { program: exe.to_string_lossy().to_string(), args, dir: Some(cwd.to_string_lossy().to_string()), env: vec![] } }
             else { crate::wine::launch_action_full(&exe, &self.native_prefix(g.appid), &args, Some(&cwd), &[])? };
         Ok(Launch { action, record: true })
     }
@@ -482,7 +484,8 @@ impl LibrarySource for EpicSource {
         use super::epic_install as ei;
         let Some((dir, marker)) = Self::native_marker(g) else { return Ok(None) };
         let s = |k: &str| marker.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let build = self.native_build("Windows", &s("namespace"), &s("catalog_id"), &s("app_name"))?;
+        let platform = if s("platform") == "Mac" { "Mac" } else { "Windows" };
+        let build = self.native_build(platform, &s("namespace"), &s("catalog_id"), &s("app_name"))?;
         if build.build_version.is_empty() || build.build_version == s("build_version") { return Ok(None); }
         let fetch = |u: &str| -> Result<Vec<u8>, String> {
             let (st, b) = self.http.get_bytes(u, &[("User-Agent", "EpicGamesLauncher/16.0.0")], Duration::from_secs(60)).map_err(|e| e.to_string())?;
@@ -499,7 +502,14 @@ impl LibrarySource for EpicSource {
         use super::epic_install as ei;
         let (ns, cid, app) = self.ids_of(g)?;
         progress(&format!("{}: asking Epic for the download", g.name), 0, 0);
-        let build = self.native_build("Windows", &ns, &cid, &app)?;
+        // a Mac takes the game's own Mac build when Epic has one (Wine on macOS cannot draw most DirectX 11 games); everything else takes the Windows build.
+        // An installed game keeps the build it has.
+        let installed_platform = Self::native_marker(g).and_then(|(_, m)| m.get("platform").and_then(|p| p.as_str()).map(String::from));
+        let order: Vec<&str> = match installed_platform.as_deref() { Some(p) => vec![if p == "Mac" { "Mac" } else { "Windows" }], None => ei::native_platforms(cfg!(target_os = "macos")) };
+        let mut last_err = String::new();
+        let mut found = None;
+        for p in &order { match self.native_build(p, &ns, &cid, &app) { Ok(b) => { found = Some((*p, b)); break; } Err(e) => last_err = e } }
+        let (platform, build) = found.ok_or(last_err)?;
         let fetch = |u: &str| -> Result<Vec<u8>, String> {
             let (st, b) = self.http.get_bytes(u, &[("User-Agent", "EpicGamesLauncher/16.0.0")], Duration::from_secs(60)).map_err(|e| e.to_string())?;
             if st != 200 { return Err(format!("HTTP {st}")); }
@@ -532,7 +542,7 @@ impl LibrarySource for EpicSource {
         let _ = std::fs::write(dir.join(NATIVE_MANIFEST), &raw);
         if !m.prereq_path.is_empty() { log(&format!("Epic install: {:?} lists a prerequisite installer ({} {}), not run", g.name, m.prereq_path, m.prereq_args)); }
         let ownership = self.catalog_item(&ns, &cid).map_or(false, |e| ei::needs_ownership_token(&e));
-        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "build_version": build.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
+        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "platform": platform, "build_version": build.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
         std::fs::write(dir.join(NATIVE_MARKER), serde_json::to_string_pretty(&marker).unwrap_or_default()).map_err(|e| format!("Could not finish the install: {e}"))?;
         let note = if m.launch_exe.to_lowercase().contains("uplaylaunch") { Some(format!("Installed {}. It starts through Ubisoft Connect, which needs to be installed too.", g.name)) }
             else if old.is_some() { Some(format!("Updated {} to {}. Launch it again to play.", g.name, build.build_version)) } else { None };

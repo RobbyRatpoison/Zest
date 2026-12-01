@@ -295,6 +295,9 @@ pub fn decode_chunk(bytes: &[u8], want: &ChunkInfo) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+/// Which of Epic's builds to try, best first. A Mac takes its own build when the game has one.
+pub fn native_platforms(mac: bool) -> Vec<&'static str> { if mac { vec!["Mac", "Windows"] } else { vec!["Windows"] } }
+
 /// The v2 assets address for one game.
 pub fn assets_url(platform: &str, namespace: &str, catalog_id: &str, app_name: &str) -> String {
     let e = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.~".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect::<String>();
@@ -608,6 +611,8 @@ pub mod tests {
             assert!(a.iter().any(|x| x == want), "{want} in {a:?}");
         }
         assert!(!launch_args("", "A", "n", "a", "d", "c", None).iter().any(|x| x.starts_with("-epicovt")));
+        assert_eq!(native_platforms(true), ["Mac", "Windows"], "a Mac tries the game's Mac build first");
+        assert_eq!(native_platforms(false), ["Windows"]);
         assert!(needs_ownership_token(&serde_json::json!({"customAttributes": {"OwnershipToken": {"type": "STRING", "value": "true"}}})));
         assert!(!needs_ownership_token(&serde_json::json!({"customAttributes": {"OwnershipToken": {"value": "false"}}})) && !needs_ownership_token(&serde_json::json!({})));
         let d = root("exe"); std::fs::create_dir_all(d.join("Bin")).unwrap(); std::fs::write(d.join("Bin/Game.exe"), b"MZ").unwrap();
