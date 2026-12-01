@@ -13,6 +13,7 @@ pub mod battle_net;
 pub mod ea_app;
 pub mod ea_manifest;
 pub mod epic;
+pub mod epic_install;
 pub mod folder;
 pub mod gog;
 pub mod gog_install;
