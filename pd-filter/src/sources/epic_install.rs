@@ -409,6 +409,51 @@ pub fn download(root: &Path, m: &Manifest, base: &str, fetch: Fetch, cancelled: 
     Ok(out)
 }
 
+/// The manifest's launch command as separate arguments: whitespace splits, double quotes group (and are dropped).
+pub fn split_command(cmd: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut have) = (vec![], String::new(), false, false);
+    for c in cmd.chars() {
+        match c {
+            '"' => { quoted = !quoted; have = true; }
+            c if c.is_whitespace() && !quoted => { if have || !cur.is_empty() { out.push(std::mem::take(&mut cur)); have = false; } }
+            c => cur.push(c),
+        }
+    }
+    if have || !cur.is_empty() { out.push(cur); }
+    out
+}
+
+/// Does the catalog entry say the game reads an ownership token at start (`customAttributes.OwnershipToken` = "true")?
+pub fn needs_ownership_token(catalog_entry: &Value) -> bool {
+    catalog_entry.pointer("/customAttributes/OwnershipToken/value").and_then(|v| v.as_str()).map_or(false, |v| v.eq_ignore_ascii_case("true"))
+}
+
+/// What a game launched by Epic's own launcher is told: the manifest's launch command, then the login Epic's online services read (an exchange code the game trades for
+/// its own session), the app and sandbox, and the ownership token file when the game needs one. `ovt` is the token file's path as the game sees it (a Windows path in Wine).
+pub fn launch_args(launch_command: &str, app_name: &str, namespace: &str, account_id: &str, display_name: &str, exchange_code: &str, ovt: Option<&str>) -> Vec<String> {
+    let mut a = split_command(launch_command);
+    a.extend([
+        "-AUTH_LOGIN=unused".to_string(), format!("-AUTH_PASSWORD={exchange_code}"), "-AUTH_TYPE=exchangecode".to_string(),
+        format!("-epicapp={app_name}"), "-epicenv=Prod".to_string(), "-EpicPortal".to_string(),
+        format!("-epicusername={display_name}"), format!("-epicuserid={account_id}"), "-epiclocale=en".to_string(), format!("-epicsandboxid={namespace}"),
+    ]);
+    if let Some(p) = ovt { a.push(format!("-epicovt={p}")); }
+    a
+}
+
+/// The file the manifest says starts the game, inside `install` (None when it would leave the folder or is not there). Letter case is ignored, as on Windows: manifests
+/// can name `WheelsOfAurelia.exe` for a file stored as `WheelsofAurelia.exe`.
+pub fn launch_exe_path(install: &Path, launch_exe: &str) -> Option<PathBuf> {
+    let mut p = install.to_path_buf();
+    for part in safe_rel(launch_exe)?.split('/') {
+        let exact = p.join(part);
+        p = if exact.exists() { exact } else {
+            std::fs::read_dir(&p).ok()?.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(part)).map(|n| p.join(n))?
+        };
+    }
+    p.is_file().then_some(p)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -523,6 +568,24 @@ pub mod tests {
         let mut body = W::default(); body.u32(1_000_000).u8(0);
         let mut out = W::default(); out.u32(MANIFEST_MAGIC).u32(41).u32(body.0.len() as u32).u32(body.0.len() as u32); out.0.extend_from_slice(&sha1(&body.0)); out.u8(0).u32(18); out.0.extend_from_slice(&body.0);
         assert!(parse_manifest(&out.0).is_err());
+    }
+
+    #[test] fn launch_arguments_carry_the_command_the_login_and_the_token_file() {
+        assert_eq!(split_command(r#"-dx11 -ini:Engine:[A]:b=True "-path=C:\My Games" "#), vec!["-dx11", "-ini:Engine:[A]:b=True", "-path=C:\\My Games"]);
+        assert!(split_command("  ").is_empty()); assert_eq!(split_command(r#""""#), vec![""]);
+        let a = launch_args("-dx11", "Escolar", "ns1", "acc", "Rob", "CODE", Some("C:\\users\\x\\t.ovt"));
+        assert_eq!(a[0], "-dx11");
+        for want in ["-AUTH_PASSWORD=CODE", "-AUTH_TYPE=exchangecode", "-epicapp=Escolar", "-epicuserid=acc", "-epicusername=Rob", "-epicsandboxid=ns1", "-EpicPortal", "-epicovt=C:\\users\\x\\t.ovt"] {
+            assert!(a.iter().any(|x| x == want), "{want} in {a:?}");
+        }
+        assert!(!launch_args("", "A", "n", "a", "d", "c", None).iter().any(|x| x.starts_with("-epicovt")));
+        assert!(needs_ownership_token(&serde_json::json!({"customAttributes": {"OwnershipToken": {"type": "STRING", "value": "true"}}})));
+        assert!(!needs_ownership_token(&serde_json::json!({"customAttributes": {"OwnershipToken": {"value": "false"}}})) && !needs_ownership_token(&serde_json::json!({})));
+        let d = root("exe"); std::fs::create_dir_all(d.join("Bin")).unwrap(); std::fs::write(d.join("Bin/Game.exe"), b"MZ").unwrap();
+        assert_eq!(launch_exe_path(&d, "Bin\\Game.exe"), Some(d.join("Bin/Game.exe")));
+        assert_eq!(launch_exe_path(&d, "bin/GAME.EXE"), Some(d.join("Bin/Game.exe")), "case is ignored, as on Windows");
+        assert_eq!(launch_exe_path(&d, "../x.exe"), None); assert_eq!(launch_exe_path(&d, "Missing.exe"), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test] fn json_manifests_use_blobs_for_numbers() {

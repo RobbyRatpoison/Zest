@@ -27,6 +27,8 @@ const GQL_HEADERS: &[(&str, &str)] = &[
     ("Content-Type", "application/json"), ("Referer", "https://store.epicgames.com/"), ("Origin", "https://store.epicgames.com"),
 ];
 const EXPIRED: &str = "Epic Games session expired, please connect again.";
+const EXCHANGE_URL: &str = "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/exchange";
+const OWNERSHIP_URL: &str = "https://ecommerceintegration-public-service-ecomprod02.ol.epicgames.com/ecommerceintegration/api/public/platforms/EPIC/identities";
 
 const RATINGS_QUERY: &str = "query getProductResult($sandboxId: String!, $locale: String!) { RatingsPolls { getProductResult(sandboxId: $sandboxId, locale: $locale) { averageRating pollResult { id total } } } }";
 const ELEMENT: &str = "title namespace offerType productSlug urlSlug description tags { id } pcReleaseDate releaseDate offerMappings { pageSlug pageType } catalogNs { mappings(pageType: \"productHome\") { pageSlug pageType } }";
@@ -249,6 +251,40 @@ pub struct EpicSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, t
 
 impl EpicSource {
     pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { EpicSource { http, config_dir, db, token: Mutex::new(None), tags: Mutex::new(HashMap::new()) } }
+
+    // ---- native install (epic_install.rs does the files; these are the signed-in calls it needs)
+
+    /// Where a game's current build is: the v2 assets answer for one platform (`Windows` or `Mac`).
+    pub fn native_build(&self, platform: &str, namespace: &str, catalog_id: &str, app_name: &str) -> Result<super::epic_install::BuildInfo, String> {
+        let r = self.api_get(&super::epic_install::assets_url(platform, namespace, catalog_id, app_name), 30).map_err(|e| e.text())?;
+        if r.status == 404 { return Err(format!("Epic has no {platform} download for this game")); }
+        if r.status != 200 { return Err(format!("Epic did not say where the game's files are (HTTP {})", r.status)); }
+        super::epic_install::parse_assets(&r.body)
+    }
+    /// The game's catalog entry (custom attributes say whether it needs an ownership token, and give cloud-save folders and the like).
+    pub fn catalog_item(&self, namespace: &str, catalog_id: &str) -> Option<Value> {
+        let u = format!("{CATALOG_URL}/{}/bulk/items?id={}&country=US&locale=en&includeMainGameDetails=true", enc(namespace), enc(catalog_id));
+        let r = self.api_get(&u, 25).ok().filter(|r| r.status == 200)?;
+        serde_json::from_str::<Value>(&r.body).ok()?.get(catalog_id).cloned().filter(|v| !v.is_null())
+    }
+    /// A one-time code the game trades for its own Epic session (games that use Epic's online services refuse to start without one).
+    pub fn exchange_code(&self) -> Result<String, String> {
+        let r = self.api_get(EXCHANGE_URL, 15).map_err(|e| e.text())?;
+        if r.status != 200 { return Err(format!("Epic did not hand out a login code for the game (HTTP {})", r.status)); }
+        serde_json::from_str::<Value>(&r.body).ok().and_then(|v| sv(&v, "code").filter(|c| !c.is_empty()).map(String::from)).ok_or_else(|| "Epic's login code answer was not readable".to_string())
+    }
+    /// The ownership token some DRM-protected games read from a file at start.
+    pub fn ownership_token(&self, namespace: &str, catalog_id: &str) -> Result<String, String> {
+        let account = self.secret("account_id").ok_or("Epic Games account not connected.")?;
+        let at = self.access_token().map_err(|e| e.text())?;
+        let body = format!("nsCatalogItemId={}", enc(&format!("{namespace}:{catalog_id}")));
+        let r = self.http.post(&format!("{OWNERSHIP_URL}/{}/ownershipToken", enc(&account)), &[("Authorization", &format!("Bearer {at}")), ("Content-Type", "application/x-www-form-urlencoded")], &body, Duration::from_secs(20))
+            .map_err(|e| { log(&format!("Epic: {e}")); "Could not reach Epic.".to_string() })?;
+        if r.status != 200 || r.body.is_empty() { return Err(format!("Epic did not hand out the game's ownership token (HTTP {})", r.status)); }
+        Ok(r.body)
+    }
+    /// (account id, display name) of the connected account, for the game's own login.
+    pub fn account(&self) -> Option<(String, String)> { Some((self.secret("account_id")?, self.secret("display_name").unwrap_or_default())) }
     /// Hands a launcher link to the system: Windows and macOS open it; on Linux the launcher runs in its Wine prefix, which takes the link through `wine start`.
     fn send(&self, url: String) -> Result<Action, String> {
         if !cfg!(target_os = "linux") { return Ok(Action::OpenUrl(url)); }
