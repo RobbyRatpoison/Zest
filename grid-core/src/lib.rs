@@ -68,6 +68,9 @@ pub const SECTION_GAP: f32 = 10.0;
 /// Horizontal covers (the Library's wide view): card shape 616:353 instead of 2:3, own cover folder and own packs. Chosen once at start.
 pub static HORIZONTAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn is_horizontal() -> bool { HORIZONTAL.load(Relaxed) }
+/// The cover shape, passed to the pack builder child: it starts before the app reads `state.json`, so without this it always worked on the vertical packs and a
+/// horizontal Library never saw replaced art.
+fn view_arg() -> &'static str { if is_horizontal() { "--horizontal" } else { "--vertical" } }
 /// Card height for a card width in the current shape.
 pub fn card_h(w: u32) -> u32 { if is_horizontal() { (w as f32 * 353.0 / 616.0).round() as u32 } else { w * 3 / 2 } }
 fn covers_dir(root: &std::path::Path) -> PathBuf { root.join(if is_horizontal() { "static/img/library/horizontal" } else { "static/img/library/vertical" }) }
@@ -361,7 +364,7 @@ pub fn build_tier_async(root: &PathBuf, width: u32) -> Arc<std::sync::atomic::At
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (d2, root) = (done.clone(), root.clone());
     std::thread::spawn(move || {
-        let _ = background(self_exe()).arg(&root).arg("--build-tier").arg(width.to_string()).status();
+        let _ = background(self_exe()).arg(&root).arg("--build-tier").arg(width.to_string()).arg(view_arg()).status();
         d2.store(true, Relaxed);
     });
     done
@@ -387,7 +390,7 @@ pub fn update_packs_async(root: &PathBuf) -> PackJob {
     let (done, changed, root) = (job.done.clone(), job.changed.clone(), root.clone());
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
-        let child = background(self_exe()).arg(&root).arg("--update-packs").stdout(std::process::Stdio::piped()).spawn();
+        let child = background(self_exe()).arg(&root).arg("--update-packs").arg(view_arg()).stdout(std::process::Stdio::piped()).spawn();
         if let Ok(mut c) = child {
             if let Some(out) = c.stdout.take() {
                 for line in BufReader::new(out).lines().flatten() { if let Some(id) = line.strip_prefix("changed ").and_then(|v| v.parse::<i64>().ok()) { changed.lock().unwrap().push(id); } }
@@ -403,6 +406,7 @@ pub fn update_packs_async(root: &PathBuf) -> PackJob {
 /// worker threads' memory never lands in the app). Returns true if it did a build and main should exit.
 pub fn run_builder_mode(root: &PathBuf) -> bool {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--horizontal") { HORIZONTAL.store(true, Relaxed); } else if args.iter().any(|a| a == "--vertical") { HORIZONTAL.store(false, Relaxed); }
     if args.iter().any(|a| a == "--build-pack") { update_pack(root, PREVIEW_PACK, TINY_W, card_h(TINY_W), 80); return true; }
     if let Some(i) = args.iter().position(|a| a == "--build-tier") {
         let w: u32 = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(208);
@@ -423,7 +427,7 @@ fn ensure_packs(root: &PathBuf) {
     let exe = self_exe();
     if !pack_path(root, PREVIEW_PACK).exists() {
         let t = Instant::now();
-        let _ = background(exe.clone()).arg(root).arg("--build-pack").status();
+        let _ = background(exe.clone()).arg(root).arg("--build-pack").arg(view_arg()).status();
         println!("{:<34} {:.1}s (one-time)", "preview pack built", t.elapsed().as_secs_f32());
     }
     if find_active_tier(root).is_none() {
