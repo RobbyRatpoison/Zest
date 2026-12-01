@@ -910,7 +910,7 @@ mod behaviour {
         crate::wine::TEST_RUNTIME.with(|t| *t.borrow_mut() = Some(Ok(crate::wine::Runtime::Wine { wine: "/usr/bin/wine".into() })));
         let l = s.launch(&inst).unwrap(); assert!(l.record);
         let Action::Spawn { program, args, .. } = l.action else { panic!("not a spawn") };
-        let all = format!("{program} {}", args.join(" "));
+        let all = format!("{program} {}", args.join(" ")).replace('\\', "/");   // Windows paths use backslashes
         assert!(all.contains("Bin/Game.exe") && all.contains("-AUTH_PASSWORD=EX1") && all.contains("-epicapp=Real1") && all.contains("-epicuserid=acc") && !all.contains("-epicovt"), "{all}");
         // updates: none while the installed build is the store's; a different store build is offered, with its download size, and installs in place
         assert!(s.updates_itself(&inst) && !s.updates_itself(&GameRef { installed: false, ..inst.clone() }));

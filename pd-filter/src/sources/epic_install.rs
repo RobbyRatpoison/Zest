@@ -614,7 +614,8 @@ pub mod tests {
         assert_eq!(launch_exe_path(&d, "Bin\\Game.exe"), Some(d.join("Bin/Game.exe")));
         // case is ignored, as on Windows: on a case-sensitive disk the file's own spelling comes back; Windows and macOS disks find it under the manifest's spelling
         let got = launch_exe_path(&d, "bin/GAME.EXE").expect("found whatever the case");
-        assert!(got.is_file() && got.to_string_lossy().to_lowercase() == d.join("Bin/Game.exe").to_string_lossy().to_lowercase(), "{got:?}");
+        let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('\\', "/");
+        assert!(got.is_file() && norm(&got) == norm(&d.join("Bin/Game.exe")), "{got:?}");
         assert_eq!(launch_exe_path(&d, "../x.exe"), None); assert_eq!(launch_exe_path(&d, "Missing.exe"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
