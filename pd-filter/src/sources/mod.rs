@@ -158,6 +158,9 @@ pub trait LibrarySource: Send + Sync {
     fn pick_program_each_time(&self) -> bool { false }
     /// Does this store offer several builds of a game (Windows, Linux, Mac) to choose between?
     fn platform_choice(&self) -> bool { false }
+    /// A store whose games either Zest downloads itself or its own launcher installs: Some(on) offers the choice in the Plugins dialog, on = Zest downloads. None = no choice.
+    fn native_install_choice(&self) -> Option<bool> { None }
+    fn set_native_install(&self, _on: bool) -> Result<(), String> { Err(format!("{} has no download choice", self.label())) }
     /// The builds on offer for one game, so the person can pick one when there are several (needs the network).
     fn install_options(&self, _cx: &SourceCtx, _g: &GameRef) -> Result<Vec<InstallOption>, String> { Ok(vec![]) }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, _progress: &mut dyn FnMut(&str, u64, u64), _cancel: &crate::net::Cancel) -> Result<Installed, String> { Err(format!("Installing {} games is not supported yet ({})", self.label(), g.name)) }

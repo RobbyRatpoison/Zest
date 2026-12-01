@@ -2,7 +2,7 @@
 //! credentials, the same ones Legendary uses); the library is the launcher's assets list, each item enriched from the catalog and the store's GraphQL API. Tokens live in
 //! `config.json["epic_games"]` exactly as PlayDate keeps them, so an existing login carries over. Tokens and codes are never logged. Not ported: Wine/launcher setup (a
 //! native Linux launcher exists now), install watching, uninstall, the one-time listing repair of PlayDate's own database, art download (core's job).
-use super::{Action, AuthBegin, AuthStatus, Caps, GameRef, InstalledRow, Launch, LibrarySource, SourceCtx};
+use super::{Action, AuthBegin, AuthStatus, Caps, GameRef, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
 use crate::importer::GameRecord;
 use crate::jobs::Update;
 use crate::net::{enc, log, Cancel, Http};
@@ -27,6 +27,8 @@ const GQL_HEADERS: &[(&str, &str)] = &[
     ("Content-Type", "application/json"), ("Referer", "https://store.epicgames.com/"), ("Origin", "https://store.epicgames.com"),
 ];
 const EXPIRED: &str = "Epic Games session expired, please connect again.";
+/// Written into a game folder Zest downloaded (rather than Epic's launcher): what the game is and how it starts.
+pub const NATIVE_MARKER: &str = ".zest-epic.json";
 const EXCHANGE_URL: &str = "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/exchange";
 const OWNERSHIP_URL: &str = "https://ecommerceintegration-public-service-ecomprod02.ol.epicgames.com/ecommerceintegration/api/public/platforms/EPIC/identities";
 
@@ -283,6 +285,45 @@ impl EpicSource {
         if r.status != 200 || r.body.is_empty() { return Err(format!("Epic did not hand out the game's ownership token (HTTP {})", r.status)); }
         Ok(r.body)
     }
+    /// (namespace, catalog id, app name) of a game, as the library stores them.
+    fn ids_of(&self, g: &GameRef) -> Result<(String, String, String), String> {
+        let c = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+        let (ns, cid, app): (String, String, String) = c.query_row("SELECT COALESCE(platform_ns,''), COALESCE(platform_id,''), COALESCE(NULLIF(platform_appname,''), platform_slug, '') FROM games WHERE appid = ?", [g.appid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|_| format!("{} is not in the library", g.name))?;
+        if ns.is_empty() || cid.is_empty() || app.is_empty() { return Err(format!("{} is missing Epic's ids; sync the Epic library again", g.name)); }
+        Ok((ns, cid, app))
+    }
+    /// Does Zest download Epic games itself (Plugins dialog, opt-in) instead of handing them to Epic's launcher?
+    fn native_on(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "epic_games", "native_install").unwrap_or(false) }
+    fn native_dir(&self) -> PathBuf { crate::installdir::games_dir(&self.config_dir, "epic_games", crate::installdir::default_dir("Epic Games", "Epic Games")) }
+    fn native_prefix(&self, appid: i64) -> PathBuf { self.native_dir().join(".prefixes").join(appid.to_string()) }
+    /// The marker of a game Zest downloaded, when the game's folder has one.
+    fn native_marker(g: &GameRef) -> Option<(PathBuf, Value)> {
+        let dir = PathBuf::from(g.install_path.as_deref().filter(|p| !p.is_empty())?);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(NATIVE_MARKER)).ok()?).ok()?;
+        Some((dir, v))
+    }
+    /// Starts a game Zest downloaded: the manifest's program with what Epic's launcher would pass (a fresh login code, the ownership token file when the game needs one),
+    /// in the game's own Wine prefix (Proton through umu-run when it is there) outside Windows.
+    fn native_launch(&self, g: &GameRef, dir: &std::path::Path, marker: &Value) -> Result<Launch, String> {
+        use super::epic_install as ei;
+        let s = |k: &str| marker.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let exe = ei::launch_exe_path(dir, &s("launch_exe")).ok_or_else(|| format!("{} is missing from the game folder; install the game again", s("launch_exe")))?;
+        let (account, display) = self.account().ok_or("Connect your Epic Games account (Plugins) to play games Zest downloaded")?;
+        let code = self.exchange_code()?;
+        let ovt = if marker.get("ownership_token").and_then(|v| v.as_bool()) == Some(true) {
+            let tok = self.ownership_token(&s("namespace"), &s("catalog_id"))?;
+            let file = dir.join(".zest-epic.ovt");
+            std::fs::write(&file, tok.as_bytes()).map_err(|e| format!("Could not save the game's ownership token: {e}"))?;
+            Some(if cfg!(windows) { file.to_string_lossy().to_string() } else { format!("Z:{}", file.to_string_lossy().replace('/', "\\")) })
+        } else { None };
+        let args = ei::launch_args(&s("launch_command"), &s("app_name"), &s("namespace"), &account, &display, &code, ovt.as_deref());
+        let cwd = exe.parent().map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
+        log(&format!("Epic: starting {} ({}) from {}", g.name, s("app_name"), exe.display()));
+        let action = if cfg!(windows) { Action::Spawn { program: exe.to_string_lossy().to_string(), args, dir: Some(cwd.to_string_lossy().to_string()), env: vec![] } }
+            else { crate::wine::launch_action_full(&exe, &self.native_prefix(g.appid), &args, Some(&cwd), &[])? };
+        Ok(Launch { action, record: true })
+    }
     /// (account id, display name) of the connected account, for the game's own login.
     pub fn account(&self) -> Option<(String, String)> { Some((self.secret("account_id")?, self.secret("display_name").unwrap_or_default())) }
     /// Hands a launcher link to the system: Windows and macOS open it; on Linux the launcher runs in its Wine prefix, which takes the link through `wine start`.
@@ -428,7 +469,49 @@ impl LibrarySource for EpicSource {
         if ns.is_empty() || g.platform_id.is_empty() { return vec![]; }
         match self.catalog_entry(&ns, &g.platform_id) { Ok(Some(e)) => art_urls(&e).into_iter().map(|(k, v)| (k.to_string(), v)).collect(), _ => vec![] }
     }
-    fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, launch: true, installed_scan: true, description: true, art: true, store_page: true, purchase_dates: true, ..Default::default() } }
+    fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, launch: true, installed_scan: true, description: true, art: true, store_page: true, purchase_dates: true, install: self.native_on(), uninstall: true, ..Default::default() } }
+    fn native_install_choice(&self) -> Option<bool> { Some(self.native_on()) }
+    fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "epic_games", "native_install", on) }
+    fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
+    fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
+        use super::epic_install as ei;
+        let (ns, cid, app) = self.ids_of(g)?;
+        progress(&format!("{}: asking Epic for the download", g.name), 0, 0);
+        let build = self.native_build("Windows", &ns, &cid, &app)?;
+        let fetch = |u: &str| -> Result<Vec<u8>, String> {
+            let (st, b) = self.http.get_bytes(u, &[("User-Agent", "EpicGamesLauncher/16.0.0")], Duration::from_secs(60)).map_err(|e| e.to_string())?;
+            if st != 200 { return Err(format!("HTTP {st}")); }
+            Ok(b)
+        };
+        progress(&format!("{}: reading the file list", g.name), 0, 0);
+        let (m, base) = ei::fetch_manifest(&build, &fetch)?;
+        let dir = self.native_dir().join(super::indiegala::safe_dirname(&g.name));
+        crate::installdir::check_writable(&dir)?;
+        // what is already there (an install that stopped) does not need the space again
+        let have: u64 = m.files.iter().filter_map(|f| std::fs::metadata(dir.join(f.filename.replace('\\', "/"))).ok().filter(|md| md.len() == f.size())).map(|md| md.len()).sum();
+        crate::installdir::check_disk_space(&dir, m.install_size().saturating_sub(have))?;
+        log(&format!("Epic install: {:?} build {} ({} files, {:.1} MB to download, {:.1} MB installed) into {}", g.name, m.build_version, m.files.len(), m.download_size() as f64 / 1e6, m.install_size() as f64 / 1e6, dir.display()));
+        let name = g.name.clone();
+        let r = ei::download(&dir, &m, &base, &fetch, &|| cancel.is_set(), &mut |d, t| progress(&format!("Downloading {name}: {} of {} MB", super::folder::mb(d), super::folder::mb(t)), d, t));
+        match r {
+            Ok(o) => log(&format!("Epic install: {:?} done ({:.1} MB written, {} files already there, {} links skipped)", g.name, o.written as f64 / 1e6, o.already_there, o.symlinks_skipped)),
+            // a cancel removes what was downloaded; any other stop keeps it, so installing again continues where it stopped (games can be tens of GB)
+            Err(e) if e == "Cancelled" => { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
+            Err(e) => return Err(format!("{e}. Install again to continue where it stopped.")),
+        }
+        if !m.prereq_path.is_empty() { log(&format!("Epic install: {:?} lists a prerequisite installer ({} {}), not run", g.name, m.prereq_path, m.prereq_args)); }
+        let ownership = self.catalog_item(&ns, &cid).map_or(false, |e| ei::needs_ownership_token(&e));
+        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "build_version": m.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
+        std::fs::write(dir.join(NATIVE_MARKER), serde_json::to_string_pretty(&marker).unwrap_or_default()).map_err(|e| format!("Could not finish the install: {e}"))?;
+        let note = m.launch_exe.to_lowercase().contains("uplaylaunch").then(|| format!("Installed {}. It starts through Ubisoft Connect, which needs to be installed too.", g.name));
+        Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(m.launch_exe.replace('\\', "/")), note })
+    }
+    fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
+        if let Some((dir, _)) = Self::native_marker(g) {
+            return Ok(Action::RemoveInstall { delete: crate::installdir::is_inside(&dir, &self.native_dir()), dir: dir.to_string_lossy().to_string() });
+        }
+        if cfg!(windows) { crate::winuninstall::action(g) } else { Err("Uninstall this game in the Epic Games Launcher".into()) }
+    }
     fn purchase_dates(&self, cx: &SourceCtx, appids: &[i64]) -> Result<Vec<(i64, Option<i64>)>, String> {
         if self.secret("account_id").is_none() { return Err("Epic Games is not connected. Connect it and try again.".into()); }
         let (ns, cid) = self.entitlement_dates();
@@ -462,6 +545,7 @@ impl LibrarySource for EpicSource {
     fn auth_disconnect(&self) -> Result<(), String> { for k in ["access_token", "refresh_token", "expires_at", "account_id", "display_name"] { self.set(k, None); } *self.token.lock().unwrap() = None; Ok(()) }
 
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
+        if g.installed { if let Some((dir, marker)) = Self::native_marker(g) { return self.native_launch(g, &dir, &marker); } }
         let name = if !g.appname.trim().is_empty() { g.appname.trim() } else { g.slug.trim() };
         if name.is_empty() { return Err("Epic game has no app name, try syncing the library again".into()); }
         let url = if g.installed { format!("com.epicgames.launcher://apps/{name}?action=launch&silent=true") } else { format!("com.epicgames.launcher://apps/{name}?action=install") };
@@ -501,8 +585,12 @@ impl LibrarySource for EpicSource {
     }
     fn installed_scan(&self) -> Option<Vec<InstalledRow>> {
         let c = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        let mut st = c.prepare("SELECT platform_id, COALESCE(NULLIF(platform_appname, ''), platform_slug, '') FROM games WHERE platform = 'epic_games' AND platform_id IS NOT NULL").ok()?;
-        let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()?.flatten().collect();
+        let mut st = c.prepare("SELECT platform_id, COALESCE(NULLIF(platform_appname, ''), platform_slug, ''), COALESCE(install_path, '') FROM games WHERE platform = 'epic_games' AND platform_id IS NOT NULL").ok()?;
+        let all: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ok()?.flatten().collect();
+        // a game Zest downloaded is installed while its folder (with the marker) is there, whatever the launcher says
+        let (native, rows): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, _, p)| !p.is_empty() && std::path::Path::new(p).join(NATIVE_MARKER).is_file());
+        let native: Vec<InstalledRow> = native.into_iter().map(|(id, _, p)| InstalledRow { installed: true, install_path: Some(p), platform_id: id }).collect();
+        let rows: Vec<(String, String)> = rows.into_iter().map(|(id, n, _)| (id, n)).collect();
         let prefix = super::rockstar::prefix_setting(&self.config_dir, "epic_games");
         let dir = manifests_dir(prefix.as_deref());
         // no manifest folder (no launcher or no prefix): nothing is installed, so stale flags are cleared (as PlayDate)
@@ -510,7 +598,7 @@ impl LibrarySource for EpicSource {
         Some(rows.into_iter().map(|(id, name)| match installed.get(name.trim()).filter(|_| !name.trim().is_empty()) {
             Some(loc) => InstalledRow { installed: true, install_path: Some(host_install_path(prefix.as_deref(), loc)), platform_id: id },
             None => InstalledRow { installed: false, install_path: Some(String::new()), platform_id: id },
-        }).collect())
+        }).chain(native).collect())
     }
 
     fn sync(&self, _cx: &SourceCtx, sink: &mut dyn FnMut(Vec<GameRecord>), cancel: &Cancel) -> Result<usize, String> {
@@ -602,6 +690,12 @@ mod behaviour {
     fn offer() -> Value { json!({"title": "Game One", "namespace": "ns1", "offerType": "BASE_GAME", "description": "Blurb", "tags": [{"id": "t1"}], "pcReleaseDate": "2020-01-02T00:00:00Z",
         "catalogNs": {"mappings": [{"pageType": "productHome", "pageSlug": "game-one-ab12/home"}]}}) }
     impl Http for Site {
+        fn get_bytes(&self, u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<(u16, Vec<u8>), NetError> {
+            self.asked.lock().unwrap().push(u.to_string());
+            let (m, chunks) = cdn();
+            if u == "https://cdn.test/Builds/x/default/Real1.manifest?t=1" { return Ok((200, m.clone())); }
+            Ok(chunks.get(u.trim_start_matches("https://cdn.test/Builds/x/default/")).map(|b| (200, b.clone())).unwrap_or((404, vec![])))
+        }
         fn post(&self, u: &str, h: &[(&str, &str)], body: &str, _t: Duration) -> Result<Response, NetError> {
             if u == TOKEN_URL {
                 assert!(h.iter().any(|(k, v)| *k == "Authorization" && *v == BASIC));
@@ -627,18 +721,29 @@ mod behaviour {
                     {"namespace": "ns2", "catalogItemId": "c2", "appName": "Ost", "buildVersion": "1"}, {"namespace": "ue", "catalogItemId": "cu", "appName": "UE", "buildVersion": "1"},
                     {"namespace": "ns3", "catalogItemId": "c3", "appName": "Known", "buildVersion": "1"}, {"namespace": "ns4", "catalogItemId": "c4", "appName": "Removed", "buildVersion": "1"}]));
             }
+            if u.starts_with(super::super::epic_install::ASSETS_V2) {
+                let (m, _) = cdn();
+                return r(200, json!({"elements": [{"appName": "Real1", "buildVersion": "1.0-CL-1", "hash": super::super::epic_install::hex(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, m).as_ref()),
+                    "manifests": [{"uri": "https://cdn.test/Builds/x/default/Real1.manifest", "queryParams": [{"name": "t", "value": "1"}]}]}]}));
+            }
+            if u == EXCHANGE_URL { return r(200, json!({"code": "EX1", "expiresInSeconds": 300})); }
             if u.contains("/entitlements") { return r(200, json!([{"namespace": "ns1", "catalogItemId": "x", "grantDate": "2021-03-04T05:06:07Z"}])); }
             if u.contains("/ns1/bulk/items") { return r(200, json!({"c1": {"title": "Game One", "urlSlug": "game-one/home", "customAttributes": {"developerName": {"value": "Dev"}, "genres": {"value": "Action,RPG"}}}})); }
             if u.contains("/ns2/bulk/items") { return r(200, json!({"c2": {"title": "Game Two Soundtrack", "categories": [{"path": "digitalextras"}]}})); }
             r(404, json!({}))
         }
     }
+    /// The fake CDN: one game's manifest and its chunks (built by the manifest tests' writer).
+    fn cdn() -> &'static (Vec<u8>, HashMap<String, Vec<u8>>) {
+        static C: std::sync::OnceLock<(Vec<u8>, HashMap<String, Vec<u8>>)> = std::sync::OnceLock::new();
+        C.get_or_init(|| super::super::epic_install::tests::build(&[("Bin/Game.exe", b"MZ game", 0), ("Data/a.pak", &[7u8; 3000], 0)], 1024, true, &[]))
+    }
     fn setup(tag: &str, site: Site, tokens: bool) -> (EpicSource, Arc<Site>, PathBuf) {
         let d = std::env::temp_dir().join(format!("zest_epic_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("config.json"), "{}").unwrap();
         if tokens { for (k, v) in [("access_token", "AT1"), ("refresh_token", "RT1"), ("account_id", "acc"), ("display_name", "Rob")] { crate::account::plugin_secret_set(&d, "epic_games", k, Some(v)).unwrap(); } }
         let db = d.join("games_1.db");
-        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE games (appid INTEGER PRIMARY KEY, name TEXT, platform TEXT, platform_id TEXT, platform_slug TEXT, platform_ns TEXT, release_date INTEGER); CREATE TABLE blacklist (appid INTEGER, platform_id TEXT, platform TEXT);").unwrap();
+        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE games (appid INTEGER PRIMARY KEY, name TEXT, platform TEXT, platform_id TEXT, platform_slug TEXT, platform_ns TEXT, release_date INTEGER, platform_appname TEXT, install_path TEXT); CREATE TABLE blacklist (appid INTEGER, platform_id TEXT, platform TEXT);").unwrap();
         let s = Arc::new(site); (EpicSource::new(s.clone(), d.clone(), db), s, d)
     }
     fn cx(d: &PathBuf, s: Arc<Site>) -> SourceCtx { let h: Arc<dyn Http> = s; SourceCtx { http: h.clone(), steam: Arc::new(crate::steamclient::Steam::new(h, None, 10.0)), root: d.clone(), db: d.join("games_1.db"), today: "2026-11-01".into(), appinfo: Arc::new(|_| Default::default()), account_id: None } }
@@ -749,10 +854,49 @@ mod behaviour {
         std::fs::write(man.join("A.item"), r#"{"AppName": "Real1", "InstallLocation": "C:\\Program Files\\Epic Games\\GameOne"}"#).unwrap();
         std::fs::write(man.join("junk.txt"), "x").unwrap(); std::fs::write(man.join("B.item"), "not json").unwrap();
         let c = rusqlite::Connection::open(d.join("games_1.db")).unwrap();
-        c.execute_batch("DROP TABLE IF EXISTS games; CREATE TABLE games (platform TEXT, platform_id TEXT, platform_appname TEXT, platform_slug TEXT); INSERT INTO games VALUES ('epic_games','1','Real1','a'),('epic_games','2','Other','b'),('epic_games','3','','');").unwrap();
+        let nat = d.join("native game"); std::fs::create_dir_all(&nat).unwrap(); std::fs::write(nat.join(NATIVE_MARKER), "{}").unwrap();
+        c.execute_batch(&format!("DROP TABLE IF EXISTS games; CREATE TABLE games (platform TEXT, platform_id TEXT, platform_appname TEXT, platform_slug TEXT, install_path TEXT); INSERT INTO games VALUES ('epic_games','1','Real1','a',NULL),('epic_games','2','Other','b',''),('epic_games','3','','',NULL),('epic_games','4','Nat','','{}'),('epic_games','5','Gone','','/no/such/folder');", nat.to_string_lossy())).unwrap();
         let rows = s.installed_scan().unwrap();
-        assert_eq!(rows.iter().map(|r| (r.platform_id.as_str(), r.installed)).collect::<Vec<_>>(), vec![("1", true), ("2", false), ("3", false)]);
+        // a folder Zest downloaded counts whatever the launcher says; one whose folder is gone does not
+        assert_eq!(rows.iter().map(|r| (r.platform_id.as_str(), r.installed)).collect::<Vec<_>>(), vec![("1", true), ("2", false), ("3", false), ("5", false), ("4", true)]);
         assert_eq!(rows[0].install_path.as_deref(), Some(&*pfx.join("drive_c/Program Files/Epic Games/GameOne").to_string_lossy()));
+    }
+    #[test] fn with_the_opt_in_zest_downloads_starts_and_removes_a_game_itself() {
+        let (s, site, d) = setup("native", site(), true);
+        assert_eq!((s.caps().install, s.games_dir(), s.native_install_choice()), (false, None, Some(false)), "off until chosen");
+        s.set_native_install(true).unwrap();
+        let games = d.join("games"); crate::installdir::set_games_dir(&d, "epic_games", &games.to_string_lossy()).unwrap();
+        assert_eq!((s.caps().install, s.games_dir()), (true, Some(games.clone())));
+        rusqlite::Connection::open(d.join("games_1.db")).unwrap().execute("INSERT INTO games (appid, name, platform, platform_id, platform_ns, platform_appname) VALUES (-1, 'Game One', 'epic_games', 'c1', 'ns1', 'Real1')", []).unwrap();
+        let g = GameRef { appid: -1, name: "Game One".into(), platform: "epic_games".into(), platform_id: "c1".into(), appname: "Real1".into(), ..Default::default() };
+        let mut says = vec![];
+        let done = s.install(&cx(&d, site.clone()), &g, &mut |m, _, _| says.push(m.to_string()), &Cancel::new()).unwrap();
+        let dir = games.join("Game One");
+        assert_eq!((done.install_path.as_str(), done.executable.as_deref()), (dir.to_str().unwrap(), Some("Bin/Game.exe")));
+        assert_eq!(std::fs::read(dir.join("Bin/Game.exe")).unwrap(), b"MZ game"); assert_eq!(std::fs::read(dir.join("Data/a.pak")).unwrap(), vec![7u8; 3000]);
+        assert!(says.iter().any(|m| m.starts_with("Downloading Game One")));
+        let marker: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(NATIVE_MARKER)).unwrap()).unwrap();
+        assert_eq!((marker["app_name"].as_str(), marker["namespace"].as_str(), marker["launch_exe"].as_str(), marker["ownership_token"].as_bool()), (Some("Real1"), Some("ns1"), Some("Bin/Game.exe"), Some(false)));
+        // launch: the manifest's program with the login code, without Epic's launcher
+        let inst = GameRef { installed: true, install_path: Some(dir.to_string_lossy().into()), ..g.clone() };
+        crate::wine::TEST_RUNTIME.with(|t| *t.borrow_mut() = Some(Ok(crate::wine::Runtime::Wine { wine: "/usr/bin/wine".into() })));
+        let l = s.launch(&inst).unwrap(); assert!(l.record);
+        let Action::Spawn { program, args, .. } = l.action else { panic!("not a spawn") };
+        let all = format!("{program} {}", args.join(" "));
+        assert!(all.contains("Bin/Game.exe") && all.contains("-AUTH_PASSWORD=EX1") && all.contains("-epicapp=Real1") && all.contains("-epicuserid=acc") && !all.contains("-epicovt"), "{all}");
+        // the choice turned off later: the downloaded game still starts by itself; uninstall removes its folder (inside the games folder)
+        s.set_native_install(false).unwrap();
+        assert!(!s.caps().install); assert!(s.launch(&inst).is_ok());
+        assert_eq!(s.uninstall(&inst).unwrap(), Action::RemoveInstall { delete: true, dir: dir.to_string_lossy().to_string() });
+        if !cfg!(windows) { assert!(s.uninstall(&GameRef { install_path: None, ..inst.clone() }).unwrap_err().contains("Epic Games Launcher")); }
+        // a game with no ids says what to do; a cancelled install leaves nothing behind
+        let bare = GameRef { appid: -9, name: "Bare".into(), ..g.clone() };
+        assert!(s.install(&cx(&d, site.clone()), &bare, &mut |_, _, _| {}, &Cancel::new()).unwrap_err().contains("not in the library"));
+        s.set_native_install(true).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Cancel::new(); c.cancel();
+        assert_eq!(s.install(&cx(&d, site.clone()), &g, &mut |_, _, _| {}, &c).unwrap_err(), "Cancelled");
+        assert!(!dir.exists());
     }
     #[test] fn two_products_under_one_title_are_renamed_from_their_store_titles() {
         let (s, _, _) = setup("names", site(), true);

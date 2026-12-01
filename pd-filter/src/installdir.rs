@@ -21,6 +21,20 @@ fn data_root(name: &str) -> PathBuf {
 pub fn user_data(sub: &str) -> PathBuf { user_data_in(&data_root("PlayDate"), &data_root("Zest"), sub) }
 pub fn user_data_in(old: &Path, new: &Path, sub: &str) -> PathBuf { let o = old.join(sub); if o.exists() { o } else { new.join(sub) } }
 
+/// An on/off setting of a plugin in `config.json[plugin][key]` (None = never set).
+pub fn plugin_flag(config_dir: &Path, plugin: &str, key: &str) -> Option<bool> {
+    std::fs::read_to_string(config_dir.join("config.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|c| c.get(plugin)?.get(key)?.as_bool())
+}
+pub fn set_plugin_flag(config_dir: &Path, plugin: &str, key: &str, on: bool) -> Result<(), String> {
+    let _g = crate::account::config_lock();
+    let file = config_dir.join("config.json");
+    let mut cfg: serde_json::Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    let o = cfg.as_object_mut().ok_or("config.json is not an object")?;
+    let sec = o.entry(plugin.to_string()).or_insert_with(|| serde_json::json!({}));
+    sec.as_object_mut().ok_or("that plugin's settings are not an object")?.insert(key.to_string(), serde_json::Value::Bool(on));
+    crate::account::write_json(&file, &cfg).map_err(|e| format!("Could not save the setting: {e}"))
+}
+
 /// `get_install_dir`: the configured folder, else `default`.
 pub fn games_dir(config_dir: &Path, plugin: &str, default: PathBuf) -> PathBuf {
     std::fs::read_to_string(config_dir.join("config.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())

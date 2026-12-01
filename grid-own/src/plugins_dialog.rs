@@ -47,7 +47,8 @@ pub enum PluginsOut { None, Close, OpenUrl(String), Sync(String), OpenFolder, Co
     StartLauncher(String), /// Remove the installed launcher (its prefix folder).
     UninstallLauncher(String), /// Xbox: ask Xodus Nexus which games the account owns.
     /// Sync this store's library when Zest starts: on or off.
-    StartupSync(String, bool), /// Xbox: run the Nexus import in this mode (group, add, replace), chosen just now.
+    StartupSync(String, bool), /// Zest downloads this store's games itself (on) or leaves them to the store's launcher (off).
+    NativeInstall(String, bool), /// Xbox: run the Nexus import in this mode (group, add, replace), chosen just now.
     XboxMode(String), /// Xbox: delete the games Nexus does not report, as listed.
     XboxApprove, /// Xbox: keep them (deletes nothing).
     XboxKeep }
@@ -332,6 +333,10 @@ impl PluginsDialog {
                         if caps.sync && caps.auth {
                             let mut on = self.startup.iter().any(|s| s == p.id());
                             if ui.checkbox(&mut on, egui::RichText::new("Sync this library when Zest starts").size(0.82 * r).color(ui_kit::TEXT())).changed() { out = PluginsOut::StartupSync(p.id().to_string(), on); }
+                        }
+                        if let Some(mut on) = p.native_install_choice() {
+                            if ui.checkbox(&mut on, egui::RichText::new("Download games with Zest (no Epic Games Launcher needed)").size(0.82 * r).color(ui_kit::TEXT())).changed() { out = PluginsOut::NativeInstall(p.id().to_string(), on); }
+                            ui.label(ui_kit::muted("New: Launch on a game that is not installed downloads it straight from Epic into the games folder below, and starts it with your Epic login (in Wine or Proton outside Windows). Games the Epic Games Launcher already installed keep starting through it.", 0.72 * r));
                         }
                         if let Some(dir) = p.games_dir() {
                             ui.horizontal(|ui| {

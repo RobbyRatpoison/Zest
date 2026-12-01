@@ -2849,6 +2849,16 @@ impl Own {
                         d.folder_changed();
                         Some(Modal::Plugins(d))
                     }
+                    plugins_dialog::PluginsOut::NativeInstall(platform, on) => {
+                        if let Some(src) = hs.sources.get(&platform).cloned() {
+                            match src.set_native_install(on) {
+                                Ok(()) => hs.toast(if on { "Zest downloads this store's games now" } else { "This store's launcher installs its games again" }),
+                                Err(e) => hs.toast(e),
+                            }
+                        }
+                        d.folder_changed();
+                        Some(Modal::Plugins(d))
+                    }
                     plugins_dialog::PluginsOut::StartupSync(platform, on) => {
                         let list = pd_filter::startup_sync::toggled(hs.data.state_json(), &platform, on);
                         hs.data.save_pref(pd_filter::startup_sync::KEY, list.clone());
