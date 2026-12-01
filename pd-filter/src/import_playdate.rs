@@ -45,11 +45,25 @@ fn install_dirs_in(text: &str) -> Vec<PathBuf> {
 
 /// The folders PlayDate may keep a library in on this machine (only those that hold one), each once, most likely first. `home` is the user's home folder.
 pub fn find(home: &Path) -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    find_near(home, exe_dir.as_deref())
+}
+
+/// `find`, also looking in the folders beside `zest_dir` (the folder Zest runs from): PlayDate's "Install Zest" unpacks a portable Zest into a `Zest` folder next to
+/// the portable PlayDate, whatever that folder is called, so its library sits one level up and across.
+pub fn find_near(home: &Path, zest_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut c: Vec<PathBuf> = vec![];
     for id in ["io.github.robbyratpoison.PlayDate", "io.github.robbyratpoison.PlayDate.Qt"] { c.push(home.join(".var/app").join(id).join("data/playdate")); }
     if cfg!(windows) {
         c.push(home.join("PlayDate"));
         if let Some(l) = std::env::var_os("LOCALAPPDATA") { c.push(PathBuf::from(&l).join("Programs/PlayDate")); c.push(PathBuf::from(l).join("PlayDate")); }
+    }
+    if let Some(own) = zest_dir {
+        if let Some(parent) = own.parent() {
+            let mut near: Vec<PathBuf> = std::fs::read_dir(parent).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.as_path() != own).collect();
+            near.sort();
+            c.extend(near);
+        }
     }
     // a source install: the shortcuts its installer made say where it is
     let mut shortcuts: Vec<PathBuf> = vec![home.join("Desktop/PlayDate.desktop")];
@@ -216,6 +230,15 @@ mod tests {
         let empty = home.join("PlayDate"); std::fs::create_dir_all(&empty).unwrap();
         let found = find(&home);
         assert_eq!(found, vec![flat, src, mac], "an empty PlayDate folder is not offered");
+    }
+    #[test] fn a_portable_playdate_beside_zests_own_folder_is_found() {
+        let home = tmp("home_near");
+        let games = tmp("games_near");
+        let pd = games.join("PlayDate-2026.10.9-Windows-Portable"); playdate(&pd);
+        let zest = games.join("Zest"); std::fs::create_dir_all(&zest).unwrap();
+        std::fs::create_dir_all(games.join("Other")).unwrap();
+        assert_eq!(find_near(&home, Some(&zest)), vec![pd], "the library next to Zest's folder, not empty neighbours");
+        assert!(find_near(&home, None).is_empty());
     }
     #[test] fn found_folders_get_short_names_and_how_long_ago_they_were_used() {
         let home = Path::new("/home/r");
