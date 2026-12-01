@@ -328,19 +328,48 @@ pub fn parse_assets(body: &str) -> Result<BuildInfo, String> {
     })
 }
 
-/// Fetches and checks the manifest, trying each CDN in turn. Returns it with the base its chunks come from.
-pub fn fetch_manifest(build: &BuildInfo, fetch: Fetch) -> Result<(Manifest, String), String> {
+/// Fetches and checks the manifest, trying each CDN in turn. Returns it with the base its chunks come from and its bytes (kept beside the game: the next update
+/// compares against it to know which files the new build no longer has).
+pub fn fetch_manifest(build: &BuildInfo, fetch: Fetch) -> Result<(Manifest, String, Vec<u8>), String> {
     let mut last = String::from("no address");
     for s in &build.sources {
         match fetch(&s.url) {
             Ok(b) => {
                 if !build.sha1.is_empty() && hex(&sha1(&b)) != build.sha1 { last = "the manifest did not match its checksum".into(); continue; }
-                return parse_manifest(&b).map(|m| (m, s.base.clone()));
+                return parse_manifest(&b).map(|m| (m, s.base.clone(), b));
             }
             Err(e) => last = e,
         }
     }
     Err(format!("Could not download the game's file list: {last}"))
+}
+
+/// Moving an installed build to a new one: the files the old build had and the new one does not (removed after the download, and only those: saves and
+/// settings a game writes into its folder are never in a manifest, so they stay), and roughly what has to be downloaded (every chunk of a new or changed file, once).
+pub fn update_plan(old: &Manifest, new: &Manifest) -> (Vec<String>, u64) {
+    let key = |s: &str| s.replace('\\', "/").to_lowercase();
+    let new_names: std::collections::HashSet<String> = new.files.iter().map(|f| key(&f.filename)).collect();
+    let removed: Vec<String> = old.files.iter().filter(|f| !new_names.contains(&key(&f.filename))).map(|f| f.filename.clone()).collect();
+    let old_hash: HashMap<String, [u8; 20]> = old.files.iter().map(|f| (key(&f.filename), f.sha1)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let bytes = new.files.iter().filter(|f| old_hash.get(&key(&f.filename)) != Some(&f.sha1)).flat_map(|f| f.parts.iter())
+        .filter(|p| seen.insert(p.guid)).map(|p| new.chunks.get(&p.guid).map_or(0, |c| c.file_size.max(0) as u64)).sum();
+    (removed, bytes)
+}
+
+/// Deletes the listed files from `root` (only plain files inside it), then any folder they leave empty. Returns how many files went.
+pub fn remove_files(root: &Path, files: &[String]) -> usize {
+    let mut n = 0;
+    for f in files {
+        let Some(rel) = safe_rel(f) else { continue };
+        let p = root.join(&rel);
+        if std::fs::symlink_metadata(&p).map_or(false, |m| m.is_file()) && std::fs::remove_file(&p).is_ok() {
+            n += 1;
+            let mut d = p.parent().map(Path::to_path_buf);
+            while let Some(dir) = d { if dir == root || std::fs::remove_dir(&dir).is_err() { break; } d = dir.parent().map(Path::to_path_buf); }
+        }
+    }
+    n
 }
 
 /// What `download` did: bytes written, and files that were already there and correct (an install picked up after a quit).
@@ -630,10 +659,37 @@ pub mod tests {
         let build3 = BuildInfo { build_version: "x".into(), sha1: hex(&sha1(&good)), sources: vec![
             ManifestSource { url: "https://a/m".into(), base: "https://a".into() }, ManifestSource { url: "https://b/m".into(), base: "https://b".into() }, ManifestSource { url: "https://c/m".into(), base: "https://c".into() }] };
         let fetch = |u: &str| -> Result<Vec<u8>, String> { match u { "https://a/m" => Err("timeout".into()), "https://b/m" => Ok(b"tampered".to_vec()), _ => Ok(good.clone()) } };
-        let (m, base) = fetch_manifest(&build3, &fetch).unwrap();
+        let (m, base, raw) = fetch_manifest(&build3, &fetch).unwrap();
+        assert_eq!(raw, good);
         assert_eq!((base.as_str(), m.app_name.as_str()), ("https://c", "TestApp"));
         let only_bad = BuildInfo { sources: build3.sources[..2].to_vec(), ..build3.clone() };
         assert!(fetch_manifest(&only_bad, &fetch).unwrap_err().contains("checksum"));
+    }
+
+    #[test] fn an_update_downloads_changed_files_and_removes_only_what_the_old_build_had() {
+        let v1: Vec<(&str, Vec<u8>, u8)> = vec![("Game.exe", b"v1 exe".to_vec(), 0), ("Data/old.pak", vec![1u8; 2000], 0), ("Data/same.pak", vec![2u8; 1500], 0)];
+        let v2: Vec<(&str, Vec<u8>, u8)> = vec![("Game.exe", b"v2 exe!".to_vec(), 0), ("Data/same.pak", vec![2u8; 1500], 0), ("Data/new/extra.pak", vec![3u8; 900], 0)];
+        let refs = |v: &Vec<(&'static str, Vec<u8>, u8)>| -> Vec<(&'static str, Vec<u8>, u8)> { v.clone() };
+        let b1: Vec<(&str, &[u8], u8)> = v1.iter().map(|(n, b, f)| (*n, b.as_slice(), *f)).collect();
+        let b2: Vec<(&str, &[u8], u8)> = v2.iter().map(|(n, b, f)| (*n, b.as_slice(), *f)).collect();
+        let _ = refs;
+        let (m1b, c1) = build(&b1, 1024, true, &[]); let (m2b, c2) = build(&b2, 1024, true, &[]);
+        let (m1, m2) = (parse_manifest(&m1b).unwrap(), parse_manifest(&m2b).unwrap());
+        let dir = root("upd");
+        let f1 = |u: &str| -> Result<Vec<u8>, String> { c1.get(u.trim_start_matches("https://cdn/a/")).cloned().ok_or_else(|| "404".to_string()) };
+        download(&dir, &m1, "https://cdn/a", &f1, &|| false, &mut |_, _| {}).unwrap();
+        std::fs::write(dir.join("Data/save.sav"), b"my save").unwrap();   // the game's own file: not in any manifest
+        let (removed, bytes) = update_plan(&m1, &m2);
+        assert_eq!(removed, vec!["Data/old.pak".to_string()]);
+        assert!(bytes > 0 && bytes < m2.download_size() + 1);
+        let f2 = |u: &str| -> Result<Vec<u8>, String> { c2.get(u.trim_start_matches("https://cdn/b/")).cloned().ok_or_else(|| "404".to_string()) };
+        let o = download(&dir, &m2, "https://cdn/b", &f2, &|| false, &mut |_, _| {}).unwrap();
+        assert_eq!(remove_files(&dir, &removed), 1);
+        assert_eq!(o.already_there, 1, "the unchanged file is kept");
+        assert_eq!(std::fs::read(dir.join("Game.exe")).unwrap(), b"v2 exe!"); assert_eq!(std::fs::read(dir.join("Data/new/extra.pak")).unwrap(), vec![3u8; 900]);
+        assert!(!dir.join("Data/old.pak").exists()); assert_eq!(std::fs::read(dir.join("Data/save.sav")).unwrap(), b"my save");
+        assert_eq!(remove_files(&dir, &["../../etc/passwd".to_string(), "Data".to_string(), "Missing.dat".to_string()]), 0, "never outside, never a folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn root(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("zest_epicinst_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); d }

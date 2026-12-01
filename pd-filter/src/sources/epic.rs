@@ -29,6 +29,8 @@ const GQL_HEADERS: &[(&str, &str)] = &[
 const EXPIRED: &str = "Epic Games session expired, please connect again.";
 /// Written into a game folder Zest downloaded (rather than Epic's launcher): what the game is and how it starts.
 pub const NATIVE_MARKER: &str = ".zest-epic.json";
+/// The installed build's manifest, kept beside the game so an update knows which files the new build dropped.
+pub const NATIVE_MANIFEST: &str = ".zest-epic.manifest";
 const EXCHANGE_URL: &str = "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/exchange";
 const OWNERSHIP_URL: &str = "https://ecommerceintegration-public-service-ecomprod02.ol.epicgames.com/ecommerceintegration/api/public/platforms/EPIC/identities";
 
@@ -471,6 +473,22 @@ impl LibrarySource for EpicSource {
     }
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, launch: true, installed_scan: true, description: true, art: true, store_page: true, purchase_dates: true, install: self.native_on(), uninstall: true, ..Default::default() } }
     fn native_install_choice(&self) -> Option<bool> { Some(self.native_on()) }
+    fn updates_itself(&self, g: &GameRef) -> bool { g.installed && Self::native_marker(g).is_some() }
+    fn update_available(&self, g: &GameRef) -> Result<Option<super::GameUpdate>, String> {
+        use super::epic_install as ei;
+        let Some((dir, marker)) = Self::native_marker(g) else { return Ok(None) };
+        let s = |k: &str| marker.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let build = self.native_build("Windows", &s("namespace"), &s("catalog_id"), &s("app_name"))?;
+        if build.build_version.is_empty() || build.build_version == s("build_version") { return Ok(None); }
+        let fetch = |u: &str| -> Result<Vec<u8>, String> {
+            let (st, b) = self.http.get_bytes(u, &[("User-Agent", "EpicGamesLauncher/16.0.0")], Duration::from_secs(60)).map_err(|e| e.to_string())?;
+            if st != 200 { return Err(format!("HTTP {st}")); }
+            Ok(b)
+        };
+        let (new, _, _) = ei::fetch_manifest(&build, &fetch)?;
+        let bytes = match std::fs::read(dir.join(NATIVE_MANIFEST)).ok().and_then(|b| ei::parse_manifest(&b).ok()) { Some(old) => ei::update_plan(&old, &new).1, None => new.download_size() };
+        Ok(Some(super::GameUpdate { from: s("build_version"), to: build.build_version, bytes }))
+    }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "epic_games", "native_install", on) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
@@ -484,8 +502,10 @@ impl LibrarySource for EpicSource {
             Ok(b)
         };
         progress(&format!("{}: reading the file list", g.name), 0, 0);
-        let (m, base) = ei::fetch_manifest(&build, &fetch)?;
-        let dir = self.native_dir().join(super::indiegala::safe_dirname(&g.name));
+        let (m, base, raw) = ei::fetch_manifest(&build, &fetch)?;
+        // an installed game is updated where it is; a new one goes in the games folder
+        let dir = Self::native_marker(g).map(|(d, _)| d).unwrap_or_else(|| self.native_dir().join(super::indiegala::safe_dirname(&g.name)));
+        let old = std::fs::read(dir.join(NATIVE_MANIFEST)).ok().and_then(|b| ei::parse_manifest(&b).ok());
         crate::installdir::check_writable(&dir)?;
         // what is already there (an install that stopped) does not need the space again
         let have: u64 = m.files.iter().filter_map(|f| std::fs::metadata(dir.join(f.filename.replace('\\', "/"))).ok().filter(|md| md.len() == f.size())).map(|md| md.len()).sum();
@@ -496,14 +516,22 @@ impl LibrarySource for EpicSource {
         match r {
             Ok(o) => log(&format!("Epic install: {:?} done ({:.1} MB written, {} files already there, {} links skipped)", g.name, o.written as f64 / 1e6, o.already_there, o.symlinks_skipped)),
             // a cancel removes what was downloaded; any other stop keeps it, so installing again continues where it stopped (games can be tens of GB)
-            Err(e) if e == "Cancelled" => { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
+            // (an update that is cancelled keeps the game: only a new install is removed)
+            Err(e) if e == "Cancelled" => { if old.is_none() { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
             Err(e) => return Err(format!("{e}. Install again to continue where it stopped.")),
         }
+        if let Some(old) = &old {
+            let (removed, _) = ei::update_plan(old, &m);
+            let n = ei::remove_files(&dir, &removed);
+            log(&format!("Epic update: {:?} {} -> {}, {n} files the new build no longer has removed", g.name, old.build_version, m.build_version));
+        }
+        let _ = std::fs::write(dir.join(NATIVE_MANIFEST), &raw);
         if !m.prereq_path.is_empty() { log(&format!("Epic install: {:?} lists a prerequisite installer ({} {}), not run", g.name, m.prereq_path, m.prereq_args)); }
         let ownership = self.catalog_item(&ns, &cid).map_or(false, |e| ei::needs_ownership_token(&e));
-        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "build_version": m.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
+        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "build_version": build.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
         std::fs::write(dir.join(NATIVE_MARKER), serde_json::to_string_pretty(&marker).unwrap_or_default()).map_err(|e| format!("Could not finish the install: {e}"))?;
-        let note = m.launch_exe.to_lowercase().contains("uplaylaunch").then(|| format!("Installed {}. It starts through Ubisoft Connect, which needs to be installed too.", g.name));
+        let note = if m.launch_exe.to_lowercase().contains("uplaylaunch") { Some(format!("Installed {}. It starts through Ubisoft Connect, which needs to be installed too.", g.name)) }
+            else if old.is_some() { Some(format!("Updated {} to {}. Launch it again to play.", g.name, build.build_version)) } else { None };
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(m.launch_exe.replace('\\', "/")), note })
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
@@ -884,6 +912,17 @@ mod behaviour {
         let Action::Spawn { program, args, .. } = l.action else { panic!("not a spawn") };
         let all = format!("{program} {}", args.join(" "));
         assert!(all.contains("Bin/Game.exe") && all.contains("-AUTH_PASSWORD=EX1") && all.contains("-epicapp=Real1") && all.contains("-epicuserid=acc") && !all.contains("-epicovt"), "{all}");
+        // updates: none while the installed build is the store's; a different store build is offered, with its download size, and installs in place
+        assert!(s.updates_itself(&inst) && !s.updates_itself(&GameRef { installed: false, ..inst.clone() }));
+        assert_eq!(s.update_available(&inst).unwrap(), None);
+        let mut mk = marker.clone(); mk["build_version"] = json!("0.9"); std::fs::write(dir.join(NATIVE_MARKER), mk.to_string()).unwrap();
+        let u = s.update_available(&inst).unwrap().unwrap();
+        assert_eq!((u.from.as_str(), u.to.as_str(), u.bytes), ("0.9", "1.0-CL-1", 0), "same files: nothing to download");
+        std::fs::write(dir.join("save.sav"), b"keep me").unwrap();
+        let again = s.install(&cx(&d, site.clone()), &inst, &mut |_, _, _| {}, &Cancel::new()).unwrap();
+        assert_eq!(again.install_path, dir.to_string_lossy()); assert!(again.note.unwrap().starts_with("Updated Game One"));
+        assert_eq!(std::fs::read(dir.join("save.sav")).unwrap(), b"keep me"); assert!(dir.join(NATIVE_MANIFEST).is_file());
+        assert_eq!(s.update_available(&inst).unwrap(), None, "the marker now names the store's build");
         // the choice turned off later: the downloaded game still starts by itself; uninstall removes its folder (inside the games folder)
         s.set_native_install(false).unwrap();
         assert!(!s.caps().install); assert!(s.launch(&inst).is_ok());

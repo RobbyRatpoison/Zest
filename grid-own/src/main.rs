@@ -314,6 +314,9 @@ struct HomeState {
     /// "Ask each time": the builds a store offered for a game (filled by a worker thread), and the question on screen.
     install_opts_slot: Arc<std::sync::Mutex<Option<(i64, String, Result<Vec<pd_filter::sources::InstallOption>, String>)>>>,
     install_pick: Option<(i64, String, Vec<pd_filter::sources::InstallOption>)>,
+    /// Launch on a game whose updates Zest installs: the store's answer (filled by a worker thread), then the question on screen when there is a newer build.
+    update_slot: Arc<std::sync::Mutex<Option<(i64, Result<Option<pd_filter::sources::GameUpdate>, String>)>>>,
+    update_ask: Option<(i64, String, pd_filter::sources::GameUpdate)>,
     exe_pick: Option<(i64, String, bool, Vec<String>)>,   // the user picks the program for a game: (game, name, launch it afterwards, candidates)
     pick: pick_page::PickState,
     sync: Option<sync::SyncJob>,
@@ -757,6 +760,7 @@ impl HomeState {
     /// What the browser script reported: sign-ins and purchase dates are told in the status line; library data is saved as a job (one at a time, so it waits for a running one).
     fn companion_tick(&mut self) {
         self.poll_install_options();
+        self.poll_update_check();
         let late: Vec<String> = self.late_notices.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
         for m in late { self.toast(m); }
         // new dates change what Home's date-sorted shelves show, not just the Library's order: the shelves are asked again too
@@ -1023,6 +1027,23 @@ impl HomeState {
         self.install_target = Some(appid);
         self.start_job(&ctx, sync::Kind::PluginInstall, None, Some(platform.to_string()), vec![appid], &label, None);
     }
+    /// The update check a launch started: a newer build asks, anything else (none, or the store could not be asked) just starts the game.
+    fn poll_update_check(&mut self) {
+        let got = self.update_slot.lock().ok().and_then(|mut s| s.take());
+        let Some((appid, r)) = got else { return };
+        if let Some(c) = &self.companion_ctx { c.request_repaint(); }
+        match r {
+            Ok(Some(u)) => { let name = self.data.info(appid).map(|g| g.name.clone()).unwrap_or_default(); self.update_ask = Some((appid, name, u)); }
+            Ok(None) => self.launch_now(appid),
+            Err(e) => { pd_filter::net::log(&format!("update check {appid}: {e} (starting the installed version)")); self.launch_now(appid); }
+        }
+    }
+    /// Starts a game as it is on disk (no update check).
+    fn launch_now(&mut self, appid: i64) {
+        let Some(gr) = self.data.game_ref(appid) else { return };
+        let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() else { return };
+        match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.toast(e) }
+    }
     /// The builds a worker found for "ask each time": more than one asks the person, one is taken, none starts the install as usual (the install says why when it cannot).
     fn poll_install_options(&mut self) {
         let got = self.install_opts_slot.lock().ok().and_then(|mut s| s.take());
@@ -1163,6 +1184,10 @@ impl HomeState {
                         }
                     }
                     self.begin_install(appid, &gr.platform, &gr.name);
+                } else if action == "launch" && src.updates_itself(&gr) {
+                    // a game Zest installed and keeps up to date: ask the store for a newer build first (off the UI thread), then play or offer the update
+                    let (slot, ctx, g2) = (self.update_slot.clone(), self.companion_ctx.clone(), gr.clone());
+                    std::thread::spawn(move || { let r = src.update_available(&g2); if let Ok(mut s) = slot.lock() { *s = Some((g2.appid, r)); } if let Some(c) = ctx { c.request_repaint(); } });
                 } else if action == "launch" {
                     match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.toast(e) }
                 } else { match src.uninstall(&gr) {
@@ -3461,6 +3486,24 @@ impl Own {
                 else { match hs.data.set_executable(appid, Some(&rel)) { Ok(()) => if launch_after { hs.run_action("launch", appid, (0.0, 0.0)) } else { hs.toast(format!("{name} will start with {rel}")) }, Err(e) => hs.toast(format!("Could not save: {e}")) } }
             }
         }
+        if let Some((appid, name, u)) = hs.update_ask.clone() {
+            let accent = hs.accent;
+            let (mut update, mut play) = (false, false);
+            let out = ui_kit::modal(ui.ctx(), "update_ask", "Update available", 30.0, |ui, r| {
+                ui.label(egui::RichText::new(&name).size(0.95 * r).strong().color(ui_kit::TEXT()));
+                ui.label(ui_kit::muted(format!("Version {} is out (you have {}). About {} MB to download; files that did not change are kept.", u.to, u.from, (u.bytes as f64 / 1e6).ceil()), 0.85 * r));
+                ui.add_space(0.4 * r);
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, "UPDATE NOW", ui_kit::Kind::Primary, accent, r).clicked() { update = true; }
+                    if ui_kit::button(ui, "PLAY THIS VERSION", ui_kit::Kind::Plain, accent, r).clicked() { play = true; }
+                });
+            });
+            if out.closed { hs.update_ask = None; }
+            if update || play {
+                hs.update_ask = None;
+                if update { let platform = hs.data.game_ref(appid).map(|g| g.platform).unwrap_or_default(); hs.begin_install(appid, &platform, &name); } else { hs.launch_now(appid); }
+            }
+        }
         if let Some((appid, name, opts)) = hs.install_pick.clone() {
             let accent = hs.accent;
             let mut chosen: Option<String> = None;
@@ -5347,7 +5390,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     ctx.all_styles_mut(|s| s.interaction.select_word_on_press = true);
     ctx.all_styles_mut(|s| s.spacing.scroll.fade.strength = 0.0);   // egui's gradient at the edge of every scroll area faded the buttons that sat there
     let loaded = load_sources(&root);
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, exe_pick: None, sub_rect: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
