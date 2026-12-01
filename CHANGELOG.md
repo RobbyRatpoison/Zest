@@ -15,6 +15,7 @@ Epic games without the Epic Games Launcher, plus fixes.
 
 ### Fixes
 - Launch on a game to install while another job runs now waits its turn instead of doing nothing, and the same job is never queued twice.
+- Epic Games sync: when Epic's store refuses Zest (it now does at times), the sync stops asking after a few tries and keeps the catalog's description instead of none. Plugins shows the games found so far, not "33 / 1".
 - Horizontal Library: replaced cover art now shows on the cards (it stayed on the old picture).
 - Card tooltip: the other-orientation cover shows again.
 - Card tooltip: no longer appears on hover when a mouse action is set to show it.
