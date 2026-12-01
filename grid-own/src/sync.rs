@@ -197,19 +197,27 @@ pub struct Queued { pub ctx: egui::Context, pub kind: Kind, pub appids: Vec<i64>
 pub struct JobQueue { db: PathBuf, items: Vec<Queued> }
 impl JobQueue {
     pub fn new(db: PathBuf) -> JobQueue { JobQueue { db, items: Vec::new() } }
+    /// Is the same job (kind, store, games) already waiting? A second copy is never queued: pressing Launch twice on a game to install, or a start-up job
+    /// asked for again, would otherwise download or fill in the same games twice.
+    pub fn has(&self, kind: Kind, platform: Option<&str>, appids: &[i64]) -> bool {
+        let mut want = appids.to_vec(); want.sort_unstable();
+        self.items.iter().any(|q| q.kind == kind && q.platform.as_deref() == platform && { let mut a = q.appids.clone(); a.sort_unstable(); a == want })
+    }
     pub fn push(&mut self, (ctx, kind, appids, label): (egui::Context, Kind, Vec<i64>, String)) {
+        if self.has(kind, None, &appids) { pd_filter::net::log(&format!("queue: {label} is already waiting, not queued again")); return; }
         let pending = kind.resume_name().map(|n| pd_filter::pending_jobs::add(&self.db, n, &label, None, &appids));
         self.items.push(Queued { ctx, kind, appids, label, platform: None, pending });
     }
     /// An install asked for while another job runs: first in line (installs are not continued after a quit, so it has no entry in the pending file).
     pub fn push_front_install(&mut self, ctx: egui::Context, platform: String, appid: i64, label: String) {
+        if self.has(Kind::PluginInstall, Some(&platform), &[appid]) { return; }
         self.items.insert(0, Queued { ctx, kind: Kind::PluginInstall, appids: vec![appid], label, platform: Some(platform), pending: None });
     }
-    pub fn has_label(&self, label: &str) -> bool { self.items.iter().any(|q| q.label == label) }
     /// A job left over from the last run: it keeps its entry (and id) in the file.
     pub fn push_resumed(&mut self, ctx: egui::Context, kind: Kind, e: pd_filter::pending_jobs::Entry) {
         pd_filter::pending_jobs::put_back(&self.db, &e);
         let appids = if kind == Kind::PluginSync { vec![0] } else { e.appids.clone() };
+        if self.has(kind, e.platform.as_deref(), &appids) { pd_filter::pending_jobs::remove(&self.db, e.id); return; }
         self.items.push(Queued { ctx, kind, appids, label: e.label, platform: e.platform, pending: Some(e.id) });
     }
     pub fn first_kind(&self) -> Option<Kind> { self.items.first().map(|q| q.kind) }
@@ -503,4 +511,24 @@ pub fn fetch_install_options(src: Arc<dyn pd_filter::sources::LibrarySource>, g:
         if let Ok(mut s) = slot.lock() { *s = Some((g.appid, g.platform.clone(), r)); }
         ctx.request_repaint();
     });
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test] fn the_same_job_is_never_queued_twice() {
+        let db = std::env::temp_dir().join(format!("zest_queue_{}.db", std::process::id()));
+        let mut q = JobQueue::new(db.clone());
+        let ctx = egui::Context::default();
+        q.push_front_install(ctx.clone(), "epic_games".into(), -5, "Installing A".into());
+        q.push_front_install(ctx.clone(), "epic_games".into(), -5, "Installing A".into());   // Launch pressed again on the same game
+        q.push_front_install(ctx.clone(), "epic_games".into(), -6, "Installing B".into());
+        q.push((ctx.clone(), Kind::Hltb, vec![3, 1, 2], "HLTB".into()));
+        q.push((ctx.clone(), Kind::Hltb, vec![1, 2, 3], "HLTB again".into()));   // same games in another order
+        q.push((ctx.clone(), Kind::Hltb, vec![1, 2], "HLTB fewer".into()));      // different games: a different job
+        q.push((ctx, Kind::ProtonDb, vec![1, 2, 3], "ProtonDB".into()));         // different kind
+        let labels: Vec<String> = std::iter::from_fn(|| q.take_first().map(|j| j.label)).collect();
+        assert_eq!(labels, ["Installing B", "Installing A", "HLTB", "HLTB fewer", "ProtonDB"]);
+        let _ = std::fs::remove_file(db.with_file_name(format!("zest_queue_{}.pending.json", std::process::id())));
+    }
 }

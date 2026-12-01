@@ -1026,7 +1026,9 @@ impl HomeState {
         let Some(ctx) = self.companion_ctx.clone() else { return };
         // another job running: the install waits its turn instead of being dropped (it starts when the running job ends, ahead of the jobs already waiting)
         if self.sync.is_some() {
-            if self.job_queue.has_label(&label) { self.toast(format!("{name} is already waiting to install")); return; }
+            // the same install running or waiting: one is enough
+            if self.sync.as_ref().map_or(false, |j| j.label == label) { self.toast(format!("{name} is already installing")); return; }
+            if self.job_queue.has(sync::Kind::PluginInstall, Some(platform), &[appid]) { self.toast(format!("{name} is already waiting to install")); return; }
             self.job_queue.push_front_install(ctx, platform.to_string(), appid, label);
             self.toast(format!("{name} will install when the current job ends"));
             return;
