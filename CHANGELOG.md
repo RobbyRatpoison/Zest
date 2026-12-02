@@ -2,6 +2,17 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings such as `### New`, `### Improvements` or `### Fixes`.
 
+## v2026.12.1
+Small fixes for card badges, full screen and Steam sign-in.
+
+### Improvements
+- Zest remembers full screen: close it while full screen and it opens full screen again. Leaving full screen still returns to your usual window size.
+- The Installed badge comes with a green check, so it shows as soon as you pick it for a corner. Choose your own image under Settings > Game Cards, or Clear to go back to the check.
+
+### Fixes
+- Card badges: with the edit button turned off on every page, all four corners are free for badges again. The edit button's corner buttons are greyed out then.
+- Steam sign-in now explains when an API key isn't available because the account has no Steam Guard Mobile Authenticator.
+
 ## v2026.11.2
 Epic games without the Epic Games Launcher, plus fixes.
 
