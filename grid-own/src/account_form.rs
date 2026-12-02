@@ -51,6 +51,7 @@ impl AccountForm {
                     ApiKeyPage::Key(k) => { self.api_key = k; "Signed in. Steam gave your key and it is filled in.".to_string() }
                     ApiKeyPage::NoKey => "Signed in. Steam has no API key for you yet: press GET A KEY, register one (any domain name works, for example localhost), then paste it here.".to_string(),
                     ApiKeyPage::Limited => "Signed in. Steam does not give keys to accounts that have not spent $5 yet. Your SteamID is filled in; local files still sync playtime.".to_string(),
+                    ApiKeyPage::NeedsGuard => "Signed in. Steam only gives keys to accounts that use the Steam Guard Mobile Authenticator. Set it up in the Steam phone app and press SIGN IN WITH STEAM again, or go without a key: your SteamID is filled in and local files still sync playtime.".to_string(),
                     ApiKeyPage::Unknown => "Signed in. Steam's key page did not answer as expected, so only your SteamID is filled in. Paste the key by hand.".to_string(),
                 };
                 self.status = Some((note, true));

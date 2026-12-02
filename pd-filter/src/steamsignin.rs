@@ -116,6 +116,8 @@ pub enum ApiKeyPage {
     NoKey,
     /// Steam refuses keys to this account (a limited account: it has not spent $5 yet).
     Limited,
+    /// Steam refuses a key until the account uses the Steam Guard Mobile Authenticator.
+    NeedsGuard,
     /// The page was not the key page (the session was not accepted, or Steam changed the page).
     Unknown,
 }
@@ -129,6 +131,7 @@ pub fn parse_api_key_page(html: &str) -> ApiKeyPage {
         if key.len() == 32 { return ApiKeyPage::Key(key.to_uppercase()); }
     }
     let low = text.to_lowercase();
+    if low.contains("steam guard mobile") { return ApiKeyPage::NeedsGuard; }
     if low.contains("limited user account") || low.contains("access denied") || low.contains("must have purchased") { return ApiKeyPage::Limited; }
     if low.contains("register for a new steam web api key") || low.contains("domain name") { return ApiKeyPage::NoKey; }
     ApiKeyPage::Unknown
@@ -230,6 +233,7 @@ mod tests {
         assert_eq!(parse_api_key_page("<p>Key:&nbsp;0123456789ABCDEF0123456789ABCDEF</p>"), ApiKeyPage::Key("0123456789ABCDEF0123456789ABCDEF".into()));
         assert_eq!(parse_api_key_page("<h2>Register for a new Steam Web API Key</h2><input name=domain> Domain Name"), ApiKeyPage::NoKey);
         assert_eq!(parse_api_key_page("<p>Limited user accounts are not allowed to register a key</p> <b>limited user account</b>"), ApiKeyPage::Limited);
+        assert_eq!(parse_api_key_page("<h2>Something is wrong</h2><p>Your account does not meet the requirements for a developer API key. Your account requires <b>Steam Guard Mobile Authenticator</b>.</p>"), ApiKeyPage::NeedsGuard);
         assert_eq!(parse_api_key_page("<html>Sign in</html>"), ApiKeyPage::Unknown);
         assert_eq!(parse_api_key_page("Key: 123"), ApiKeyPage::Unknown, "too short to be a key");
     }
