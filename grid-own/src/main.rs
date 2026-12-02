@@ -1958,7 +1958,7 @@ impl Own {
             let mut text: Option<(String, Option<String>)> = None;   // (text, background color)
             let mut icon: Option<(String, bool)> = None;              // (file, round)
             match feature.as_str() {
-                "installed" => if installed { icon = cfg.installed_icon.clone().map(|f| (f, false)); },
+                "installed" => if installed { icon = Some((cfg.installed_icon.clone().unwrap_or_else(|| "@default:installed".to_string()), false)); },   // the bundled green check unless the player chose an image
                 "platform" => match cfg.plat_icons.get(&d.platform) {
                     Some(f) => icon = Some((f.clone(), false)),
                     // "bundled badge": the store's own logo, circle-cropped, when the program has one; otherwise (and for "text") the store's name

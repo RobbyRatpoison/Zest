@@ -1154,7 +1154,7 @@ impl SettingsDialog {
             let preview = self.icon_preview(ui.ctx(), &slot, cur.as_deref());
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(9.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(9.0 * r); ui.label(egui::RichText::new(&label).size(0.88 * r).color(ui_kit::TEXT())); });
-                // the logo that is in use: the chosen file, else the bundled one (none for "Installed", which has no default image)
+                // the logo that is in use: the chosen file, else the bundled one (the green check for "Installed")
                 let side = 1.6 * r;
                 match &preview { Some(t) => { ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(side, side))); } None => { ui.allocate_space(egui::vec2(side, side)); } }
                 if ui_kit::button(ui, if cur.is_some() { "REPLACE..." } else { "CHOOSE..." }, Kind::Plain, accent, r).clicked() && !busy { self.pick_icon(ui.ctx(), &slot); }
@@ -1173,7 +1173,7 @@ impl SettingsDialog {
         let img = match chosen {
             Some(f) if !f.contains(['/', '\\']) => image::open(self.dir.join("static/img/badges").join(f)).ok().map(|i| i.thumbnail(96, 96).to_rgba8()),
             Some(_) => None,
-            None => if slot == "installed" { None } else { crate::badge_defaults::decode(slot).map(|i| image::imageops::thumbnail(&i, 96, 96)) },
+            None => crate::badge_defaults::decode(slot).map(|i| image::imageops::thumbnail(&i, 96, 96)),
         };
         let tex = img.map(|rgba| ctx.load_texture(format!("badge-prev-{key}"), egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), egui::TextureOptions::LINEAR));
         self.icon_prev.insert(key, tex.clone());

@@ -11,6 +11,7 @@ pub fn bytes(platform: &str) -> Option<&'static [u8]> {
         "epic_games" => include_bytes!("../../assets/platform/epic_games.png"),
         "gog" => include_bytes!("../../assets/platform/gog.png"),
         "humble" => include_bytes!("../../assets/platform/humble.png"),
+        "installed" => include_bytes!("../../assets/platform/installed.png"),   // not a store: the green check the Installed badge shows when the player has not chosen their own image
         "indiegala" => include_bytes!("../../assets/platform/indiegala.png"),
         "itch_io" => include_bytes!("../../assets/platform/itch_io.png"),
         "legacy_games" => include_bytes!("../../assets/platform/legacy_games.png"),
@@ -27,7 +28,7 @@ pub fn bytes(platform: &str) -> Option<&'static [u8]> {
 /// The logo decoded and cut to a circle (PlayDate's `card-badge-circle`; the Manual game icon, `custom`, keeps its own rounded-square shape, which a circle would chop).
 pub fn decode(platform: &str) -> Option<image::RgbaImage> {
     let mut im = image::load_from_memory(bytes(platform)?).ok()?.to_rgba8();
-    if platform == "custom" { return Some(im); }
+    if platform == "custom" || platform == "installed" { return Some(im); }
     let (w, h) = (im.width() as f32, im.height() as f32);
     let (cx, cy, rad) = (w / 2.0, h / 2.0, w.min(h) / 2.0);
     for (x, y, p) in im.enumerate_pixels_mut() {
@@ -44,10 +45,10 @@ mod tests {
 
     #[test]
     fn every_bundled_logo_decodes_and_the_circle_clears_the_corners() {
-        for p in ["amazon_games", "battle_net", "custom", "ea_app", "epic_games", "gog", "humble", "indiegala", "itch_io", "legacy_games", "nintendo", "playstation", "rockstar", "steam", "ubisoft", "xbox"] {
+        for p in ["amazon_games", "battle_net", "custom", "ea_app", "epic_games", "gog", "humble", "indiegala", "installed", "itch_io", "legacy_games", "nintendo", "playstation", "rockstar", "steam", "ubisoft", "xbox"] {
             let im = decode(p).unwrap_or_else(|| panic!("{p} does not decode"));
             assert!(im.width() > 0 && im.height() > 0);
-            if p != "custom" { assert_eq!(im.get_pixel(0, 0).0[3], 0, "{p}: the corner should be cut away"); }
+            if p != "custom" && p != "installed" { assert_eq!(im.get_pixel(0, 0).0[3], 0, "{p}: the corner should be cut away"); }
         }
         assert!(bytes("not_a_store").is_none());
     }
