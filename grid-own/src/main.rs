@@ -1303,6 +1303,7 @@ struct Own {
     home: Option<HomeState>,
     cjk_done: bool,
     win_maximized: bool,
+    win_fullscreen: bool,     // closed while full screen: the next start opens full screen too
     win_normal: (u32, u32),   // inner size when not maximized
     win_max: (u32, u32),      // inner size when maximized (used to prepare Home's covers before the window exists)
     want_exit: bool,
@@ -1726,6 +1727,13 @@ impl Own {
 
     /// Remember whether the window is maximized and how big it is, so the next start looks the same.
     fn track_window(&mut self, window: &Window, w: usize, h: usize) {
+        // full screen reports the screen's size (and maybe maximized): neither says anything about the normal window, so only whether it is full screen is kept
+        let fs = window.fullscreen().is_some();
+        // Steam Deck Game Mode forces full screen on every start: that is not the player's choice and must not follow them to Desktop Mode
+        let gamescope = std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some() || std::env::var("XDG_SESSION_DESKTOP").map_or(false, |d| d == "gamescope");
+        if fs && gamescope { return; }
+        if fs != self.win_fullscreen { self.win_fullscreen = fs; self.save_window(); }
+        if fs { return; }
         let max = window.is_maximized();
         // a "normal" size that fills the screen is not one: macOS's zoom (title bar double-click, green button) is not reported as maximized, at least while it
         // animates, and saving that size made un-maximizing restore an almost full-screen window
@@ -1735,7 +1743,7 @@ impl Own {
     }
 
     fn save_window(&mut self) {
-        let v = serde_json::json!({"maximized": self.win_maximized, "w": self.win_normal.0, "h": self.win_normal.1, "mw": self.win_max.0, "mh": self.win_max.1});
+        let v = serde_json::json!({"maximized": self.win_maximized, "fullscreen": self.win_fullscreen, "w": self.win_normal.0, "h": self.win_normal.1, "mw": self.win_max.0, "mh": self.win_max.1});
         if let Some(hs) = &mut self.home { hs.data.save_pref("zest_window", v); }
     }
 
@@ -5267,6 +5275,7 @@ impl ApplicationHandler for Own {
         let start_size: winit::dpi::Size = winit::dpi::PhysicalSize::new(sw.round() as u32, sh.round() as u32).into();
         let maximized = saved.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false);
         { let (r, g, b) = self.theme.bg_page; WINDOW_BG.store(((b as u32) << 16) | ((g as u32) << 8) | r as u32, std::sync::atomic::Ordering::Relaxed); }
+        WANT_FULLSCREEN.store(saved.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
         WANT_MAX.store(maximized, std::sync::atomic::Ordering::Relaxed);   // applied when the window is shown: a window created hidden but maximized flashed a strip on Windows
         let mut attrs = Window::default_attributes().with_title("Zest")
             .with_inner_size(start_size)
@@ -5363,6 +5372,7 @@ fn reveal_window(window: &Window) -> bool {
     #[cfg(windows)] { dark_background(window); dwm_transitions(window, false); dwm_cloak(window, true); UNCLOAK.store(true, std::sync::atomic::Ordering::Relaxed); }
     let max = WANT_MAX.load(std::sync::atomic::Ordering::Relaxed);
     if max { window.set_maximized(true); }
+    if WANT_FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed) { window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None))); }
     window.set_visible(true); window.focus_window(); window.request_redraw();
     #[cfg(windows)] dwm_transitions(window, true);
     max
@@ -5406,6 +5416,7 @@ static WINDOW_BG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 /// Games whose uninstaller finished (see `winuninstall::watch_gone`), waiting for the UI thread to clear their install state.
 static UNINSTALLED: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
 static WANT_MAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WANT_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);   // the last session ended full screen
 static WINDOW_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn now_ms() -> u64 { static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new(); T0.get_or_init(Instant::now).elapsed().as_millis() as u64 }
@@ -5479,6 +5490,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
                        else if num("w") > 0 { (num("w"), num("h")) } else { (size[0] as i32, size[1] as i32) };
         for c in home::layout(&hs.data, pw, ph, &Default::default()).iter().flat_map(|b| b.cards.iter()) { hs.covers.request(c.appid, (c.w as f32 * 0.95).round() as u32); }
     }
+    let saved_win = home.as_ref().and_then(|hs| hs.data.state_json().get("zest_window").cloned());
     let open_view = args.iter().any(|a| a == "--view-open");
     if let (Some(hs), Some(m)) = (&mut home, arg("--pick-mode")) { hs.pick.set_mode(&m); }
     if let (Some(hs), Some(v)) = (&mut home, arg("--home-scroll").and_then(|v| v.parse::<f32>().ok())) { hs.home_scroll = v; hs.home_scroll_target = v; }
@@ -5502,7 +5514,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let mut app = Own {
         window: None, surface: None, ctx, egui_winit: None,
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: false, win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
         next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
@@ -5566,6 +5578,7 @@ impl Shell {
         if let Some(saved) = own.home.as_ref().and_then(|h| h.data.state_json().get("zest_window").cloned()) {
             let get = |k: &str| saved.get(k).and_then(|v| v.as_u64()).map(|v| v as f64);
             if saved.get("maximized").and_then(|v| v.as_bool()).unwrap_or(false) { window.set_maximized(true); }
+            if saved.get("fullscreen").and_then(|v| v.as_bool()).unwrap_or(false) { window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None))); }
             else if let (Some(w), Some(h)) = (get("w").filter(|v| *v >= 400.0), get("h").filter(|v| *v >= 300.0)) { let _ = window.request_inner_size(winit::dpi::LogicalSize::new(w, h)); }
         }
         own.window = Some(window.clone()); own.surface = Some(surface); own.egui_winit = Some(st);
