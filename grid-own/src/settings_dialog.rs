@@ -706,8 +706,9 @@ impl SettingsDialog {
             });
             ui.add_space(0.3 * r);
             let eb_corner = self.edit_corner();
+            let eb_active = self.edit_button_active();
             for (k, name) in BADGE_SLOTS {
-                if k == eb_corner {
+                if eb_active && k == eb_corner {
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(egui::vec2(8.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(8.0 * r); ui.label(egui::RichText::new(name).size(0.88 * r).color(ui_kit::TEXT())); });
                         ui.label(ui_kit::muted("Reserved for the edit button (move the button below to use this corner)", 0.78 * r));
@@ -742,6 +743,11 @@ impl SettingsDialog {
         changed
     }
 
+    /// Whether any page shows the edit button: with none, its corner is nobody's and badges may use all four.
+    fn edit_button_active(&self) -> bool {
+        [("home", false), ("library", true), ("pick6", false)].iter().any(|(k, def)| self.edit_button.get("pages").and_then(|p| p.get(*k)).and_then(|v| v.as_bool()).unwrap_or(*def))
+    }
+
     fn edit_corner(&self) -> String { self.edit_button.get("corner").and_then(|c| c.as_str()).filter(|c| BADGE_SLOTS.iter().any(|(k, _)| k == c)).unwrap_or("top_right").to_string() }
 
     /// The hover edit button: the pages that show it and its corner. Taking a corner clears the badge that was in it (PlayDate's `/api/edit-button`).
@@ -755,10 +761,13 @@ impl SettingsDialog {
                 if ui_kit::pill(ui, name, on, accent, 0.75 * r).clicked() {
                     if !self.edit_button.get("pages").map_or(false, |p| p.is_object()) { self.edit_button["pages"] = json!({}); }
                     self.edit_button["pages"][k] = json!(!on); changed = true;
+                    // the corner is claimed again once a page shows the button: a badge sitting in it gives way, as when the corner is picked
+                    if !on { let c = self.edit_corner(); if self.badges.get("slots").and_then(|sl| sl.get(c.as_str())).map_or(false, |v| !v.is_null()) { self.badges["slots"][c.as_str()] = Value::Null; } }
                 }
             }
         });
         let cur = self.edit_corner();
+        let active = self.edit_button_active();
         // the four corners laid out as the corners they are: top left and right above bottom left and right, in equal-width columns
         let pill_w = ui.painter().layout_no_wrap("BOTTOM RIGHT".to_string(), crate::theme::bold(0.75 * r), egui::Color32::PLACEHOLDER).size().x + 2.0 * 0.75 * r * 1.15;
         for row in 0..2 {
@@ -767,7 +776,9 @@ impl SettingsDialog {
                 else { ui.add_space(8.0 * r + ui.spacing().item_spacing.x); }
                 for col in 0..2 {
                     let (k, name) = BADGE_SLOTS[row * 2 + col];
-                    if ui_kit::pill_w(ui, &name.to_uppercase(), cur == k, accent, 0.75 * r, pill_w).clicked() && cur != k {
+                    // greyed out (not disabled, so the pad can still reach it) while no page shows the button; a click does nothing then
+                    let resp = ui.scope(|ui| { if !active { ui.set_opacity(0.4); } ui_kit::pill_w(ui, &name.to_uppercase(), active && cur == k, accent, 0.75 * r, pill_w) }).inner;
+                    if active && resp.clicked() && cur != k {
                         self.edit_button["corner"] = json!(k);
                         if self.badges.get("slots").and_then(|sl| sl.get(k)).map_or(false, |v| !v.is_null()) { self.badges["slots"][k] = Value::Null; }
                         changed = true;
@@ -775,7 +786,7 @@ impl SettingsDialog {
                 }
             });
         }
-        ui.label(ui_kit::muted("Whichever corner the edit button is in is not available for badges.", 0.75 * r));
+        ui.label(ui_kit::muted(if active { "Whichever corner the edit button is in is not available for badges." } else { "The edit button is off on every page, so all four corners are free for badges." }, 0.75 * r));
         ui.add_space(0.3 * r);
         changed
     }
@@ -1490,6 +1501,15 @@ mod edit_button_tests {
         d.edit_button["corner"] = json!("bottom_left"); d.badges["slots"]["bottom_left"] = Value::Null;
         assert_eq!(d.edit_corner(), "bottom_left");
         assert_eq!(SettingsDialog::open(std::env::temp_dir(), &json!({ "edit_button": { "corner": "nowhere" } })).edit_corner(), "top_right", "an unknown corner falls back");
+    }
+
+    #[test]
+    fn the_edit_button_only_claims_its_corner_while_a_page_shows_it() {
+        let off = json!({ "edit_button": { "corner": "top_right", "pages": { "library": false, "home": false, "pick6": false } } });
+        assert!(!SettingsDialog::open(std::env::temp_dir(), &off).edit_button_active(), "off everywhere frees the corner");
+        assert!(SettingsDialog::open(std::env::temp_dir(), &json!({})).edit_button_active(), "the default shows it on the Library");
+        let on = json!({ "edit_button": { "pages": { "library": false, "pick6": true } } });
+        assert!(SettingsDialog::open(std::env::temp_dir(), &on).edit_button_active());
     }
 }
 
