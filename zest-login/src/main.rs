@@ -133,6 +133,12 @@ fn main() {
     trace(&format!("start: {} ({}), looking for {}", spec.title, bare(&spec.url), match &spec.done { Done::Url { contains } => format!("an address with {contains:?}"), Done::Body { url_contains, text_contains, .. } => format!("{text_contains:?} on an address with {url_contains:?}"),
         Done::Cookies { names, url_contains, url_not_contains, .. } => format!("cookies {names:?} (address must contain {url_contains:?}, not {url_not_contains:?})"), Done::Jars { jars, .. } => format!("cookies at {} addresses", jars.len()) }));
     if !(spec.url.starts_with("https://") || spec.url.starts_with("http://")) { out(false, "error", "the address must be http(s)"); }
+    // before GTK and the web view start: the web engine's processes read this when they are launched
+    #[cfg(target_os = "linux")]
+    if needs_dmabuf_off(std::path::Path::new("/proc/driver/nvidia/version").exists(), |n| std::env::var(n).ok()) {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        trace("  NVIDIA on X11: the web view's DMA-BUF renderer is off");
+    }
 
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -287,6 +293,20 @@ fn site_of(url: &str) -> &str {
     if dots.len() >= 2 { &host[dots[dots.len() - 2] + 1..] } else { host }
 }
 
+/// WebKitGTK draws nothing ("Failed to create GBM buffer") on NVIDIA's own driver under X11 unless its DMA-BUF renderer is off. Wayland sessions draw fine and are left alone,
+/// as is a value the player set. `nvidia` = that driver is loaded; `env` reads an environment variable.
+#[cfg(any(target_os = "linux", test))]
+fn needs_dmabuf_off(nvidia: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    if !nvidia || env("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() { return false; }
+    let set = |n: &str| env(n).filter(|v| !v.is_empty());
+    match set("GDK_BACKEND") {
+        // GTK was told which display system to use (the first of a list is the one it tries first)
+        Some(b) if b.starts_with("x11") => true,
+        Some(b) if b.starts_with("wayland") => false,
+        _ => set("WAYLAND_DISPLAY").is_none(),
+    }
+}
+
 /// A line for the diagnostics file (`zest-login.log` in the temp folder): where the window is (address without its query) and which cookie NAMES the jar holds, never a value.
 fn trace(line: &str) {
     use std::io::Write;
@@ -298,6 +318,17 @@ fn bare(url: &str) -> String { url.split(['?', '#']).next().unwrap_or(url).to_st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dmabuf_renderer_is_off_only_for_nvidia_on_x11() {
+        let with = |vars: &'static [(&str, &str)]| move |n: &str| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+        assert!(needs_dmabuf_off(true, with(&[("DISPLAY", ":0")])));
+        assert!(!needs_dmabuf_off(false, with(&[("DISPLAY", ":0")])));
+        assert!(!needs_dmabuf_off(true, with(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")])));
+        assert!(needs_dmabuf_off(true, with(&[("WAYLAND_DISPLAY", "wayland-0"), ("GDK_BACKEND", "x11")])));
+        assert!(!needs_dmabuf_off(true, with(&[("GDK_BACKEND", "wayland,x11")])));
+        assert!(!needs_dmabuf_off(true, with(&[("WEBKIT_DISABLE_DMABUF_RENDERER", "0")])));
+    }
     #[test] fn an_address_finishes_a_url_sign_in_only_when_it_has_the_code() {
         let d = Done::Url { contains: "code=".into() };
         assert_eq!(page_done(&d, "https://embed.gog.com/on_login_success?origin=client&code=abc", ""), Some("https://embed.gog.com/on_login_success?origin=client&code=abc".into()));

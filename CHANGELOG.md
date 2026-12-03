@@ -2,6 +2,12 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings such as `### New`, `### Improvements` or `### Fixes`.
 
+## v2026.12.2
+Fixes the blank sign-in window on NVIDIA graphics under X11.
+
+### Fixes
+- Store sign-in windows no longer stay blank on Linux with NVIDIA's graphics driver in an X11 session.
+
 ## v2026.12.1
 Small fixes for card badges, full screen and Steam sign-in.
 
