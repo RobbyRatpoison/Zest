@@ -24,6 +24,8 @@ finish-args:
   - --share=ipc
   - --socket=wayland
   - --socket=fallback-x11
+  # the startup intro's sound (ALSA, which the runtime sends to PulseAudio / PipeWire)
+  - --socket=pulseaudio
   # gamepads (and the Steam Deck's controller) are read from /dev/input
   - --device=all
   # the udev database: the gamepad library finds controllers through it, and without it no pad is seen at all (found on a Steam Deck; PlayDate's Qt Flatpak needed it too)

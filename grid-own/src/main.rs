@@ -37,6 +37,7 @@ mod setup_window;
 mod sgdb_picker;
 mod badge_defaults;
 mod gamepad;
+mod intro;
 mod padnav;
 
 #[cfg(feature = "dhat-heap")]
@@ -1298,6 +1299,8 @@ struct Own {
     page: Page,
     want_fullscreen: bool,
     shot: Option<(PathBuf, u32)>,
+    intro: Option<intro::Run>,   // the startup intro (or a replay asked for), until it has dissolved into the page
+    play_intro: Option<bool>,   // a dialog asked to play the intro (with sound or not): started once its pass is over
     shot_size: Option<(usize, usize)>,   // --screenshot renders at exactly this size, whatever size the compositor gives the window
     want_page: Option<Page>,
     home: Option<HomeState>,
@@ -2313,6 +2316,7 @@ impl Own {
                     if ui_kit::menu_item(ui, n, accent, true, r) { chosen = Some("blaeo_ready"); }
                 } else if self.blaeo_parked.is_some() { ui.label(ui_kit::muted("  BLAEO sync running...", 0.8 * r)); }
                 ui_kit::menu_sep(ui, r);
+                if self.page == Page::Home && ui_kit::menu_item(ui, "Edit Home Page", ui_kit::TEXT(), false, r) { chosen = Some("edit_home"); }
                 for (i, (key, label)) in MENU.iter().enumerate() {
                     if ui_kit::menu_item(ui, label, ui_kit::TEXT(), false, r) { chosen = Some(*key); }
                     if matches!(i, 2 | 4) { ui_kit::menu_sep(ui, r); }
@@ -2775,6 +2779,7 @@ impl Own {
                 "playnite" => self.modal = Some(Modal::Playnite(Box::new(playnite_dialog::PlayniteDialog::new(hs.data.db_path(), hs.data.root_dir())))),
                 "emulators" => self.modal = Some(Modal::Emulators(Box::new(emulators_dialog::EmulatorsDialog::new(&ui.ctx().clone(), hs.data.root_dir(), hs.data.db_path())))),
                 "community" => self.modal = Some(Modal::Community),
+                "whats_new" => self.modal = Some(Modal::WhatsNew { sections: pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG).into_iter().take(1).collect() }),   // test hook: the newest release's notes
                 "library_tools" => self.modal = Some(Modal::LibraryTools),
                 "junk" => self.modal = Some(Modal::Junk(Box::new(junk_dialog::JunkDialog::new(&ui.ctx().clone(), hs.data.db_path(), hs.data.root_dir())))),
                 "blacklist" => self.modal = Some(Modal::Blacklist { entries: hs.data.blacklist(), query: String::new() }),
@@ -2819,7 +2824,7 @@ impl Own {
                 match out {
                     settings_dialog::SettingsOut::None => Some(Modal::Settings(d)),
                     settings_dialog::SettingsOut::Close => None,
-                    settings_dialog::SettingsOut::EditHome => { self.menu_action = Some("edit_home"); None }
+                    settings_dialog::SettingsOut::PlayIntro { sound } => { self.play_intro = Some(sound); Some(Modal::Settings(d)) }
                     settings_dialog::SettingsOut::Menu(k) => { self.menu_action = Some(k); None }
                     settings_dialog::SettingsOut::Appearance(a) => {
                         use appearance::AppearanceOut as A;
@@ -3169,7 +3174,22 @@ impl Own {
                 } else if out.closed { pd_filter::secrets::dismiss_pending(); None } else { Some(Modal::KeyringChoice) }
             }
             Modal::WhatsNew { sections } => {
+                let offers_intro = sections.iter().any(|s| s.version == intro::SINCE);
+                let (mut play, mut at_start) = (false, None);
+                let intro_on = hs.data.state_bool("intro", false);
                 let out = ui_kit::modal(&ctx, "whats_new", "What's new in Zest", 36.0, |ui, r| {
+                    // the new intro can be tried and switched on right here: above the notes, so it is seen without scrolling
+                    if offers_intro {
+                        ui.horizontal(|ui| {
+                            if ui_kit::button(ui, "PLAY INTRO", ui_kit::Kind::Plain, accent, 0.8 * r).clicked() { play = true; }
+                            ui.add_space(0.8 * r);
+                            ui.label(egui::RichText::new("Play at startup").size(0.88 * r).color(ui_kit::TEXT()));
+                            for (on, name) in [(false, "OFF"), (true, "ON")] {
+                                if ui_kit::pill(ui, name, intro_on == on, accent, 0.8 * r).clicked() && intro_on != on { at_start = Some(on); }
+                            }
+                        });
+                        ui.add_space(0.2 * r);
+                    }
                     egui::ScrollArea::vertical().max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
                         for s in &sections {
                             ui.add_space(0.4 * r);
@@ -3185,6 +3205,8 @@ impl Own {
                         }
                     });
                 });
+                if let Some(on) = at_start { hs.data.save_pref("intro", serde_json::json!(on)); }
+                if play { self.play_intro = Some(hs.data.state_bool("intro_sound", true)); }
                 if out.closed { hs.data.save_pref("whats_new_seen", serde_json::json!(pd_filter::updater::VERSION)); None } else { Some(Modal::WhatsNew { sections }) }
             }
             Modal::RolledBack(n) => {
@@ -4656,6 +4678,7 @@ impl Own {
             }
             let mut bref = BufferMutRef::new(bytemuck::cast_slice_mut(buffer), w, h);
             self.renderer.render(&mut bref, &prims, &out.textures_delta, ppp);
+            intro::over(&mut self.intro, &window, buffer, w, h);
             if let Some((path, n)) = &mut self.shot {
                 if settled && hs.covers.pending() == 0 && !covers_changed && hs.live_rx.is_none() && self.pag.as_ref().map_or(true, |p| p.settled()) && self.miam.as_ref().map_or(true, |m| m.settled()) && self.blaeo.as_ref().map_or(true, |b| b.settled()) { *n += 1; }
                 if *n >= 8 + 2 * SHOT_PAD_N.load(std::sync::atomic::Ordering::Relaxed) as u32 && SHOT_PAD.lock().unwrap().is_empty() && SHOT_SCRIPT.lock().unwrap().is_empty() {
@@ -4746,6 +4769,30 @@ impl Own {
         el.exit();
     }
 
+    /// A frame of the startup intro, in place of the page. Any controller button skips it.
+    fn intro_frame(&mut self, window: &Window, w: usize, h: usize) {
+        let began = Instant::now();
+        let pressed = self.pad_queue.lock().map(|mut q| q.drain(..).any(|(_, down)| down)).unwrap_or(false);
+        let Some(run) = self.intro.as_mut() else { return };
+        if pressed && gamepad::enabled() { run.skip(); window.request_redraw(); return; }
+        if self.shot_size.is_some() {
+            let mut local = vec![0u32; w * h];
+            run.paint(&mut local, w, h);
+            if let Some((path, _)) = &self.shot {
+                let rgb: Vec<u8> = local.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+                image::RgbImage::from_raw(w as u32, h as u32, rgb).unwrap().save(path).unwrap();
+                println!("screenshot {}x{} -> {}", w, h, path.display());
+                std::process::exit(0);
+            }
+            return;
+        }
+        let mut surf = self.surface.as_mut().unwrap().buffer_mut().unwrap();
+        run.paint(&mut surf, w, h);
+        let stale = self.auto.is_none() && !WINDOW_SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) && reveal_window(window);
+        if !stale { surf.present().ok(); finish_reveal(window); run.presented(); }
+        self.next_wake = Some(began + intro::FRAME);
+    }
+
     fn frame(&mut self, el: &ActiveEventLoop) {
         if self.want_exit { self.leave(el); return; }
         let t_frame = Instant::now();
@@ -4757,6 +4804,11 @@ impl Own {
         if self.shot_size.is_none() { self.surface.as_mut().unwrap().resize(NonZeroU32::new(w as u32).unwrap(), NonZeroU32::new(h as u32).unwrap()).ok(); }
 
         if self.shot_size.is_none() { self.track_window(&window, w, h); }
+        if let Some(sound) = self.play_intro.take() {
+            if let Ok(mut q) = self.pad_queue.lock() { q.clear(); }   // the press that asked for it must not skip it
+            self.intro = Some(intro::Run::new(sound && self.shot_size.is_none()));
+        }
+        if self.intro.as_ref().map_or(false, |i| i.playing()) { self.intro_frame(&window, w, h); return; }
         if std::mem::take(&mut self.want_fullscreen) { window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(winit::window::Fullscreen::Borderless(None)) }); }
         self.bg.update(w, h);
         if !self.cjk_done && self.home.as_ref().map_or(false, |h| h.data.has_cjk()) { theme::install_fonts(&self.ctx, true); self.cjk_done = true; }
@@ -5203,6 +5255,7 @@ impl Own {
         let t3 = Instant::now();
         let mut bref = BufferMutRef::new(bytemuck::cast_slice_mut(buffer), w, h);
         self.renderer.render(&mut bref, &prims, &out.textures_delta, ppp);
+        intro::over(&mut self.intro, &window, buffer, w, h);
         let hs_live_done = self.home.as_ref().map_or(true, |h| h.live_rx.is_none());
         if let Some((path, n)) = &mut self.shot {
             if self.core.pending() == 0 && changed.is_empty() && self.edit.as_ref().map_or(true, |d| d.has_cover()) && hs_live_done && self.pag.as_ref().map_or(true, |p| p.settled()) && self.miam.as_ref().map_or(true, |m| m.settled()) && self.blaeo.as_ref().map_or(true, |b| b.settled()) { *n += 1; }
@@ -5311,6 +5364,21 @@ impl ApplicationHandler for Own {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        if let Some(run) = self.intro.as_mut() {
+            let press = match &ev {
+                WindowEvent::KeyboardInput { event, is_synthetic, .. } => Some(event.state.is_pressed() && !event.repeat && !*is_synthetic),
+                WindowEvent::MouseInput { state, .. } => Some(state.is_pressed()),
+                WindowEvent::Touch(t) => Some(t.phase == winit::event::TouchPhase::Started),
+                WindowEvent::MouseWheel { .. } | WindowEvent::Ime(_) => Some(false),
+                // closed during the intro: no page has been drawn, so there is nothing to remember about the window
+                WindowEvent::CloseRequested if run.playing() => std::process::exit(0),
+                _ => None,
+            };
+            if let Some(skip) = press {
+                if skip { run.skip(); if let Some(w) = &self.window { w.request_redraw(); } }
+                return;
+            }
+        }
         match ev {
             WindowEvent::CloseRequested => { self.leave(el) }
             WindowEvent::RedrawRequested => { LAST_FRAME_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed); let t0 = Instant::now(); self.frame(el); if std::env::var_os("ZEST_FRAME_MS").is_some() { eprintln!("frame {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); } }
@@ -5512,7 +5580,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     theme::install_fonts(&ctx, false);
     let now = Instant::now();
     let mut app = Own {
-        window: None, surface: None, ctx, egui_winit: None,
+        window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None,
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
         cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
@@ -5536,7 +5604,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     if let Some(id) = arg("--card-menu").and_then(|v| v.parse::<i64>().ok()) { if let Some(h) = app.home.as_mut() { h.menu = Some((id, egui::pos2(300.0, 260.0))); } app.pad_show = true; }   // test hook: the card context menu, as if opened by the pad
     if let Some(id) = arg("--edit").and_then(|v| v.parse::<i64>().ok()) { app.edit_arg = Some((id, arg("--edit-tab").as_deref() == Some("info"))); }
     if arg("--modal").as_deref() == Some("pagywosg") { app.pag_open = true; }   // test hook: the PAGYWOSG builder has no menu entry of its own
-    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "duplicates", "community"].into_iter().find(|k| *k == m); }
+    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app
 }
@@ -5747,6 +5815,18 @@ fn main() {
     if let Some(script) = arg("--script") { let acts: Vec<String> = script.split(';').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect(); SHOT_PAD_N.fetch_add(acts.len() * 2, std::sync::atomic::Ordering::Relaxed); *SHOT_SCRIPT.lock().unwrap() = acts; }
     if let Some(keys) = arg("--pad") { SHOT_PAD_N.store(keys.chars().count(), std::sync::atomic::Ordering::Relaxed); *SHOT_PAD.lock().unwrap() = keys; }
     let headless_run = args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest"));
+    // the startup intro: a normal start with it switched on, or the --intro test hooks (--intro-at SECONDS, --intro-fade 0..1 for screenshots)
+    {
+        let st = app.home.as_ref().map(|h| h.data.state_json().clone()).unwrap_or_default();
+        let flag = |k: &str, d: bool| st.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+        let at: Option<f32> = arg("--intro-at").and_then(|v| v.parse().ok());
+        let fade_at: Option<f32> = arg("--intro-fade").and_then(|v| v.parse().ok());
+        if (!headless_run && (flag("intro", false) || args.iter().any(|a| a == "--intro"))) || at.is_some() || fade_at.is_some() {
+            let mut run = intro::Run::new(flag("intro_sound", true) && !headless_run);
+            run.at = at; run.fade_at = fade_at;
+            app.intro = Some(run);
+        }
+    }
     if !headless_run {
         let proxy = event_loop.create_proxy();
         wake_on_repaint(&app.ctx, proxy.clone());

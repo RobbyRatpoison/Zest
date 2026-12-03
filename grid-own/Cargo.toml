@@ -21,6 +21,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 jpeg-decoder = "0.3"
 notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
 gilrs = "0.11.2"
+rayon = "1"
+rodio = { version = "0.21", default-features = false, features = ["playback"] }   # the startup intro's sound
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 
 [features]

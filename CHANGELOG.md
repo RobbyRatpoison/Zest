@@ -3,7 +3,14 @@
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings such as `### New`, `### Improvements` or `### Fixes`.
 
 ## v2026.12.2
-Fixes the blank sign-in window on NVIDIA graphics under X11.
+A startup intro, and a fix for blank sign-in windows on NVIDIA graphics under X11.
+
+### New
+- A startup intro with sound: the Zest logo forms out of thousands of points of light. It is off unless you switch it on, in this window or under Settings > Startup, where you can also play it or mute it. Any key, click or controller button skips it.
+
+### Improvements
+- Edit Home Page is in the main menu while you are on Home.
+- Settings > Pages is now Settings > Startup, with the page Zest opens on and the intro.
 
 ### Fixes
 - Store sign-in windows no longer stay blank on Linux with NVIDIA's graphics driver in an X11 session.

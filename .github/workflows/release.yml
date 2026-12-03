@@ -23,7 +23,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: . }
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev
       # the fast profile (no LTO): the tests check behavior, which LTO does not change, and it compiles in a fraction of the time
       - run: cargo test --profile fast --no-fail-fast -p pd-filter -p grid-core -p grid-own
 
@@ -51,7 +51,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: . }
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev libwebkit2gtk-4.1-dev
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev libwebkit2gtk-4.1-dev
       - run: sh package/build-release.sh "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
         with: { name: zest-linux, path: package/dist/*.tar.gz }
