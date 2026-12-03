@@ -171,7 +171,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+// the CPU time comes from a Unix call
+#[cfg(all(test, unix))]
 mod cost {
     use super::*;
     fn cpu() -> f64 { let mut u: libc::rusage = unsafe { std::mem::zeroed() }; unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) }; let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6; s(u.ru_utime) + s(u.ru_stime) }
