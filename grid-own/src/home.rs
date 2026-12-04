@@ -377,13 +377,15 @@ impl HomeData {
         let cfg = self.state.get("card_outlines");
         if !cfg.and_then(|c| c.get("enabled")).and_then(|e| e.get(page)).and_then(|v| v.as_bool()).unwrap_or(page != "home") { return out; }
         let mut rules: Vec<&Value> = cfg.and_then(|c| c.get("rules")).and_then(|r| r.as_array()).map(|a| a.iter().collect()).unwrap_or_default();
+        rules.retain(|r| r.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true));   // a built-in rule switched off
         rules.sort_by_key(|r| r.get("priority").and_then(|p| p.as_i64()).unwrap_or(999));
         let mut ctx = pd_filter::Ctx::default();
         if let Some(sf) = self.state.get("saved_filters").and_then(|v| v.as_object()) { ctx.saved_filters = sf.clone(); }
         let mut params: Vec<Value> = Vec::new();
         let mut whens = Vec::new();
         for rule in rules {
-            let Some(color) = rule.get("color").and_then(|c| c.as_str()).filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|h| h.is_ascii_hexdigit())) else { continue };
+            // `NO_OUTLINE` takes its matches too (they get no ring, and no later rule's)
+            let Some(color) = rule.get("color").and_then(|c| c.as_str()).filter(|c| *c == crate::settings_dialog::NO_OUTLINE || (c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|h| h.is_ascii_hexdigit()))) else { continue };
             let f = rule.get("filter").cloned().unwrap_or(Value::Null);
             let w = match f.get("type").and_then(|t| t.as_str()) {
                 Some("preset") => f.get("preset_key").and_then(|k| k.as_str()).and_then(|k| pd_filter::shelf::BUILTIN_WHERE.iter().find(|(n, _)| *n == k)).map(|(_, w)| w.to_string()),
@@ -406,7 +408,7 @@ impl HomeData {
         let Ok(mut st) = self.conn.prepare(&sql) else { return out };
         let Ok(rows) = st.query_map(rusqlite::params_from_iter(params.iter().map(to_sql)), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))) else { return out };
         for (appid, c) in rows.flatten() {
-            if let Some(c) = c { let v = u32::from_str_radix(&c[1..], 16).unwrap_or(0); out.insert(appid, ((v >> 16) as u8, (v >> 8) as u8, v as u8)); }
+            if let Some(c) = c.filter(|c| c != crate::settings_dialog::NO_OUTLINE) { let v = u32::from_str_radix(&c[1..], 16).unwrap_or(0); out.insert(appid, ((v >> 16) as u8, (v >> 8) as u8, v as u8)); }
         }
         drop(st);
         out
@@ -1816,6 +1818,26 @@ impl HomeData {
         if gs["assignments"][&key].as_object().map_or(false, |m| m.is_empty()) { if let Some(m) = gs["assignments"].as_object_mut() { m.remove(&key); } }
         let tmp = path.with_extension("json.tmp");
         if serde_json::to_string_pretty(&gs).ok().and_then(|t| std::fs::write(&tmp, t).ok()).is_some() { let _ = std::fs::rename(&tmp, &path); }
+    }
+}
+
+#[cfg(test)]
+mod outline_map_tests {
+    use super::*;
+    /// A rule set to no color leaves its games bare even when a later rule matches them; one switched off lets them fall through.
+    #[test]
+    fn no_color_claims_a_card_and_a_rule_switched_off_does_not() {
+        let dir = std::env::temp_dir().join(format!("zest_outline_map_{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let c = pd_filter::schema::init_db(&dir.join("games_1.db")).unwrap();
+        c.execute_batch("INSERT INTO games (appid, name, platform, installed, completion_status) VALUES (1, 'A', 'steam', 1, 'Completed'), (2, 'B', 'steam', 1, 'Unfinished'), (3, 'C', 'steam', 0, 'Unfinished');").unwrap();
+        drop(c);
+        let rule = |color: &str, key: &str, p: i64, on: bool| serde_json::json!({ "color": color, "priority": p, "enabled": on, "filter": { "type": "preset", "preset_key": key } });
+        let state = serde_json::json!({ "card_outlines": { "rules": [ rule("none", "completed", 0, true), rule("#FF0000", "unfinished", 1, false), rule("#00FF00", "installed", 2, true) ] } });
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        let d = load(&dir).unwrap();
+        let m = d.outline_map("library");
+        assert_eq!((m.get(&1), m.get(&2), m.get(&3)), (None, Some(&(0, 255, 0)), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

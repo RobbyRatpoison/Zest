@@ -3906,7 +3906,7 @@ impl Own {
                     else {
                         let first = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter_map(|o| self.ctx.read_response(o))
                             .filter(|r| r.layer_id != p.from_layer && r.layer_id.order == egui::Order::Foreground && r.id != p.from)
-                            .min_by(|x, y| x.rect.center().y.partial_cmp(&y.rect.center().y).unwrap_or(std::cmp::Ordering::Equal));
+                            .min_by(|x, y| (x.rect.center().y, x.rect.center().x).partial_cmp(&(y.rect.center().y, y.rect.center().x)).unwrap_or(std::cmp::Ordering::Equal));   // the top row's leftmost: a color grid starts at its first
                         if let Some(r) = first { p.layer = Some(r.layer_id); enter = Some((r.id, r.layer_id)); }
                     }
                 }

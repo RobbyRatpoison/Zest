@@ -15,6 +15,23 @@ pub fn find_library(root: &Path) -> Option<PathBuf> {
     v.into_iter().next()
 }
 
+/// PlayDate's `DEFAULT_CARD_OUTLINES`: the colors of the completion statuses, on every page.
+pub fn default_card_outlines() -> serde_json::Value { serde_json::from_str(include_str!("../data/default_card_outlines.json")).expect("default_card_outlines.json") }
+
+/// A new library starts with the status outlines saved, as PlayDate's first run did. Only here: a library that already exists (also one copied or restored) keeps
+/// what it shows. Settings already in the folder are kept, and an unreadable `state.json` is left alone.
+fn seed_card_outlines(root: &Path) {
+    let p = root.join("state.json");
+    let mut state = match std::fs::read_to_string(&p) {
+        Ok(t) => match serde_json::from_str::<serde_json::Value>(&t) { Ok(v) if v.is_object() => v, _ => return },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return,
+    };
+    if state.get("card_outlines").is_some() { return; }
+    state["card_outlines"] = default_card_outlines();
+    if let Err(e) = account::write_json(&p, &state) { crate::net::log(&format!("first run: could not save the card outlines: {e}")); }
+}
+
 fn valid_id(id: &str) -> bool { id.len() >= 15 && id.chars().all(|c| c.is_ascii_digit()) }
 
 /// Makes the library for a folder that has none. `given` is an account the user supplied (id, optional key); `steam_root` is where Steam's files were found. Err = nothing to
@@ -30,6 +47,7 @@ pub fn first_run(root: &Path, given: Option<(String, Option<String>)>, steam_roo
     let db = root.join(format!("games_{}.db", acct.steam_id));
     crate::schema::init_db(&db)?;
     account::save_account(root, &acct, true).map_err(|e| format!("Could not save the account: {e}"))?;
+    seed_card_outlines(root);
     Ok(Made { steam_id: acct.steam_id, label: acct.label, detected, db })
 }
 
@@ -44,6 +62,16 @@ mod tests {
         assert_eq!(find_library(&d), Some(m.db.clone()));
         let a = account::load_account(&d).unwrap(); assert_eq!((a.steam_id.as_str(), a.api_key.as_str()), ("76561198000000001", "KEY"));
         let c = rusqlite::Connection::open(&m.db).unwrap(); assert!(c.prepare("SELECT hltb_fetched, platform_slug FROM games").is_ok(), "the schema is complete");
+    }
+    #[test] fn a_new_library_starts_with_the_status_outlines_and_keeps_settings_already_there() {
+        let id = || Some(("76561198000000001".to_string(), None));
+        let state = |d: &Path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(d.join("state.json")).unwrap()).unwrap();
+        let d = tmp("outlines"); first_run(&d, id(), None).unwrap();
+        assert_eq!(state(&d)["card_outlines"], default_card_outlines());
+        let d = tmp("outlines_kept"); std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("state.json"), r#"{"sort":"name","card_outlines":{"rules":[]}}"#).unwrap();
+        first_run(&d, id(), None).unwrap();
+        assert_eq!(state(&d), serde_json::json!({"sort":"name","card_outlines":{"rules":[]}}));
     }
     #[test] fn the_account_in_config_json_wins_over_steams_files_and_nothing_known_is_an_error() {
         let d = tmp("cfg"); std::fs::create_dir_all(&d).unwrap();

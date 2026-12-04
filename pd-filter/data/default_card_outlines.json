@@ -1,0 +1,7 @@
+{ "enabled": { "library": true, "home": true, "pick6": true }, "rules": [
+  { "id": "completed", "label": "Completed", "color": "#5BC0DE", "priority": 0, "filter": { "type": "preset", "preset_key": "completed" } },
+  { "id": "beaten", "label": "Beaten", "color": "#5CB85C", "priority": 1, "filter": { "type": "preset", "preset_key": "beaten_only" } },
+  { "id": "unfinished", "label": "Unfinished", "color": "#F0AD4E", "priority": 2, "filter": { "type": "preset", "preset_key": "unfinished" } },
+  { "id": "wont_play", "label": "Won't Play", "color": "#D9534F", "priority": 3, "filter": { "type": "preset", "preset_key": "wont_play" } },
+  { "id": "never_played", "label": "Never Played", "color": "#EEEEEE", "priority": 4, "filter": { "type": "preset", "preset_key": "never_played" } }
+] }

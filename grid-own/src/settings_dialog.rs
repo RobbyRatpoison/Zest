@@ -173,7 +173,7 @@ impl SettingsDialog {
         let startup = state.get("startup_page").and_then(|v| v.as_str()).filter(|p| matches!(*p, "home" | "library" | "pick")).unwrap_or("home").to_string();
         let kr = state.get("keyring_fallback").and_then(|v| v.as_str()).unwrap_or("ask").to_string();
         let pins = pd_filter::tagaffinity::normalize_overrides(state.get("tag_similarity_overrides").unwrap_or(&Value::Null)).as_object().cloned().unwrap_or_default();
-        SettingsDialog { group: None, saved_vals: vals.clone(), outlines: state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, tip_pages, tip_fields, startup, horizontal_fill: state.get("horizontal_fill").and_then(|v| v.as_bool()).unwrap_or(false), intro: state.get("intro").and_then(|v| v.as_bool()).unwrap_or(false), intro_sound: state.get("intro_sound").and_then(|v| v.as_bool()).unwrap_or(true), kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false, adv_auto: state.get("check_updates").and_then(|v| v.as_bool()).unwrap_or(true), adv_beta: state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(pd_filter::updater::VERSION.contains('-')), form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, Ok("startup") => Tab::Startup, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
+        SettingsDialog { group: None, saved_vals: vals.clone(), outlines: with_builtins(state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines)), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, tip_pages, tip_fields, startup, horizontal_fill: state.get("horizontal_fill").and_then(|v| v.as_bool()).unwrap_or(false), intro: state.get("intro").and_then(|v| v.as_bool()).unwrap_or(false), intro_sound: state.get("intro_sound").and_then(|v| v.as_bool()).unwrap_or(true), kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false, adv_auto: state.get("check_updates").and_then(|v| v.as_bool()).unwrap_or(true), adv_beta: state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(pd_filter::updater::VERSION.contains('-')), form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, Ok("startup") => Tab::Startup, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
     }
     /// The stores of the library as (platform, label, has its own art), for the Artwork Sources lists.
     pub fn with_art_platforms(mut self, p: Vec<(String, String, bool)>) -> Self { self.art_plats = p; self }
@@ -312,7 +312,7 @@ impl SettingsDialog {
                                 out = SettingsOut::Apply { updates: vec![("card_outlines".to_string(), self.outlines.clone())], tags: false, reviews: false, section: None };
                             }
                         }
-                        if ui_kit::pill(ui, "EDIT RULES", false, accent, 0.75 * r).clicked() { self.app_sub = Some(AppSub::Outlines); }
+                        if ui_kit::pill(ui, "CONFIGURE", false, accent, 0.75 * r).clicked() { self.app_sub = Some(AppSub::Outlines); }
                     });
                     small(ui, "CARD BADGES");
                     ui.horizontal(|ui| {
@@ -822,7 +822,7 @@ impl SettingsDialog {
         let mut changed = false;
         egui::ScrollArea::vertical().id_salt("outlines_tab").max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
             ui.label(egui::RichText::new("Card outlines").size(1.0 * r).strong().color(crate::ui_kit::heading()));
-            ui.label(ui_kit::muted("A card gets the color of the first rule in the list that matches it, as a ring around the cover.", 0.8 * r));
+            ui.label(ui_kit::muted("A card gets the color of the first rule in the list that matches it, as a ring around the cover. Click a color to change it.", 0.8 * r));
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(8.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(8.0 * r); ui.label(egui::RichText::new("Shown on").size(0.88 * r).color(ui_kit::TEXT())); });
                 for (k, name, def) in [("home", "HOME", false), ("library", "LIBRARY", true), ("pick6", "PICK 6", true)] {
@@ -842,28 +842,18 @@ impl SettingsDialog {
                 let rule = self.outlines["rules"][i].clone();
                 let label = rule.get("label").and_then(|v| v.as_str()).unwrap_or("(unlabeled)").to_string();
                 let color = rule.get("color").and_then(|v| v.as_str()).unwrap_or("#888888").to_string();
-                let rgb = parse_hex(&color).unwrap_or([0x88, 0x88, 0x88]);
+                let original = builtin_color(&rule);
+                let enabled = rule.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(egui::vec2(1.6 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(1.6 * r); ui.label(ui_kit::muted(format!("{}", i + 1), 0.85 * r)); });
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.3 * r, 1.3 * r), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 3, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                    ui.allocate_ui_with_layout(egui::vec2(11.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(11.0 * r); ui.label(egui::RichText::new(&label).size(0.9 * r).color(ui_kit::TEXT())); });
+                    if let Some(c) = color_square(ui, egui::Id::new(("outline_color", i)), r, accent, &color, original.as_deref()) { self.outlines["rules"][i]["color"] = json!(c); changed = true; }
+                    ui.allocate_ui_with_layout(egui::vec2(11.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(11.0 * r); ui.label(egui::RichText::new(&label).size(0.9 * r).color(if enabled { ui_kit::TEXT() } else { ui_kit::MUTED() })); });
                     ui.allocate_ui_with_layout(egui::vec2(14.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(14.0 * r); ui.label(ui_kit::muted(self.outline_filter_label(rule.get("filter")), 0.8 * r)); });
                     if ui.add_enabled_ui(i > 0, |ui| ui_kit::button(ui, "UP", Kind::Plain, accent, 0.8 * r)).inner.clicked() { mv = Some((i, i - 1)); }
                     if ui.add_enabled_ui(i + 1 < n, |ui| ui_kit::button(ui, "DOWN", Kind::Plain, accent, 0.8 * r)).inner.clicked() { mv = Some((i, i + 1)); }
-                    if ui_kit::button(ui, "DELETE", Kind::Danger, accent, 0.8 * r).clicked() { del = Some(i); }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(2.9 * r);
-                    for p in BAND_COLORS {
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(1.1 * r, 1.1 * r), egui::Sense::click());
-                        ui.painter().rect_filled(rect, 3, egui::Color32::from_rgb(p[0], p[1], p[2]));
-                        if rgb == p { ui.painter().rect_stroke(rect.expand(1.0), 3, egui::Stroke::new(2.0_f32, egui::Color32::WHITE), egui::StrokeKind::Outside); }
-                        if resp.has_focus() { ui.painter().rect_stroke(rect.expand(3.0), 4, egui::Stroke::new(2.5_f32, accent), egui::StrokeKind::Outside); }
-                        if resp.clicked() && rgb != p { self.outlines["rules"][i]["color"] = json!(to_hex(p)); changed = true; }
-                    }
-                    let mut c = rgb;
-                    if ui.color_edit_button_srgb(&mut c).changed() { self.outlines["rules"][i]["color"] = json!(to_hex(c)); changed = true; }
+                    if original.is_some() {
+                        if ui_kit::pill(ui, if enabled { "ON" } else { "OFF" }, enabled, accent, 0.75 * r).clicked() { self.outlines["rules"][i]["enabled"] = json!(!enabled); changed = true; }
+                    } else if ui_kit::button(ui, "DELETE", Kind::Danger, accent, 0.8 * r).clicked() { del = Some(i); }
                 });
                 ui.add_space(0.2 * r);
             }
@@ -871,7 +861,7 @@ impl SettingsDialog {
             if let Some(i) = del { if let Some(v) = self.outlines["rules"].as_array_mut() { v.remove(i); for (k, rule) in v.iter_mut().enumerate() { rule["priority"] = json!(k); } } changed = true; }
             ui.add_space(0.4 * r);
             match &mut self.co_form {
-                None => { if ui_kit::button(ui, "+ ADD RULE", Kind::Plain, accent, r).clicked() { self.co_form = Some(CoForm { label: String::new(), color: [0x66, 0xc0, 0xf4], saved: false, preset: 0, saved_pick: 0 }); } }
+                None => { if ui_kit::button(ui, "+ ADD RULE", Kind::Plain, accent, r).clicked() { self.co_form = Some(CoForm { label: String::new(), color: "#66C0F4".into(), saved: false, preset: 0, saved_pick: 0 }); } }
                 Some(f) => {
                     ui.label(egui::RichText::new("New rule").size(0.9 * r).strong().color(crate::ui_kit::heading()));
                     ui.horizontal(|ui| {
@@ -880,14 +870,7 @@ impl SettingsDialog {
                     });
                     ui.horizontal(|ui| {
                         ui.label(ui_kit::muted("Color", 0.85 * r));
-                        for p in BAND_COLORS {
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(1.1 * r, 1.1 * r), egui::Sense::click());
-                            ui.painter().rect_filled(rect, 3, egui::Color32::from_rgb(p[0], p[1], p[2]));
-                            if f.color == p { ui.painter().rect_stroke(rect.expand(1.0), 3, egui::Stroke::new(2.0_f32, egui::Color32::WHITE), egui::StrokeKind::Outside); }
-                            if resp.has_focus() { ui.painter().rect_stroke(rect.expand(3.0), 4, egui::Stroke::new(2.5_f32, accent), egui::StrokeKind::Outside); }
-                            if resp.clicked() { f.color = p; }
-                        }
-                        ui.color_edit_button_srgb(&mut f.color);
+                        if let Some(c) = color_square(ui, egui::Id::new("outline_color_new"), r, accent, &f.color, None) { f.color = c; }
                     });
                     ui.horizontal(|ui| {
                         ui.label(ui_kit::muted("Matches", 0.85 * r));
@@ -912,7 +895,7 @@ impl SettingsDialog {
                         else if let Some(filter) = filter {
                             let n = self.outlines["rules"].as_array().map_or(0, |a| a.len());
                             let id = new_rule_id();
-                            if let Some(v) = self.outlines["rules"].as_array_mut() { v.push(json!({ "id": id, "label": form.label.trim(), "color": to_hex(form.color), "priority": n, "filter": filter })); }
+                            if let Some(v) = self.outlines["rules"].as_array_mut() { v.push(json!({ "id": id, "label": form.label.trim(), "color": form.color, "priority": n, "filter": filter })); }
                             changed = true; self.co_form = None; self.status = None;
                         } else { self.status = Some(("Please select a filter.".into(), false)); }
                     }
@@ -1547,20 +1530,86 @@ pub(crate) const SHELF_SORTS: &[(&str, &str)] = &[("name", "Alphabetical"), ("pl
 
 /// The add-rule form of the Card Outlines tab.
 #[derive(Clone)]
-struct CoForm { label: String, color: [u8; 3], saved: bool, preset: usize, saved_pick: usize }
+struct CoForm { label: String, color: String, saved: bool, preset: usize, saved_pick: usize }
 
 /// The built-in filters a rule can use (PlayDate's `_CO_BUILTIN_PRESETS`; its two "Beaten" entries are told apart here).
 pub(crate) const OUTLINE_PRESETS: [(&str, &str); 10] = [("all_games", "All Games"), ("installed", "Installed"), ("not_installed", "Not Installed"), ("never_played", "Never Played"), ("unfinished", "Unfinished"),
     ("not_beaten", "Not Beaten"), ("beaten", "Beaten or Completed"), ("completed", "Completed"), ("beaten_only", "Beaten"), ("wont_play", "Won't Play")];
 
-/// PlayDate's `DEFAULT_CARD_OUTLINES` (the colors of the completion statuses).
-fn default_outlines() -> Value {
-    json!({ "enabled": { "library": true, "home": true, "pick6": true }, "rules": [
-        { "id": "completed", "label": "Completed", "color": "#5BC0DE", "priority": 0, "filter": { "type": "preset", "preset_key": "completed" } },
-        { "id": "beaten", "label": "Beaten", "color": "#5CB85C", "priority": 1, "filter": { "type": "preset", "preset_key": "beaten_only" } },
-        { "id": "unfinished", "label": "Unfinished", "color": "#F0AD4E", "priority": 2, "filter": { "type": "preset", "preset_key": "unfinished" } },
-        { "id": "wont_play", "label": "Won't Play", "color": "#D9534F", "priority": 3, "filter": { "type": "preset", "preset_key": "wont_play" } },
-        { "id": "never_played", "label": "Never Played", "color": "#EEEEEE", "priority": 4, "filter": { "type": "preset", "preset_key": "never_played" } } ] })
+/// The five status rules are built in: they can be switched off but not deleted, and a changed color can be reset. Each is marked `builtin` (its status) on the
+/// first rule that colors that status (rules brought over from PlayDate have random ids); one that was deleted before comes back switched off, last in the list.
+fn with_builtins(mut outlines: Value) -> Value {
+    if !outlines.get("rules").map_or(false, |v| v.is_array()) { outlines["rules"] = json!([]); }
+    let defaults = default_outlines();
+    let Some(rules) = outlines["rules"].as_array_mut() else { return outlines };
+    for d in defaults["rules"].as_array().into_iter().flatten() {
+        let key = d["filter"]["preset_key"].clone();
+        if rules.iter().any(|r| r.get("builtin") == Some(&key)) { continue; }
+        if let Some(r) = rules.iter_mut().find(|r| r.get("builtin").is_none() && r["filter"]["type"] == "preset" && r["filter"]["preset_key"] == key) { r["builtin"] = key; continue; }
+        let mut add = d.clone();
+        add["builtin"] = key; add["enabled"] = json!(false);
+        add["priority"] = json!(rules.iter().filter_map(|r| r["priority"].as_i64()).max().map_or(0, |p| p + 1));
+        rules.push(add);
+    }
+    outlines
+}
+
+use pd_filter::setup::default_card_outlines as default_outlines;
+
+/// A rule color that draws no ring: the matching card stays bare, and the rules below it are not asked.
+pub(crate) const NO_OUTLINE: &str = "none";
+
+/// One square of color, or the struck-through empty one for `NO_OUTLINE`, with a focus ring for the pad.
+fn paint_color(ui: &egui::Ui, resp: &egui::Response, color: &str, chosen: bool, accent: egui::Color32) {
+    let (p, rect) = (ui.painter(), resp.rect);
+    match parse_hex(color) {
+        Some(c) => { p.rect_filled(rect, 3, egui::Color32::from_rgb(c[0], c[1], c[2])); }
+        None => { p.rect_filled(rect, 3, egui::Color32::from_black_alpha(90)); p.line_segment([rect.left_bottom() + egui::vec2(2.0, -2.0), rect.right_top() + egui::vec2(-2.0, 2.0)], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0xd9, 0x53, 0x4f))); }
+    }
+    p.rect_stroke(rect, 3, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(if resp.hovered() { 200 } else { 70 })), egui::StrokeKind::Inside);
+    if chosen { p.rect_stroke(rect.expand(1.0), 3, egui::Stroke::new(2.0_f32, egui::Color32::WHITE), egui::StrokeKind::Outside); }
+    if resp.has_focus() { p.rect_stroke(rect.expand(3.0), 4, egui::Stroke::new(2.5_f32, accent), egui::StrokeKind::Outside); }
+}
+
+/// A rule's color as a square that opens its choices: the status colors, a few more, none, the built-in rule's own (`original`) and a full picker.
+/// Returns the new color when one was chosen.
+fn color_square(ui: &mut egui::Ui, id: egui::Id, r: f32, accent: egui::Color32, color: &str, original: Option<&str>) -> Option<String> {
+    let button = ui.allocate_response(egui::vec2(1.5 * r, 1.5 * r), egui::Sense::click());
+    paint_color(ui, &button, color, false, accent);
+    let mut picked: Option<String> = None;
+    egui::Popup::menu(&button).id(id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let same = |c: &str| c.eq_ignore_ascii_case(color);
+        let row = |ui: &mut egui::Ui, title: &str, colors: &[String], picked: &mut Option<String>| {
+            ui.label(egui::RichText::new(title).size(0.72 * r).color(ui_kit::MUTED()));
+            ui.horizontal(|ui| {
+                for c in colors {
+                    let resp = ui.allocate_response(egui::vec2(1.4 * r, 1.4 * r), egui::Sense::click());
+                    paint_color(ui, &resp, c, same(c), accent);
+                    if resp.clicked() { *picked = Some(c.clone()); ui.close(); }
+                }
+            });
+            ui.add_space(0.2 * r);
+        };
+        let status: Vec<String> = default_outlines()["rules"].as_array().into_iter().flatten().filter_map(|d| d["color"].as_str().map(String::from)).collect();
+        row(ui, "STATUS COLORS", &status, &mut picked);
+        row(ui, "MORE COLORS", &BAND_COLORS.map(to_hex), &mut picked);
+        ui.horizontal(|ui| {
+            if ui_kit::pill(ui, "NONE", same(NO_OUTLINE), accent, 0.75 * r).clicked() { picked = Some(NO_OUTLINE.into()); ui.close(); }
+            if let Some(o) = original { if ui_kit::pill(ui, "DEFAULT", same(o), accent, 0.75 * r).clicked() { picked = Some(o.to_string()); ui.close(); } }
+        });
+        ui.add_space(0.3 * r);
+        let rgb = parse_hex(color).or_else(|| original.and_then(parse_hex)).unwrap_or([0x88, 0x88, 0x88]);
+        let mut c = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        ui.spacing_mut().slider_width = 16.0 * r;
+        if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) { picked = Some(to_hex([c.r(), c.g(), c.b()])); }
+    });
+    picked.filter(|c| !c.eq_ignore_ascii_case(color))
+}
+
+/// The color a built-in rule starts with; None for the user's own rules.
+fn builtin_color(rule: &Value) -> Option<String> {
+    let key = rule.get("builtin")?;
+    default_outlines()["rules"].as_array()?.iter().find(|d| &d["filter"]["preset_key"] == key)?["color"].as_str().map(String::from)
 }
 
 fn parse_hex(s: &str) -> Option<[u8; 3]> {
@@ -1583,6 +1632,24 @@ mod outline_tests {
     fn hex_colors_round_trip_and_bad_ones_are_refused() {
         assert_eq!(parse_hex("#5BC0DE"), Some([0x5b, 0xc0, 0xde])); assert_eq!(to_hex([0x5b, 0xc0, 0xde]), "#5BC0DE");
         assert_eq!(parse_hex("5BC0DE"), None); assert_eq!(parse_hex("#5BC0"), None); assert_eq!(parse_hex("#GGGGGG"), None);
+    }
+    #[test]
+    fn the_status_rules_are_built_in_and_a_deleted_one_comes_back_switched_off() {
+        // a PlayDate library: random ids, Never Played deleted, a recolored Completed and a second rule for the same status
+        let saved = json!({ "rules": [
+            { "id": "a", "label": "Completed", "color": "#123456", "priority": 0, "filter": { "type": "preset", "preset_key": "completed" } },
+            { "id": "b", "label": "Mine", "color": "#FF0000", "priority": 7, "filter": { "type": "preset", "preset_key": "completed" } } ] });
+        let got = with_builtins(saved);
+        let rules = got["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 6, "two kept, four brought back");
+        assert_eq!((rules[0]["builtin"].as_str(), rules[0]["color"].as_str(), rules[0].get("enabled")), (Some("completed"), Some("#123456"), None));
+        assert_eq!(builtin_color(&rules[0]).as_deref(), Some("#5BC0DE"));
+        assert_eq!(builtin_color(&rules[1]), None, "the user's own rule stays deletable");
+        let back = rules.iter().find(|r| r["builtin"] == "never_played").unwrap();
+        assert_eq!((back["enabled"].as_bool(), back["color"].as_str()), (Some(false), Some("#EEEEEE")));
+        assert!(rules[2..].iter().all(|r| r["priority"].as_i64().unwrap() > 7), "brought back after every kept rule");
+        assert_eq!(with_builtins(got.clone()), got, "doing it again changes nothing");
+        assert!(with_builtins(default_outlines())["rules"].as_array().unwrap().iter().all(|r| r.get("enabled").is_none()), "a fresh setup has them all on");
     }
     #[test]
     fn the_tab_edits_rules_in_place_and_every_preset_key_is_a_real_filter() {
