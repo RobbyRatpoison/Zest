@@ -2,6 +2,25 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings such as `### New`, `### Improvements` or `### Fixes`.
 
+## v2026.12.3
+Horizontal covers can fill their cards, plus card outline and tooltip fixes.
+
+### New
+- Horizontal covers can fill their cards, under Settings > Game Cards.
+
+### Improvements
+- Status outlines can be switched off and their colors reset.
+- Click an outline rule's color to change it.
+- New outline color NONE leaves matching cards bare.
+- Card outlines' EDIT RULES button is now CONFIGURE.
+- Tooltips opened by a click appear faster.
+
+### Fixes
+- Home's Recently Played shelves update on game launch.
+- Click tooltips with a double-click action appear without moving the mouse.
+- First switch to horizontal covers no longer freezes Zest.
+- New libraries show the completion status outlines from the start.
+
 ## v2026.12.2
 A startup intro, and a fix for blank sign-in windows on NVIDIA graphics under X11.
 
