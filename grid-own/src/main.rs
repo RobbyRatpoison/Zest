@@ -1363,6 +1363,10 @@ struct Own {
     tier_job: Option<(Arc<std::sync::atomic::AtomicBool>, u32)>,
     tier_pending: bool,
     pack_job: Option<grid_core::PackJob>,
+    /// Settings > Game Cards: the fit asked for for horizontal covers, and the pack build that has to finish first (its flag, the fit it builds).
+    fill_wanted: bool,
+    fill_job: Option<(Arc<std::sync::atomic::AtomicBool>, bool)>,
+    shape_job: Option<(Arc<std::sync::atomic::AtomicBool>, String)>,   // a view being prepared before the switch to it
     status: Option<(String, bool, String)>,   // the top bar's status line (text, is a running job, tooltip), prepared each frame from the home state
     status_clicked: bool,
     /// The update-rollback handshake was answered (the first page was drawn).
@@ -1706,26 +1710,74 @@ impl Own {
 
     /// Switch the Library between Vertical, Horizontal and List without a restart: the cover shape is a process-wide setting, so a different shape
     /// needs a fresh cover core (its own folder and packs) and the list reloaded; List only swaps the view.
-    fn apply_orientation(&mut self, o: &str) {
+    /// A shape whose covers were never prepared is built in the background first and switched to when ready (`shape_tick`); true then.
+    fn apply_orientation(&mut self, o: &str) -> bool {
+        let (horiz, fill) = (o == "horizontal", grid_core::HORIZONTAL_FILL.load(std::sync::atomic::Ordering::Relaxed));
+        self.shape_job = None;
+        if horiz != grid_core::is_horizontal() && !grid_core::packs_ready(&self.root, horiz, fill) {
+            self.shape_job = Some((grid_core::prepare_packs_async(&self.root, horiz, fill, grid_core::bucket(self.lay.cw)), o.to_string()));
+            return true;
+        }
+        self.show_orientation(o);
+        false
+    }
+
+    fn show_orientation(&mut self, o: &str) {
         let horiz = o == "horizontal";
         self.list_mode = o == "list";
         self.list_center = true;
         if horiz != grid_core::is_horizontal() {
             grid_core::HORIZONTAL.store(horiz, std::sync::atomic::Ordering::Relaxed);
-            self.core = Core::new(&self.root, |w, h, rgba: Vec<u8>| {
-                let px: Vec<u32> = rgba.chunks_exact(4).map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect();
-                Arc::new(Pixels { w: w as usize, h: h as usize, px })
-            });
-            self.lib_loaded = false;
-            self.lib_warm = false;
-            self.layer.valid = false;
-            self.packs_checked = false;
-            self.pack_job = None;
-            self.tier_job = None;
-            self.tier_pending = true;
-            self.edit_rect = None;
-            self.tip_cache = None;
+            self.reload_cover_core();
         }
+    }
+
+    fn shape_tick(&mut self) {
+        if !self.shape_job.as_ref().map_or(false, |(done, _)| done.load(std::sync::atomic::Ordering::Relaxed)) { return; }
+        if let Some((_, o)) = self.shape_job.take() {
+            self.show_orientation(&o);
+            if let Some(h) = self.home.as_mut() { h.dirty = true; }
+            if let Some(w) = &self.window { w.request_redraw(); }
+        }
+    }
+
+    /// Move horizontal covers to the fit the setting asks for. A Library showing them keeps the old fit until the other one's packs are ready (built in the
+    /// background, one build at a time), then starts over; otherwise the next switch to horizontal covers finds the new fit.
+    fn fill_tick(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some((done, fill)) = &self.fill_job {
+            if !done.load(Relaxed) { return; }
+            let fill = *fill;
+            self.fill_job = None;
+            if fill == self.fill_wanted {
+                grid_core::HORIZONTAL_FILL.store(fill, Relaxed);
+                if grid_core::is_horizontal() {
+                    self.reload_cover_core();
+                    if let Some(h) = self.home.as_mut() { h.dirty = true; }
+                    if let Some(w) = &self.window { w.request_redraw(); }
+                }
+            }
+        }
+        if self.fill_wanted == grid_core::HORIZONTAL_FILL.load(Relaxed) { return; }
+        // built before the switch in either view: a view change later would otherwise build them while the window waits
+        self.fill_job = Some((grid_core::prepare_packs_async(&self.root, true, self.fill_wanted, grid_core::bucket(self.lay.cw)), self.fill_wanted));
+    }
+
+    /// A fresh cover core for the current shape and fit, with the list loaded again.
+    fn reload_cover_core(&mut self) {
+        self.core = Core::new(&self.root, |w, h, rgba: Vec<u8>| {
+            let px: Vec<u32> = rgba.chunks_exact(4).map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect();
+            Arc::new(Pixels { w: w as usize, h: h as usize, px })
+        });
+        self.lib_loaded = false;
+        self.lib_warm = false;
+        self.layer.valid = false;
+        self.packs_checked = false;
+        self.pack_job = None;
+        self.tier_job = None;
+        self.tier_pending = true;
+        self.edit_rect = None;
+        self.tip_cache = None;
     }
 
     /// Remember whether the window is maximized and how big it is, so the next start looks the same.
@@ -2860,7 +2912,12 @@ impl Own {
                         let badges_changed = updates.iter().any(|(k, _)| k == "card_badges");
                         let outlines_changed = updates.iter().any(|(k, _)| k == "card_outlines");
                         let shelves_changed = updates.iter().any(|(k, _)| k == "shelves");
+                        let fill = updates.iter().find(|(k, _)| k == "horizontal_fill").and_then(|(_, v)| v.as_bool());
                         for (k, v) in updates { hs.data.save_pref(&k, v); }
+                        if let Some(fill) = fill {
+                            self.fill_wanted = fill;
+                            if grid_core::is_horizontal() && fill != grid_core::HORIZONTAL_FILL.load(std::sync::atomic::Ordering::Relaxed) { hs.toast("Preparing the covers. They change when it is done."); }
+                        }
                         if rules_changed { hs.engine.set_rules(card_actions::rules_from_state(hs.data.state_json())); }
                         let mut msg = "Saved.".to_string();
                         // a cached derived value follows its setting: the weighted review score and the tag similarity are rewritten for the whole library
@@ -5071,7 +5128,7 @@ impl Own {
                 h.data.save_pref(k, v);
                 if k != "card_height" { h.dirty = true; }
             }
-            if let Some(o) = new_orientation { self.apply_orientation(&o); }
+            if let Some(o) = new_orientation { if self.apply_orientation(&o) { h.toast("Preparing the covers. The view changes when it is done."); } }
             if std::mem::take(&mut self.want_clear) {
                 // CLEAR (`clearAndReload`): no search, no saved filter; the hidden libraries stay as they are
                 self.search.clear();
@@ -5097,6 +5154,8 @@ impl Own {
             self.layer.valid = false;
         }
         let t_run = t0.elapsed().as_secs_f32() * 1000.0;
+        self.fill_tick();
+        self.shape_tick();
         if !self.packs_checked && self.pack_job.is_none() && self.shot_size.is_none() { self.packs_checked = true; self.pack_job = Some(grid_core::update_packs_async(&self.root)); }
         if let Some(job) = &self.pack_job {
             if job.done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -5296,7 +5355,7 @@ impl Own {
         self.keep_drawing = self.selftest.is_some() || covers_changed_lib || self.edit.as_ref().map_or(false, |d| !d.has_cover()) || self.auto.is_some() || self.rt.is_some() || self.shot.is_some() || !changed.is_empty() || self.core.pending() > 0 || delay == Duration::ZERO;
         self.next_wake = if !self.keep_drawing && delay < Duration::from_secs(3600) { Some(Instant::now() + delay) } else { None };
         if self.settle_until.map_or(false, |t| Instant::now() < t) && !self.keep_drawing { let t = Instant::now() + Duration::from_millis(100); self.next_wake = Some(self.next_wake.map_or(t, |w| w.min(t))); }
-        if (self.tier_job.is_some() || self.pack_job.is_some() || self.search_edit_at.is_some()) && !self.keep_drawing { let t = Instant::now() + Duration::from_millis(500); self.next_wake = Some(self.next_wake.map_or(t, |w| w.min(t))); }
+        if (self.tier_job.is_some() || self.pack_job.is_some() || self.fill_job.is_some() || self.shape_job.is_some() || self.search_edit_at.is_some()) && !self.keep_drawing { let t = Instant::now() + Duration::from_millis(500); self.next_wake = Some(self.next_wake.map_or(t, |w| w.min(t))); }
         if self.bg.size != (w, h) && !self.keep_drawing { self.next_wake = Some(Instant::now() + Duration::from_millis(130)); }
         if self.keep_drawing { window.request_redraw(); }
         if let Some(p) = self.want_page.take() {
@@ -5517,8 +5576,12 @@ pub fn default_data_dir() -> PathBuf {
 fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: egui::Context) -> Own {
     let root = root.clone();
     // the Library's cover shape (Display: Vertical / Horizontal) is read once at start; a change takes effect after a restart
+    let mut fill_wanted = false;
     if let Ok(t) = std::fs::read_to_string(root.join("state.json")) {
         if serde_json::from_str::<serde_json::Value>(&t).ok().and_then(|v| v.get("artwork_orientation").and_then(|o| o.as_str()).map(|o| o == "horizontal")).unwrap_or(false) { grid_core::HORIZONTAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+        fill_wanted = serde_json::from_str::<serde_json::Value>(&t).ok().and_then(|v| v.get("horizontal_fill").and_then(|f| f.as_bool())).unwrap_or(false);
+        // used from the start only when its covers are already built; otherwise `fill_tick` builds them in the background and switches then
+        grid_core::HORIZONTAL_FILL.store(fill_wanted && grid_core::packs_ready(&root, true, true), std::sync::atomic::Ordering::Relaxed);
     }
     let list_start = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v.get("artwork_orientation").and_then(|o| o.as_str()).map(|o| o == "list")).unwrap_or(false);
     grid_core::set_bucket_step(1);
@@ -5582,7 +5645,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let mut app = Own {
         window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None,
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, fill_wanted, fill_job: None, shape_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
         next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,

@@ -68,9 +68,13 @@ pub const SECTION_GAP: f32 = 10.0;
 /// Horizontal covers (the Library's wide view): card shape 616:353 instead of 2:3, own cover folder and own packs. Chosen once at start.
 pub static HORIZONTAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn is_horizontal() -> bool { HORIZONTAL.load(Relaxed) }
+/// Settings > Game Cards: horizontal covers of another shape fill their card (center cropped) instead of sitting on edge-color bars. Only how cards are drawn:
+/// the cover files stay whole. Each way has its own packs, so switching back does not rebuild anything.
+pub static HORIZONTAL_FILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn is_filled() -> bool { is_horizontal() && HORIZONTAL_FILL.load(Relaxed) }
 /// The cover shape, passed to the pack builder child: it starts before the app reads `state.json`, so without this it always worked on the vertical packs and a
 /// horizontal Library never saw replaced art.
-fn view_arg() -> &'static str { if is_horizontal() { "--horizontal" } else { "--vertical" } }
+fn view_args() -> &'static [&'static str] { if is_filled() { &["--horizontal", "--fill"] } else if is_horizontal() { &["--horizontal"] } else { &["--vertical"] } }
 /// Card height for a card width in the current shape.
 pub fn card_h(w: u32) -> u32 { if is_horizontal() { (w as f32 * 353.0 / 616.0).round() as u32 } else { w * 3 / 2 } }
 fn covers_dir(root: &std::path::Path) -> PathBuf { root.join(if is_horizontal() { "static/img/library/horizontal" } else { "static/img/library/vertical" }) }
@@ -84,7 +88,7 @@ fn background(exe: PathBuf) -> std::process::Command {
 /// Bumped when what a pack stores changes (v2: covers that do not fit their card are contained on edge-color bars instead of cropped), so old packs are rebuilt once.
 const PACK_FORMAT: &str = "compose-v2";
 fn packs_dir(root: &std::path::Path) -> PathBuf {
-    let d = if is_horizontal() { root.join("static/img/library/h") } else { root.join("static/img/library") };
+    let d = root.join(if is_filled() { "static/img/library/hf" } else if is_horizontal() { "static/img/library/h" } else { "static/img/library" });
     let _ = std::fs::create_dir_all(&d);
     let marker = d.join("pack-format");
     if std::fs::read_to_string(&marker).map_or(true, |t| t.trim() != PACK_FORMAT) {
@@ -267,10 +271,34 @@ fn cmyk_to_rgb(px: &[u8]) -> Vec<u8> {
     px.chunks_exact(4).flat_map(|p| { let k = p[3] as u32; [(((255 - p[0] as u32) * (255 - k)) / 255) as u8, (((255 - p[1] as u32) * (255 - k)) / 255) as u8, (((255 - p[2] as u32) * (255 - k)) / 255) as u8] }).collect()
 }
 
+/// Ask the JPEG decoder for the smallest of its reduced sizes that is still big enough for a `w` x `h` card. It stops as soon as EITHER side reaches what was
+/// asked for, which suits a cover shown whole; one that fills the card needs both sides, so the request is grown to the cover's own shape first.
+fn scale_for<R: std::io::Read>(dec: &mut jpeg_decoder::Decoder<R>, w: u32, h: u32) -> Option<()> {
+    let (mut rw, mut rh) = (w, h);
+    if is_filled() {
+        dec.read_info().ok()?;
+        let i = dec.info()?;
+        (rw, rh) = covering(i.width as u32, i.height as u32, w, h);
+    }
+    dec.scale(rw.min(u16::MAX as u32) as u16, rh.min(u16::MAX as u32) as u16).ok()?;
+    Some(())
+}
+
+/// The size an `iw` x `ih` picture has when scaled to cover `w` x `h`.
+fn covering(iw: u32, ih: u32, w: u32, h: u32) -> (u32, u32) {
+    let f = (w as f64 / iw.max(1) as f64).max(h as f64 / ih.max(1) as f64);
+    ((iw as f64 * f).ceil() as u32, (ih as f64 * f).ceil() as u32)
+}
+
+/// The card for a cover in the current shape and fit.
+fn compose(img: &image::DynamicImage, w: u32, h: u32) -> image::RgbImage {
+    if is_filled() { img.resize_to_fill(w, h, image::imageops::FilterType::Triangle).to_rgb8() } else { art::compose_card(img, w, h, is_horizontal()) }
+}
+
 fn encode_cover(path: &std::path::Path, w: u32, h: u32, quality: u8) -> Option<Vec<u8>> {
     let f = std::fs::File::open(path).ok()?;
     let mut dec = jpeg_decoder::Decoder::new(std::io::BufReader::new(f));
-    dec.scale(w as u16, h as u16).ok()?;
+    scale_for(&mut dec, w, h)?;
     let px = dec.decode().ok()?;
     let info = dec.info()?;
     let rgb = match info.pixel_format {
@@ -280,7 +308,7 @@ fn encode_cover(path: &std::path::Path, w: u32, h: u32, quality: u8) -> Option<V
         _ => return None,
     };
     let img = image::RgbImage::from_raw(info.width as u32, info.height as u32, rgb)?;
-    let small = art::compose_card(&image::DynamicImage::ImageRgb8(img), w, h, is_horizontal());
+    let small = compose(&image::DynamicImage::ImageRgb8(img), w, h);
     let mut buf = Vec::new();
     let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     image::DynamicImage::ImageRgb8(small).write_with_encoder(enc).ok()?;
@@ -364,7 +392,33 @@ pub fn build_tier_async(root: &PathBuf, width: u32) -> Arc<std::sync::atomic::At
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (d2, root) = (done.clone(), root.clone());
     std::thread::spawn(move || {
-        let _ = background(self_exe()).arg(&root).arg("--build-tier").arg(width.to_string()).arg(view_arg()).status();
+        let _ = background(self_exe()).arg(&root).arg("--build-tier").arg(width.to_string()).args(view_args()).status();
+        d2.store(true, Relaxed);
+    });
+    done
+}
+
+/// The covers folder arguments and pack folder of one shape (and, for horizontal covers, fit).
+fn shape(horizontal: bool, fill: bool) -> (&'static [&'static str], &'static str) {
+    match (horizontal, fill) { (true, true) => (&["--horizontal", "--fill"], "static/img/library/hf"), (true, false) => (&["--horizontal"], "static/img/library/h"), (false, _) => (&["--vertical"], "static/img/library") }
+}
+
+/// Whether one shape's packs are already built, so the app can use them without building anything first.
+pub fn packs_ready(root: &std::path::Path, horizontal: bool, fill: bool) -> bool {
+    let d = root.join(shape(horizontal, fill).1);
+    std::fs::read_to_string(d.join("pack-format")).map_or(false, |t| t.trim() == PACK_FORMAT) && d.join(PREVIEW_PACK).exists()
+        && std::fs::read_dir(&d).map_or(false, |r| r.flatten().any(|e| { let n = e.file_name(); let n = n.to_string_lossy(); n.starts_with("active") && n.ends_with(".zpack") }))
+}
+
+/// Bring one shape's packs (previews and the `width` tier) up to date in child processes, so the app can switch to it without waiting for a first build.
+/// `true` once it has finished.
+pub fn prepare_packs_async(root: &PathBuf, horizontal: bool, fill: bool, width: u32) -> Arc<std::sync::atomic::AtomicBool> {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (d2, root) = (done.clone(), root.clone());
+    std::thread::spawn(move || {
+        let args = shape(horizontal, fill).0;
+        let _ = background(self_exe()).arg(&root).arg("--build-pack").args(args).status();
+        let _ = background(self_exe()).arg(&root).arg("--build-tier").arg(width.to_string()).args(args).status();
         d2.store(true, Relaxed);
     });
     done
@@ -390,7 +444,7 @@ pub fn update_packs_async(root: &PathBuf) -> PackJob {
     let (done, changed, root) = (job.done.clone(), job.changed.clone(), root.clone());
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
-        let child = background(self_exe()).arg(&root).arg("--update-packs").arg(view_arg()).stdout(std::process::Stdio::piped()).spawn();
+        let child = background(self_exe()).arg(&root).arg("--update-packs").args(view_args()).stdout(std::process::Stdio::piped()).spawn();
         if let Ok(mut c) = child {
             if let Some(out) = c.stdout.take() {
                 for line in BufReader::new(out).lines().flatten() { if let Some(id) = line.strip_prefix("changed ").and_then(|v| v.parse::<i64>().ok()) { changed.lock().unwrap().push(id); } }
@@ -407,6 +461,7 @@ pub fn update_packs_async(root: &PathBuf) -> PackJob {
 pub fn run_builder_mode(root: &PathBuf) -> bool {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--horizontal") { HORIZONTAL.store(true, Relaxed); } else if args.iter().any(|a| a == "--vertical") { HORIZONTAL.store(false, Relaxed); }
+    HORIZONTAL_FILL.store(args.iter().any(|a| a == "--fill"), Relaxed);
     if args.iter().any(|a| a == "--build-pack") { update_pack(root, PREVIEW_PACK, TINY_W, card_h(TINY_W), 80); return true; }
     if let Some(i) = args.iter().position(|a| a == "--build-tier") {
         let w: u32 = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(208);
@@ -427,12 +482,12 @@ fn ensure_packs(root: &PathBuf) {
     let exe = self_exe();
     if !pack_path(root, PREVIEW_PACK).exists() {
         let t = Instant::now();
-        let _ = background(exe.clone()).arg(root).arg("--build-pack").arg(view_arg()).status();
+        let _ = background(exe.clone()).arg(root).arg("--build-pack").args(view_args()).status();
         println!("{:<34} {:.1}s (one-time)", "preview pack built", t.elapsed().as_secs_f32());
     }
     if find_active_tier(root).is_none() {
         let t = Instant::now();
-        let _ = background(exe.clone()).arg(root).arg("--build-tier").arg("208").status();
+        let _ = background(exe.clone()).arg(root).arg("--build-tier").arg("208").args(view_args()).status();
         println!("{:<34} {:.1}s (one-time)", "default-size tier built", t.elapsed().as_secs_f32());
     }
 }
@@ -441,7 +496,7 @@ fn ensure_packs(root: &PathBuf) {
 
 fn rgba_of(img: &image::DynamicImage, w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     let rgba = if img.width() == w && img.height() == h { img.to_rgba8() }
-        else { image::DynamicImage::ImageRgb8(art::compose_card(img, w, h, is_horizontal())).to_rgba8() };
+        else { image::DynamicImage::ImageRgb8(compose(img, w, h)).to_rgba8() };
     (w, h, rgba.into_raw())
 }
 
@@ -463,7 +518,7 @@ fn decode(shared: &Shared, covers: &PathBuf, job: &Job) -> Option<(u32, u32, Vec
     let f = std::fs::File::open(covers.join(format!("{}.jpg", job.appid))).ok()?;
     let mut dec = jpeg_decoder::Decoder::new(std::io::BufReader::new(f));
     // Accept up to ~15% upscaling from the nearest DCT scale: far cheaper than the next scale up.
-    dec.scale((w * 85 / 100).max(1) as u16, (h * 85 / 100).max(1) as u16).ok()?;
+    scale_for(&mut dec, (w * 85 / 100).max(1), (h * 85 / 100).max(1))?;
     let px = dec.decode().ok()?;
     let info = dec.info()?;
     let rgb = match info.pixel_format {
@@ -872,6 +927,12 @@ impl<T: Clone> Core<T> {
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+
+    #[test] fn a_cover_that_fills_its_card_is_decoded_big_enough_on_both_sides() {
+        // a 2:3 cover on a 308 x 177 card: covering it needs the full width, so the height is far more than the card's
+        assert_eq!(covering(600, 900, 308, 177), (308, 462));
+        assert_eq!(covering(920, 430, 308, 177), (379, 177));
+    }
 
     fn jpeg(seed: u8) -> Vec<u8> {
         let img = image::RgbImage::from_fn(60, 90, |x, y| image::Rgb([seed, (x * 4) as u8, (y * 2) as u8]));
