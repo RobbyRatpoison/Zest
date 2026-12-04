@@ -579,7 +579,10 @@ impl HomeState {
     }
 
     /// Carry out what the frame collected: fired rules, a context-menu pick, an answer to the delete dialog.
-    fn finish(&mut self, fired: Vec<card_actions::Fired>, pick: Option<(String, i64)>, answer: Option<(i64, bool)>) {
+    /// `true` = something was carried out. This runs after the frame was drawn, so the caller has to draw another one or the result (a tooltip, a context menu)
+    /// waits for the next mouse movement: a click held back for a double click fires from a timer, with no input to bring a further frame.
+    fn finish(&mut self, fired: Vec<card_actions::Fired>, pick: Option<(String, i64)>, answer: Option<(i64, bool)>) -> bool {
+        let acted = !fired.is_empty() || pick.is_some() || answer.is_some();
         let hs = self;
         if let Some(m) = hs.pick.toast.take() { hs.toast(m); }
         for f in fired { hs.run_action(&f.action, f.appid, f.pos); }
@@ -593,6 +596,7 @@ impl HomeState {
                 Err(e) => hs.toast(format!("Could not delete: {e}")),
             }
         }
+        acted
     }
 
     /// The Edit dialog was saved: the pictures its art tabs staged go into the library, the grid and the shelves show them, and the database follows.
@@ -1900,12 +1904,13 @@ impl Own {
     }
 
     /// The hover tooltip (`PDInfoTip.buildInfo`, text rows only: no alternate cover yet), shown after the pointer rests on a card for a moment.
-    fn tip_ui(&mut self, ctx: &egui::Context) {
+    fn tip_ui(&mut self, ctx: &egui::Context, pinned: Option<i64>) {
         if std::env::var_os("ZEST_TIP_DEBUG").is_some() { eprintln!("tip: fields {} target {:?} cache {:?}", self.tip_fields.is_some(), self.tip_target.map(|t| t.0), self.tip_cache.as_ref().map(|c| c.0)); }
         let (Some(fields), Some((id, card)), Some((cid, info, hltb))) = (self.tip_fields.clone(), self.tip_target, self.tip_cache.clone()) else { self.tip_since = None; return };
         if cid != id { return; }
         match self.tip_since { Some((i, _)) if i == id => {}, _ => { self.tip_since = Some((id, Instant::now())); } }
-        if self.tip_since.map_or(true, |(_, t)| t.elapsed() < Duration::from_millis(if self.shot_size.is_some() { 0 } else { 250 })) { ctx.request_repaint_after(Duration::from_millis(60)); return; }
+        let wait = if self.shot_size.is_some() || pinned == Some(id) { 0 } else { 250 };   // a tooltip asked for by a click shows at once
+        if self.tip_since.map_or(true, |(_, t)| t.elapsed() < Duration::from_millis(wait)) { ctx.request_repaint_after(Duration::from_millis(60)); return; }
         let r = ui_kit::rem(ctx);
         let f = &info.fields;
         let dim = egui::Color32::from_rgb(self.theme.text_secondary.0, self.theme.text_secondary.1, self.theme.text_secondary.2);
@@ -4672,7 +4677,7 @@ impl Own {
                     let free = ui.ctx().layer_id_at(p).map_or(true, |l| l.order == egui::Order::Background);
                     if free && hs.menu.is_none() { if let Some((a, r)) = spots.iter().find(|(_, r)| r.contains(p)) { self.tip_target = Some((*a, *r)); } }
                 }
-                self.tip_ui(ui.ctx());
+                self.tip_ui(ui.ctx(), hs.tip_pin);
                 let eb = hs.data.state_json().get("edit_button");
                 if eb.and_then(|e| e.get("pages")).and_then(|p| p.get(page)).and_then(|v| v.as_bool()).unwrap_or(false) {
                     let corner = eb.and_then(|e| e.get("corner")).and_then(|c| c.as_str()).unwrap_or("top_right").to_string();
@@ -4707,7 +4712,7 @@ impl Own {
             if hs.steam_dates.as_ref().map_or(false, |sd| sd.progress().is_some()) { ui.ctx().request_repaint_after(Duration::from_millis(250)); }
         });
         if let Some(i) = clicked { hs.data.shuffle(i); }
-        hs.finish(fired, pick, answer);
+        let acted = hs.finish(fired, pick, answer);
         if let Some(id) = self.edit_click.take() { hs.open_edit = Some(id); }
         self.egui_winit.as_mut().unwrap().handle_platform_output(window, out.platform_output);
         let ppp = out.pixels_per_point;
@@ -4754,7 +4759,7 @@ impl Own {
         if std::env::var_os("HOME_TIMING").is_some() && (animating || !hs.hover.is_empty()) { eprintln!("frame {:.1} ms", t_frame.elapsed().as_secs_f32() * 1000.0); }
         let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
         if !self.healthy_marked && self.shot.is_none() { self.healthy_marked = true; let r = self.root.clone(); std::thread::spawn(move || { pd_filter::rollback_marker::housekeeping(&r); if let Ok(exe) = std::env::current_exe() { pd_filter::selfupdate::cleanup(&r, &exe); } if pd_filter::rollback_marker::mark_healthy(&r) { eprintln!("update marker cleared: this version started"); } }); }
-        let keep = hold || hs.covers.pending() > 0 || hs.pick.take_redraw() || !hs.pick.is_revealed() || self.shot.is_some() || covers_changed || clicked.is_some() || animating || delay == Duration::ZERO;
+        let keep = hold || hs.covers.pending() > 0 || hs.pick.take_redraw() || !hs.pick.is_revealed() || self.shot.is_some() || covers_changed || clicked.is_some() || acted || animating || delay == Duration::ZERO;
         self.keep_drawing = keep;
         self.next_wake = if keep { None } else if !settled || self.bg.size != (w, h) { Some(Instant::now() + Duration::from_millis(130)) } else if delay < Duration::from_secs(3600) { Some(Instant::now() + delay) } else { None };
         if self.settle_until.map_or(false, |t| Instant::now() < t) && !keep { let t = Instant::now() + Duration::from_millis(100); self.next_wake = Some(self.next_wake.map_or(t, |w| w.min(t))); }
@@ -5075,15 +5080,16 @@ impl Own {
                     }
                 }
             }
-            self.tip_ui(ui.ctx());
+            self.tip_ui(ui.ctx(), self.tip_pin);
             if let Some(h) = hs.as_mut() { let (p, a) = Self::home_popups(ui, h); pick = p; answer = a; self.modal_ui(ui, h); self.edit_ui(ui, h, edit_info_tab); self.filter_ui(ui, h); self.bulk_ui(ui, h); self.pag_ui(ui, h); self.community_ui(ui, h); }
             self.pad_focus_ring(&ui.ctx().clone());   // last, after the dialogs: it reads this pass's rectangles, so the ring stays on a control that moved this frame
             if let Some(d) = wake { ui.ctx().request_repaint_after(d); }
             // the browser's answers (Steam dates) arrive on another thread and nothing else wakes the window: look again every 250 ms while a run is going. It has to be asked inside the pass; a request made before the pass starts is dropped.
             if hs.as_ref().map_or(false, |h| h.steam_dates.as_ref().map_or(false, |sd| sd.progress().is_some())) { ui.ctx().request_repaint_after(Duration::from_millis(250)); }
         });
+        let mut acted = false;
         if let Some(h) = hs.as_mut() {
-            h.finish(fired, pick, answer);
+            acted = h.finish(fired, pick, answer);
             if self.list_mode && self.list_sel.is_some() && self.list_sel != self.list_saved {
                 self.list_saved = self.list_sel;
                 h.data.save_pref("zest_list_selected", serde_json::json!(self.list_sel));
@@ -5352,7 +5358,7 @@ impl Own {
 
         // --- repaint scheduling
         let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
-        self.keep_drawing = self.selftest.is_some() || covers_changed_lib || self.edit.as_ref().map_or(false, |d| !d.has_cover()) || self.auto.is_some() || self.rt.is_some() || self.shot.is_some() || !changed.is_empty() || self.core.pending() > 0 || delay == Duration::ZERO;
+        self.keep_drawing = self.selftest.is_some() || acted || covers_changed_lib || self.edit.as_ref().map_or(false, |d| !d.has_cover()) || self.auto.is_some() || self.rt.is_some() || self.shot.is_some() || !changed.is_empty() || self.core.pending() > 0 || delay == Duration::ZERO;
         self.next_wake = if !self.keep_drawing && delay < Duration::from_secs(3600) { Some(Instant::now() + delay) } else { None };
         if self.settle_until.map_or(false, |t| Instant::now() < t) && !self.keep_drawing { let t = Instant::now() + Duration::from_millis(100); self.next_wake = Some(self.next_wake.map_or(t, |w| w.min(t))); }
         if (self.tier_job.is_some() || self.pack_job.is_some() || self.fill_job.is_some() || self.shape_job.is_some() || self.search_edit_at.is_some()) && !self.keep_drawing { let t = Instant::now() + Duration::from_millis(500); self.next_wake = Some(self.next_wake.map_or(t, |w| w.min(t))); }
