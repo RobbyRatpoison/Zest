@@ -182,7 +182,12 @@ impl HomeData {
     /// The Installed / Not installed shelves follow installs and uninstalls: they are asked again (the same query and de-duplication Home uses at start) whenever an
     /// install flag changed, and only those shelves are replaced, so the shuffled ones keep what they show.
     pub fn refresh_install_shelves(&mut self) {
-        let wanted: HashSet<String> = self.state["shelves"].as_array().into_iter().flatten().filter(|s| ["filter_key", "preset"].iter().any(|k| matches!(s.get(*k).and_then(|v| v.as_str()), Some("installed") | Some("not_installed"))))
+        self.refresh_shelves_where(|s| ["filter_key", "preset"].iter().any(|k| matches!(s.get(*k).and_then(|v| v.as_str()), Some("installed") | Some("not_installed"))));
+    }
+
+    /// Asks again for the shelves `pick` chooses (their settings from `state.json`) and replaces only those.
+    fn refresh_shelves_where(&mut self, pick: impl Fn(&Value) -> bool) {
+        let wanted: HashSet<String> = self.state["shelves"].as_array().into_iter().flatten().filter(|s| pick(s))
             .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from)).collect();
         if wanted.is_empty() { return; }
         let got = home_shelves(&self.conn, &self.state, &HashMap::new(), None);
@@ -240,6 +245,7 @@ impl HomeData {
             let _ = self.recalculate_tag_similarity();
             self.compute_outlines();
         }
+        if wrote { self.refresh_shelves_where(|s| s.get("sort_col").and_then(|v| v.as_str()) == Some("last_played")); }
         wrote
     }
 
@@ -1810,6 +1816,29 @@ impl HomeData {
         if gs["assignments"][&key].as_object().map_or(false, |m| m.is_empty()) { if let Some(m) = gs["assignments"].as_object_mut() { m.remove(&key); } }
         let tmp = path.with_extension("json.tmp");
         if serde_json::to_string_pretty(&gs).ok().and_then(|t| std::fs::write(&tmp, t).ok()).is_some() { let _ = std::fs::rename(&tmp, &path); }
+    }
+}
+
+#[cfg(test)]
+mod recently_played_tests {
+    use super::*;
+    /// A launch moves the game to the front of a shelf sorted by Recently Played at once, not only after a restart.
+    #[test]
+    fn a_launch_moves_the_game_to_the_front_of_a_recently_played_shelf() {
+        let dir = std::env::temp_dir().join(format!("zest_recent_shelf_{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let c = pd_filter::schema::init_db(&dir.join("games_1.db")).unwrap();
+        c.execute_batch("INSERT INTO games (appid, name, platform, installed, completion_status, last_played) VALUES (10, 'Old', 'steam', 1, 'Unfinished', 2000), (20, 'Older', 'steam', 1, 'Unfinished', 1000);
+                         INSERT INTO games (appid, name, platform, installed, completion_status) VALUES (-5, 'Fresh', 'epic_games', 1, 'Never Played');").unwrap();
+        drop(c);
+        std::fs::write(dir.join("state.json"), r#"{"shelves":[{"id":"recent","filter_key":"installed","sort_col":"last_played","sort_dir":"DESC","limit":0}]}"#).unwrap();
+        let mut d = load(&dir).unwrap();
+        let ids = |d: &HomeData| d.shelves[0].games.iter().map(|g| g.0).collect::<Vec<_>>();
+        assert_eq!(ids(&d), [10, 20, -5], "never played is last");
+        assert!(d.record_launch(-5));
+        assert_eq!(ids(&d), [-5, 10, 20]);
+        assert!(d.record_launch(20));
+        assert_eq!(ids(&d), [20, -5, 10]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
