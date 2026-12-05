@@ -49,6 +49,9 @@ modules:
       - install -Dm755 /run/build/zest/target/release/grid-own /app/bin/zest
       # the sign-in window; Zest starts it from next to itself (pd-filter/src/weblogin.rs)
       - install -Dm755 /run/build/zest/target/release/zest-login /app/bin/zest-login
+      # plays videos; Zest runs it from next to itself (pd-filter/src/ffmpeg.rs)
+      - sh package/ffmpeg/fetch.sh linux /app/bin
+      - install -Dm644 package/ffmpeg/README.txt /app/share/doc/zest/ffmpeg-README.txt
       - install -Dm644 package/flatpak/io.github.robbyratpoison.Zest.desktop /app/share/applications/io.github.robbyratpoison.Zest.desktop
       - install -Dm644 package/flatpak/io.github.robbyratpoison.Zest.metainfo.xml /app/share/metainfo/io.github.robbyratpoison.Zest.metainfo.xml
       - install -Dm644 assets/favicon.png /app/share/icons/hicolor/512x512/apps/io.github.robbyratpoison.Zest.png

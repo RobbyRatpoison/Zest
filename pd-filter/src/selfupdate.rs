@@ -39,7 +39,10 @@ fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 /// Windows refuses while the watchdog still runs: tried again next start.
 pub fn cleanup(root: &Path, exe: &Path) {
     if marker(root).exists() { return; }
-    for t in ["old", "replaced", "failed"] { let _ = std::fs::remove_file(sibling(exe, t)); let _ = std::fs::remove_file(sibling(&helper_beside(exe), t)); }
+    for t in ["old", "replaced", "failed"] {
+        let _ = std::fs::remove_file(sibling(exe, t));
+        for name in companions() { let _ = std::fs::remove_file(sibling(&exe.with_file_name(name), t)); }
+    }
     if let Some(d) = bundle_keep_dir(exe) { let _ = std::fs::remove_dir(d); }   // only once empty
     for d in ["code", "stage"] { let _ = std::fs::remove_dir_all(root.join(".rollback").join(d)); }
 }
@@ -63,6 +66,8 @@ fn restore_data(root: &Path) -> bool {
 pub fn helper_name() -> &'static str { if cfg!(windows) { "zest-login.exe" } else { "zest-login" } }
 /// Where the helper lives for a program at `exe`.
 pub fn helper_beside(exe: &Path) -> PathBuf { exe.with_file_name(helper_name()) }
+/// The other programs that sit next to Zest and are updated and rolled back with it: the sign-in helper and the video player.
+pub fn companions() -> [&'static str; 2] { [helper_name(), crate::ffmpeg::program_name()] }
 
 fn find_named(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     for e in std::fs::read_dir(dir).ok()?.flatten() {
@@ -74,28 +79,31 @@ fn find_named(dir: &Path, names: &[&str]) -> Option<PathBuf> {
 }
 fn find_program(dir: &Path) -> Option<PathBuf> { find_named(dir, &["zest", "zest.exe"]) }
 
-/// Puts the download's sign-in helper in place of the installed one (the old one is kept as `-old` for a rollback). The helper only runs while a sign-in
-/// window is open, so it is normally free to replace; a failure here is reported to the caller but never stops the update (the old helper stays).
-fn swap_helper(exe: &Path, found: &Path) -> Result<(), String> {
-    let (target, new) = (helper_beside(exe), sibling(&helper_beside(exe), "new"));
-    std::fs::copy(found, &new).map_err(|e| format!("sign-in helper: {e}"))?;
+/// Puts the download's copy of a companion program (`companions`) in place of the installed one (the old one is kept as `-old` for a rollback).
+/// They only run while in use, so they are normally free to replace; a failure here is reported to the caller but never stops the update (the old one stays).
+fn swap_companion(target: &Path, found: &Path) -> Result<(), String> {
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let new = sibling(target, "new");
+    std::fs::copy(found, &new).map_err(|e| format!("{name}: {e}"))?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)); }
-    let (old, replaced) = (sibling(&target, "old"), sibling(&target, "replaced"));
+    let (old, replaced) = (sibling(target, "old"), sibling(target, "replaced"));
     let _ = std::fs::remove_file(&old);
-    if target.exists() { std::fs::copy(&target, &old).map_err(|e| { let _ = std::fs::remove_file(&new); format!("sign-in helper: {e}") })?; }
+    if target.exists() { std::fs::copy(target, &old).map_err(|e| { let _ = std::fs::remove_file(&new); format!("{name}: {e}") })?; }
     let _ = std::fs::remove_file(&replaced);
-    if target.exists() { std::fs::rename(&target, &replaced).map_err(|e| { let _ = std::fs::remove_file(&new); format!("sign-in helper: {e}") })?; }
-    if let Err(e) = std::fs::rename(&new, &target) { let _ = std::fs::rename(&replaced, &target); return Err(format!("sign-in helper: {e}")); }
+    if target.exists() { std::fs::rename(target, &replaced).map_err(|e| { let _ = std::fs::remove_file(&new); format!("{name}: {e}") })?; }
+    if let Err(e) = std::fs::rename(&new, target) { let _ = std::fs::rename(&replaced, target); return Err(format!("{name}: {e}")); }
     #[cfg(unix)] { let _ = std::fs::remove_file(&replaced); }
     Ok(())
 }
-/// A rollback puts the old helper back too (if this update replaced one), so program and helper stay a pair.
-fn restore_helper(exe: &Path) {
-    let target = helper_beside(exe); let old = sibling(&target, "old");
-    if !old.exists() { return; }
-    let _ = std::fs::remove_file(&target);
-    if std::fs::copy(&old, &target).is_ok() {
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)); }
+/// A rollback puts the old companion programs back too (those this update replaced), so they stay a set with the program.
+fn restore_companions(exe: &Path) {
+    for name in companions() {
+        let target = exe.with_file_name(name); let old = sibling(&target, "old");
+        if !old.exists() { continue; }
+        let _ = std::fs::remove_file(&target);
+        if std::fs::copy(&old, &target).is_ok() {
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)); }
+        }
     }
 }
 
@@ -129,7 +137,11 @@ pub fn install_at(exe: &Path, root: &Path, archive: &Path, to_version: &str, sta
     let new = sibling(&exe, "new");
     std::fs::copy(&found, &new).map_err(|e| format!("Zest cannot write next to itself ({}): {e}. Install the download yourself.", dir.display()))?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)); }
-    let helper = find_named(&stage, &[helper_name()]).map(|h| { let keep = root.join(".rollback/helper.new"); (std::fs::copy(&h, &keep).is_ok()).then_some(keep) }).flatten();
+    let others: Vec<(&str, PathBuf)> = companions().into_iter().filter_map(|name| {
+        let found = find_named(&stage, &[name])?;
+        let keep = root.join(".rollback").join(format!("{name}.new"));
+        std::fs::copy(&found, &keep).is_ok().then_some((name, keep))
+    }).collect();
     let _ = std::fs::remove_dir_all(&stage);
     let said = ask_version(&new).inspect_err(|_| { let _ = std::fs::remove_file(&new); })?;
     if !said.contains(to_version) { let _ = std::fs::remove_file(&new); return Err(format!("The download says it is \"{said}\", not {to_version}; nothing was changed.")); }
@@ -141,7 +153,7 @@ pub fn install_at(exe: &Path, root: &Path, archive: &Path, to_version: &str, sta
     std::fs::rename(&exe, &replaced).map_err(|e| { let _ = std::fs::remove_file(&new); format!("Could not replace the running program: {e}") })?;
     if let Err(e) = std::fs::rename(&new, &exe) { let _ = std::fs::rename(&replaced, &exe); return Err(format!("Could not put the new program in place: {e}")); }
     #[cfg(unix)] { let _ = std::fs::remove_file(&replaced); }   // a running program's file can be deleted here; Windows leaves it for the next start (`cleanup`)
-    if let Some(h) = helper { if let Err(e) = swap_helper(&exe, &h) { eprintln!("zest update: {e} (the old helper stays)"); } let _ = std::fs::remove_file(&h); }
+    for (name, found) in others { if let Err(e) = swap_companion(&exe.with_file_name(name), &found) { eprintln!("zest update: {e} (the old one stays)"); } let _ = std::fs::remove_file(&found); }
     resign_app_bundle(&exe);
     let _ = std::fs::create_dir_all(root.join(".rollback"));
     let pending = json!({ "old_token": crate::rollback_marker::token(), "started": now(), "to": to_version, "kind": "zest-binary", "data": data });
@@ -223,7 +235,7 @@ pub fn watch(exe: &Path, old: &Path, root: &Path, old_pid: u32, to_version: &str
     let _ = std::fs::remove_file(&failed);
     let _ = std::fs::rename(exe, &failed);
     if let Err(e) = std::fs::copy(old, exe) { log(root, &format!("could not put the old program back: {e}")); return 1; }
-    restore_helper(exe);
+    restore_companions(exe);
     resign_app_bundle(exe);
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)); }
     finish_rollback(exe, root, to_version);
@@ -241,8 +253,10 @@ pub fn begin_setup_update(root: &Path, installer: &Path, to_version: &str) -> Re
     std::fs::create_dir_all(&code).map_err(|e| format!("Could not make {}: {e}", code.display()))?;
     let name = exe.file_name().ok_or("Zest does not know its own file name.")?;
     std::fs::copy(&exe, code.join(name)).map_err(|e| format!("Could not keep a copy of this version: {e}"))?;
-    let helper = helper_beside(&exe);
-    if helper.exists() { std::fs::copy(&helper, code.join(helper_name())).map_err(|e| format!("Could not keep a copy of the sign-in helper: {e}"))?; }
+    for other in companions() {
+        let p = exe.with_file_name(other);
+        if p.exists() { std::fs::copy(&p, code.join(other)).map_err(|e| format!("Could not keep a copy of {other}: {e}"))?; }
+    }
     log(root, &format!("update {} -> {to_version} through the installer {}", crate::updater::VERSION, installer.display()));
     let data = snapshot_data(root);
     let pending = json!({ "old_token": crate::rollback_marker::token(), "started": now(), "to": to_version, "kind": "zest-setup", "data": data });
@@ -285,8 +299,10 @@ pub fn watch_setup(installer: &Path, exe: &Path, code: &Path, root: &Path, old_p
     let _ = std::fs::remove_file(&failed);
     let _ = std::fs::rename(exe, &failed);
     if let Err(e) = std::fs::copy(code.join(&name), exe) { log(root, &format!("could not put the old program back: {e}")); let _ = std::fs::rename(&failed, exe); return 1; }
-    let saved_helper = code.join(helper_name());
-    if saved_helper.exists() { let h = helper_beside(exe); let _ = std::fs::remove_file(&h); if let Err(e) = std::fs::copy(&saved_helper, &h) { log(root, &format!("could not put the old sign-in helper back: {e}")); } }
+    for other in companions() {
+        let saved = code.join(other);
+        if saved.exists() { let p = exe.with_file_name(other); let _ = std::fs::remove_file(&p); if let Err(e) = std::fs::copy(&saved, &p) { log(root, &format!("could not put the old {other} back: {e}")); } }
+    }
     set_uninstall_version(root, crate::updater::VERSION);
     finish_rollback(exe, root, to_version);
     0
@@ -420,6 +436,7 @@ mod tests {
         let d = tmp("inst"); let root = d.join("root");
         let exe = d.join("zest"); script(&exe, "echo Zest 1.0.0");
         let pack = d.join("pack/zest-9.9.9-linux-x86_64"); std::fs::create_dir_all(&pack).unwrap(); script(&pack.join("zest"), "echo Zest 9.9.9"); script(&pack.join("zest-login"), "echo helper 9.9.9"); std::fs::write(pack.join("README.txt"), "hi").unwrap();
+        script(&pack.join("zest-ffmpeg"), "echo player 2");
         script(&d.join("zest-login"), "echo helper 1.0.0");
         let tgz = d.join("zest-9.9.9-linux-x86_64.tar.gz");
         assert!(Command::new("tar").arg("-C").arg(d.join("pack")).arg("-czf").arg(&tgz).arg("zest-9.9.9-linux-x86_64").status().unwrap().success());
@@ -433,6 +450,7 @@ mod tests {
         assert_eq!(ask_version(&helper_beside(&exe)).unwrap(), "helper 9.9.9", "the sign-in helper is updated with the program");
         assert_eq!(ask_version(&sibling(&helper_beside(&exe), "old")).unwrap(), "helper 1.0.0", "and its old copy is kept for a rollback");
         assert!(!sibling(&helper_beside(&exe), "new").exists());
+        assert_eq!(ask_version(&d.join("zest-ffmpeg")).unwrap(), "player 2", "a video player the old version did not have is added");
         cleanup(&root, &exe); assert!(sibling(&helper_beside(&exe), "old").exists(), "an update still in flight keeps its rollback copies");
         std::fs::remove_file(marker(&root)).unwrap(); cleanup(&root, &exe);
         assert!(!sibling(&helper_beside(&exe), "old").exists() && !sibling(&exe, "old").exists(), "once healthy the leftovers go");

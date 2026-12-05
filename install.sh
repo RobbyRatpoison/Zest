@@ -122,6 +122,8 @@ mkdir -p "$(dirname "$APP_DIR")"
 rm -rf "$APP_DIR.new"
 mkdir -p "$APP_DIR.new"
 cp "$SRC/zest" "$SRC/zest-login" "$SRC/zest.png" "$APP_DIR.new/"
+# the video player (releases before it have none)
+for f in zest-ffmpeg ffmpeg-README.txt; do [ ! -f "$SRC/$f" ] || cp "$SRC/$f" "$APP_DIR.new/"; done
 rm -rf "$APP_DIR"
 mv "$APP_DIR.new" "$APP_DIR"
 

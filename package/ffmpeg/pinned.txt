@@ -1,0 +1,2 @@
+# SHA-256 of each program in the release ffmpeg-<FFMPEG_VERSION>-<ZEST_BUILD> (source.env), copied from that release's SHA256SUMS after
+# the "Build ffmpeg" workflow made it. The packages (fetch.sh) and Zest itself (pd-filter/src/ffmpeg.rs) accept only these files.

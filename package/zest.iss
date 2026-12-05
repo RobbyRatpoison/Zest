@@ -79,6 +79,9 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 [Files]
 Source: "{#DistDir}\Zest.exe";       DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\zest-login.exe"; DestDir: "{app}"; Flags: ignoreversion
+; plays videos; Zest runs it from next to itself (pd-filter/src/ffmpeg.rs)
+Source: "{#DistDir}\zest-ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DistDir}\ffmpeg-README.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; only a MinGW build (the Linux cross-builds used for testing) needs the WebView2 loader as a separate file; the release build (MSVC) links it
 ; into zest-login.exe, so the file is not there and nothing is installed
 Source: "{#DistDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -126,6 +129,7 @@ end;
 function IsProgramFile(Name: String): Boolean;
 begin
   Result := (CompareText(Name, 'Zest.exe') = 0) or (CompareText(Name, 'zest-login.exe') = 0) or
+    (CompareText(Name, 'zest-ffmpeg.exe') = 0) or (CompareText(Name, 'ffmpeg-README.txt') = 0) or
     (CompareText(Name, 'WebView2Loader.dll') = 0) or (CompareText(Copy(Name, 1, 5), 'unins') = 0);
 end;
 

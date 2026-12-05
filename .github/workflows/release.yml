@@ -101,6 +101,8 @@ jobs:
           mkdir -p dist/windows
           cp target/release/grid-own.exe dist/windows/Zest.exe
           cp target/release/zest-login.exe dist/windows/zest-login.exe
+          sh package/ffmpeg/fetch.sh windows dist/windows
+          cp package/ffmpeg/README.txt dist/windows/ffmpeg-README.txt
           7z a Zest-Windows-Portable.zip ./dist/windows/*
       # the installer (package/zest.iss); Inno Setup 6 from Chocolatey, as PlayDate's workflow does
       - run: choco install innosetup --yes --no-progress
@@ -179,6 +181,7 @@ jobs:
         run: |
           this="${GITHUB_REF_NAME#v}"; base="${this%%-*}"
           gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName' | while read -r tag; do
+            case "$tag" in v*) ;; *) continue ;; esac   # the ffmpeg releases stay (.github/workflows/ffmpeg.yml)
             [ "$tag" = "$GITHUB_REF_NAME" ] && continue
             v="${tag#v}"; b="${v%%-*}"
             case "$this" in

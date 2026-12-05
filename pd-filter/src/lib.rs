@@ -51,6 +51,8 @@ pub mod steamlicenses;
 pub mod whats_new;
 pub mod hltb_ops;
 pub mod schema;
+pub mod ffmpeg;
+pub mod trailers;
 pub mod populate;
 pub mod setup;
 pub mod backup;

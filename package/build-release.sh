@@ -15,6 +15,8 @@ OUT="package/dist/$NAME"
 rm -rf "$OUT"; mkdir -p "$OUT"
 cp "$CARGO_TARGET_DIR/release/grid-own" "$OUT/zest"
 cp "$CARGO_TARGET_DIR/release/zest-login" "$OUT/zest-login"   # the sign-in window; Zest starts it from next to itself
+sh package/ffmpeg/fetch.sh linux "$OUT"   # plays videos; Zest runs it from next to itself (pd-filter/src/ffmpeg.rs)
+cp package/ffmpeg/README.txt "$OUT/ffmpeg-README.txt"
 cp package/zest.desktop "$OUT/zest.desktop"
 cp assets/favicon.png "$OUT/zest.png"
 cat > "$OUT/README.txt" <<TXT

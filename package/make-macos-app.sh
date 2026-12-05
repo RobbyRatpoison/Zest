@@ -20,6 +20,8 @@ for B in grid-own zest-login; do
   lipo -create -output "$APP/Contents/MacOS/$OUTNAME" \
     "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/$B" "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/$B"
 done
+sh package/ffmpeg/fetch.sh macos "$APP/Contents/MacOS"   # plays videos; Zest runs it from next to itself (pd-filter/src/ffmpeg.rs)
+cp package/ffmpeg/README.txt "$APP/Contents/Resources/ffmpeg-README.txt"
 cp assets/favicon.icns "$APP/Contents/Resources/zest.icns"
 # no version keys: the in-app updater (pd-filter/src/selfupdate.rs) swaps only the program file, so a version written here would go stale, and a changed
 # Info.plist would no longer match the bundle's ad-hoc signature. Zest reports its own version (the update dialog).

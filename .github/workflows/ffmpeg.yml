@@ -1,0 +1,74 @@
+name: Build ffmpeg
+
+# Builds the small ffmpeg that ships with Zest (package/ffmpeg). Needed only when package/ffmpeg/source.env changes, not for each Zest release:
+# a tag like ffmpeg-9.1-1 builds all three programs and publishes them, with their source, as a release. Its SHA256SUMS then goes into
+# package/ffmpeg/pinned.txt. Run by hand it only builds.
+on:
+  push:
+    tags:
+      - "ffmpeg-*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          # the oldest supported runner, as for the Linux tarball (older glibc)
+          - { system: linux, runner: ubuntu-22.04 }
+          - { system: windows, runner: ubuntu-latest }
+          - { system: macos, runner: macos-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.system == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y nasm zlib1g-dev
+      - if: matrix.system == 'windows'
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc-mingw-w64-x86-64 libz-mingw-w64-dev
+      - if: matrix.system == 'macos'
+        run: brew install nasm
+      - run: sh package/ffmpeg/build-ffmpeg.sh ${{ matrix.system }} out
+      # the program just built must run (the Windows one is cross-built, so it is only looked at)
+      - if: matrix.system != 'windows'
+        run: |
+          out/zest-ffmpeg -version
+          if out/zest-ffmpeg -version | grep -e --enable-gpl; then exit 1; fi
+      - if: matrix.system == 'windows'
+        run: |
+          file out/zest-ffmpeg.exe
+          if x86_64-w64-mingw32-objdump -p out/zest-ffmpeg.exe | grep -iE 'DLL Name: (zlib|libgcc|libwinpthread)'; then exit 1; fi
+      - run: |
+          case "${{ matrix.system }}" in
+            linux) mv out/zest-ffmpeg out/zest-ffmpeg-linux-x86_64 ;;
+            windows) mv out/zest-ffmpeg.exe out/zest-ffmpeg-windows-x86_64.exe ;;
+            macos) mv out/zest-ffmpeg out/zest-ffmpeg-macos-universal ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with: { name: "ffmpeg-${{ matrix.system }}", path: out/* }
+
+  release:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/ffmpeg-')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          . package/ffmpeg/source.env
+          [ "$GITHUB_REF_NAME" = "ffmpeg-$FFMPEG_VERSION-$ZEST_BUILD" ] || { echo "the tag does not match package/ffmpeg/source.env"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - run: |
+          cp package/ffmpeg/build-ffmpeg.sh package/ffmpeg/source.env dist/
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # a prerelease whose tag does not start with v: neither install.sh ("latest") nor the in-app updater ever offers it
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          make_latest: "false"
+          body: "The video decoder that ships inside Zest (see package/ffmpeg). Not a Zest release: nothing here needs downloading by hand."
+          files: dist/*
