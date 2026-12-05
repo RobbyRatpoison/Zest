@@ -406,7 +406,7 @@ fn shape(horizontal: bool, fill: bool) -> (&'static [&'static str], &'static str
 /// Whether one shape's packs are already built, so the app can use them without building anything first.
 pub fn packs_ready(root: &std::path::Path, horizontal: bool, fill: bool) -> bool {
     let d = root.join(shape(horizontal, fill).1);
-    std::fs::read_to_string(d.join("pack-format")).map_or(false, |t| t.trim() == PACK_FORMAT) && d.join(PREVIEW_PACK).exists()
+    std::fs::read_to_string(d.join("pack-format")).map_or(false, |t| t.trim() == PACK_FORMAT) && d.join(format!("{PREVIEW_PACK}.zpack")).exists()
         && std::fs::read_dir(&d).map_or(false, |r| r.flatten().any(|e| { let n = e.file_name(); let n = n.to_string_lossy(); n.starts_with("active") && n.ends_with(".zpack") }))
 }
 
@@ -462,6 +462,9 @@ pub fn run_builder_mode(root: &PathBuf) -> bool {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--horizontal") { HORIZONTAL.store(true, Relaxed); } else if args.iter().any(|a| a == "--vertical") { HORIZONTAL.store(false, Relaxed); }
     HORIZONTAL_FILL.store(args.iter().any(|a| a == "--fill"), Relaxed);
+    if !args.iter().any(|a| a == "--build-pack" || a == "--build-tier" || a == "--update-packs") { return false; }
+    // one builder at a time on a shape's packs: two writing the same file spoil it. Held until this process ends.
+    let _lock = std::fs::File::create(packs_dir(root).join("building.lock")).ok().inspect(|f| { let _ = f.lock(); });
     if args.iter().any(|a| a == "--build-pack") { update_pack(root, PREVIEW_PACK, TINY_W, card_h(TINY_W), 80); return true; }
     if let Some(i) = args.iter().position(|a| a == "--build-tier") {
         let w: u32 = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(208);
@@ -1000,5 +1003,26 @@ mod pack_tests {
         assert_eq!(update_pack(&root, "t", 32, 48, 80).len(), 2);
         assert_eq!(ids_in(&root, "t"), vec![1, 2]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    #[test]
+    fn built_packs_are_seen_as_ready() {
+        let root = std::env::temp_dir().join(format!("zest-ready-{}", std::process::id()));
+        for (horizontal, fill) in [(false, false), (true, false), (true, true)] {
+            let d = root.join(shape(horizontal, fill).1);
+            std::fs::create_dir_all(&d).unwrap();
+            assert!(!packs_ready(&root, horizontal, fill));
+            std::fs::write(d.join("pack-format"), PACK_FORMAT).unwrap();
+            std::fs::write(d.join("active208.zpack"), b"x").unwrap();
+            assert!(!packs_ready(&root, horizontal, fill), "no previews yet");
+            std::fs::write(d.join(format!("{PREVIEW_PACK}.zpack")), b"x").unwrap();
+            assert!(packs_ready(&root, horizontal, fill));
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }
