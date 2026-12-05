@@ -2,6 +2,30 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings such as `### New`, `### Improvements` or `### Fixes`.
 
+## v2026.12.4
+Game trailers, sound effects, console themes and many fixes.
+
+### New
+- Watch Steam and some Epic trailers from a game's context menu.
+- Optional sound effects under Settings > Sound, each replaceable.
+- Nine console color themes.
+- Themes can use your own video or picture as intro.
+- Corner Rounding slider under Settings > Game Cards.
+
+### Improvements
+- Open Store Page works for more stores, searching when needed.
+- Emulated and manually added games no longer offer store pages.
+- Cards without outlines are now also rounded.
+- Cards without outlines are now the same size as outlined cards.
+- The intro and page drawing are faster on Macs.
+
+### Fixes
+- Switching between vertical and horizontal covers works again.
+- Games showing the wrong game's artwork get their own again.
+- Controller reaches more buttons; stray B menu opening fixed.
+- Searches with no matches now say so.
+- The Edit window's sync button no longer covers its title.
+
 ## v2026.12.3
 Horizontal covers can fill their cards, plus card outline and tooltip fixes.
 
