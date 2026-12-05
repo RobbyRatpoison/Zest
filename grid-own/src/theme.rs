@@ -649,9 +649,9 @@ mod edit_tests {
     #[test] fn a_themes_startup_file_is_copied_shared_and_dropped_with_it() {
         let d = std::env::temp_dir().join(format!("zest_theme_intro_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("a")).unwrap();
         let (a, b) = (d.join("a"), d.join("b"));
-        std::fs::write(d.join("My: clip.MP4"), b"video").unwrap();
-        let name = import_media(&a, &d.join("My: clip.MP4")).unwrap();
-        assert_eq!((name.as_str(), import_media(&a, &d.join("My: clip.MP4")).unwrap()), ("My_ clip.mp4", "My_ clip.mp4".to_string()), "the same file is kept once");
+        std::fs::write(d.join("My# clip.MP4"), b"video").unwrap();
+        let name = import_media(&a, &d.join("My# clip.MP4")).unwrap();
+        assert_eq!((name.as_str(), import_media(&a, &d.join("My# clip.MP4")).unwrap()), ("My_ clip.mp4", "My_ clip.mp4".to_string()), "the same file is kept once");
         let mut vars = read_vars(&a);
         let set = |v: &mut Vec<(String, String)>, k: &str, x: &str| v.iter_mut().find(|e| e.0 == k).unwrap().1 = x.to_string();
         set(&mut vars, "--intro-kind", "video"); set(&mut vars, "--intro-file", &name);
