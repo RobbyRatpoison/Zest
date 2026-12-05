@@ -78,6 +78,7 @@ pub fn import(conn: &mut Connection, platform: &str, records: &[GameRecord], now
         match existing {
             None => {
                 let appid = next_appid(&tx)?;
+                crate::art_leftovers::free_id(&tx, appid);
                 tx.execute("INSERT INTO games (appid, name, platform, platform_id, platform_slug, platform_appname, platform_ns, date_added, completion_status, installed, install_path, playtime_forever, last_played,
                         release_date, developers, publishers, genres, categories, tags, short_description, art_fetched, meta_fetched, cheevos_fetched, protondb_fetched, hltb_fetched)
                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,CASE WHEN COALESCE(?11, 0) > 0 THEN 'Unfinished' ELSE 'Never Played' END,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,'0','0','0','0','0')",

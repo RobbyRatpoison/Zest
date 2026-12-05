@@ -360,6 +360,7 @@ fn known_ids(c: &Connection, platform: &str) -> Result<(HashSet<String>, HashSet
 }
 fn insert(c: &Connection, platform: &str, name: &str, pid: &str, now: i64) -> Result<i64, String> {
     let appid = next_appid(c)?;
+    crate::art_leftovers::free_id(c, appid);
     c.execute("INSERT OR IGNORE INTO games (appid, name, platform, platform_id, date_added, completion_status, installed, art_fetched, meta_fetched, cheevos_fetched, protondb_fetched, hltb_fetched)
         VALUES (?, ?, ?, ?, ?, 'Never Played', 1, '0', '0', '0', '0', '0')", params![appid, name, platform, pid, now]).map_err(|e| e.to_string())?;
     Ok(appid)

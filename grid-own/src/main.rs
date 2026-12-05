@@ -5820,6 +5820,12 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let cw: f32 = arg("--cw").and_then(|v| v.parse().ok()).unwrap_or(200.0);
     let auto = args.iter().any(|a| a == "--auto");
     let resize_test = args.iter().any(|a| a == "--resize-test");
+    // once: pictures a removed game left under an id that was handed out again (before any cover is read)
+    if !args.iter().any(|a| a == "--screenshot") {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
+        pd_filter::art_leftovers::repair_once(&root, &home.map(|h| pd_filter::import_playdate::find_near(&h, near.as_deref())).unwrap_or_default());
+    }
     let core = Core::new(&root, |w, h, rgba: Vec<u8>| {
         let px: Vec<u32> = rgba.chunks_exact(4).map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect();
         Arc::new(Pixels { w: w as usize, h: h as usize, px })

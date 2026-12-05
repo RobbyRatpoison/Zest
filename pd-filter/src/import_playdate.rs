@@ -142,6 +142,9 @@ pub fn import(from: &Path, to: &Path, progress: &mut dyn FnMut(usize, usize), ca
     let bg = from.join("static/img/backgrounds/background.jpg"); if bg.is_file() { plain.push(bg); }
     let mut art = vec![]; covers(&from.join("static/img/library"), &mut art); art.sort();
     let dbs = named(from, "games_", ".db");
+    // pictures left by removed games stay behind (`art_leftovers`)
+    let (unwanted, again) = crate::art_leftovers::not_to_import(from, &dbs);
+    art.retain(|p| !unwanted.contains(p));
     let total = plain.len() + art.len() + dbs.len();
     let mut done = 0usize;
     let mut out = Imported::default();
@@ -163,6 +166,7 @@ pub fn import(from: &Path, to: &Path, progress: &mut dyn FnMut(usize, usize), ca
         c.busy_timeout(std::time::Duration::from_secs(30)).ok();
         c.execute("VACUUM INTO ?1", [tmp.to_string_lossy().to_string()]).map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("Could not copy {}: {e}", db.display()) })?;
         drop(c);
+        if let Some(games) = again.get(name.to_string_lossy().as_ref()) { crate::art_leftovers::fetch_again(&tmp, games); crate::pending_jobs::add(&dest, "art", "Artwork", None, games); }
         std::fs::rename(&tmp, &dest).map_err(|e| format!("Could not finish {}: {e}", dest.display()))?;
         out.libraries += 1; done += 1; progress(done, total);
     }

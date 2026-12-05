@@ -89,6 +89,7 @@ pub fn add_custom(conn: &Connection, name: &str, now: i64) -> Result<Added, Stri
     }
     let min: Option<i64> = conn.query_row("SELECT MIN(appid) FROM games WHERE appid < 0", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let appid = min.map_or(-1, |m| m - 1);
+    crate::art_leftovers::free_id(conn, appid);
     conn.execute("INSERT INTO games (appid, name, platform, date_added, completion_status, installed, art_fetched, meta_fetched, cheevos_fetched, protondb_fetched, hltb_fetched)
         VALUES (?1, ?2, 'custom', ?3, 'Never Played', 0, '0', '0', '0', '0', '0')", params![appid, name, now]).map_err(|e| e.to_string())?;
     Ok(Added::New(appid))
@@ -103,6 +104,7 @@ pub fn add_store_game(conn: &Connection, platform: &str, platform_id: &str, name
     }
     let min: Option<i64> = conn.query_row("SELECT MIN(appid) FROM games WHERE appid < 0", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let appid = min.map_or(-1, |m| m - 1);
+    crate::art_leftovers::free_id(conn, appid);
     conn.execute("INSERT INTO games (appid, name, platform, platform_id, date_added, completion_status, installed, art_fetched, meta_fetched, cheevos_fetched, protondb_fetched, hltb_fetched)
         VALUES (?1, ?2, ?3, ?4, ?5, 'Never Played', 0, '0', '0', '0', '0', '0')", params![appid, name, platform, platform_id, now]).map_err(|e| e.to_string())?;
     Ok(Added::New(appid))
