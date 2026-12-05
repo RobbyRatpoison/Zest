@@ -124,7 +124,7 @@ impl Run {
                 let at = self.at.or(self.fade_at);
                 if player.is_none() {
                     let Some(ffmpeg) = pd_filter::ffmpeg::find(&self.root) else { pd_filter::net::log("intro: no ffmpeg, so no video"); self.dead = true; return };
-                    match Player::start(&ffmpeg, &Input::File(file.clone()), video::output_size(w, h), at.unwrap_or(0.0) as f64, *sound) {
+                    match Player::start(&ffmpeg, &Input::File(file.clone()), video::output_size(w, h), video::FPS, at.unwrap_or(0.0) as f64, *sound) {
                         Ok(p) => *player = Some(p),
                         Err(e) => { pd_filter::net::log(&format!("intro: {e}")); self.dead = true; return; }
                     }

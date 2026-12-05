@@ -50,7 +50,7 @@ pub fn mask_login(login: &str) -> String {
 impl LibrarySource for BattleNetSource {
     fn id(&self) -> &str { "battle_net" }
     fn label(&self) -> &str { "Battle.net" }
-    fn caps(&self) -> Caps { Caps { auth: true, sync: true, launch: true, uninstall: true, installed_scan: true, install: false, ..Default::default() } }
+    fn caps(&self) -> Caps { Caps { store_page: true, auth: true, sync: true, launch: true, uninstall: true, installed_scan: true, install: false, ..Default::default() } }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         let ok = if cfg!(windows) { Self::db_path(None).is_file() } else { self.prefix().map_or(false, |p| p.is_dir()) };
         Ok(AuthStatus { connected: ok, username: if ok { let pre = if cfg!(windows) { None } else { self.prefix() }; saved_login(pre.as_deref()) } else { None } })   // the client's saved login; no name when it has none (never the folder's path)
@@ -264,7 +264,10 @@ impl LibrarySource for BattleNetSource {
             std::thread::sleep(Duration::from_secs(3));
         }
     }
-    fn store_url(&self, _g: &GameRef) -> Option<String> { None }
+    fn store_url(&self, g: &GameRef) -> Option<String> {
+        let game = crate::battle_net_local::by_code(&g.platform_id).or_else(|| crate::battle_net_local::by_name(&g.name))?;
+        crate::store_pages::battle_net(game.code)
+    }
     /// Battle.net has no uninstall link of its own: each installed game registers a normal Windows uninstall entry, whose command (Blizzard's uninstaller, which shows its own
     /// confirmation window) is run in the prefix. Found by install folder, then by name.
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {

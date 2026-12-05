@@ -209,10 +209,12 @@ impl EditDialog {
             // (CHANGE EXECUTABLE) and the five ran over the title, so that one keeps the buttons on a row of their own.
             let red = Some((crate::ui_kit::DANGER(), crate::ui_kit::DANGER()));
             let mut items: Vec<(&'static str, String, Option<(Color32, Color32)>)> = vec![
-                ("sync", format!("SYNC {} DATA", pd_filter::sources::platform_label(&self.info.platform).to_uppercase()), Some((Color32::TRANSPARENT, accent))),
+                ("sync", format!("SYNC {} DATA", sync_name(&self.info.platform).to_uppercase()), Some((Color32::TRANSPARENT, accent))),
                 ("fill", "FILL MISSING DATA".to_string(), None)];
-            let five = self.info.platform != "steam" && self.info.fields.installed;
-            if five { items.push(("exe", "CHANGE EXECUTABLE".to_string(), None)); }
+            // a store with a long name (a plugin's) would run over the title too
+            let long = sync_name(&self.info.platform).chars().count() > 11;
+            let five = (self.info.platform != "steam" && self.info.fields.installed) || long;
+            if self.info.platform != "steam" && self.info.fields.installed { items.push(("exe", "CHANGE EXECUTABLE".to_string(), None)); }
             items.push(("folder", "OPEN FOLDER".to_string(), None)); items.push(("delete", "DELETE GAME".to_string(), red));
             let act = |id: &str| match id { "sync" => EditOut::SyncSteam, "fill" => EditOut::FillMissing, "exe" => EditOut::ChangeExecutable, "folder" => EditOut::OpenFolder, _ => EditOut::Delete };
             ui.horizontal(|ui| {
@@ -725,4 +727,10 @@ impl EditDialog {
         self.staged = crate::artstore::staged(&self.root, self.appid); self.texture = None; self.art_tex = [None, None, None];
         pd_filter::net::log(&format!("edit dialog {}: art changed, staged now: {}", self.appid, self.staged.iter().map(|s| format!("{} from {}{}", s.kind.name(), s.source, if s.cleared { " (cleared)" } else { "" })).collect::<Vec<_>>().join(", ")));
     }
+}
+
+/// The store's name on the SYNC button: the buttons share a row with the title, so the long names are cut to the word people use.
+fn sync_name(platform: &str) -> String {
+    let label = pd_filter::sources::platform_label(platform);
+    [" Bundle", " Connect", " Games", " eShop"].iter().find_map(|end| label.strip_suffix(end)).unwrap_or(&label).to_string()
 }

@@ -58,6 +58,14 @@ pub fn slug_candidates(short: &str) -> Vec<String> {
     v
 }
 
+/// A game's page from the slug the sync stored: the listed one, else a slug that already names a series (the sync saw that page answer).
+/// A short slug that is not listed may lead nowhere, so such a game is searched for instead.
+pub fn game_page(slug: &str) -> Option<String> {
+    let name = slug.rsplit('/').next().filter(|n| !n.is_empty())?;
+    let path = crate::store_pages::ea_path(name).or_else(|| slug.contains('/').then(|| slug.to_string()))?;
+    Some(format!("https://www.ea.com/games/{path}"))
+}
+
 /// The offer ids of owned base games out of one page of the entitlements answer, and the cursor for the next page.
 pub fn entitlement_page(data: &Value) -> (Vec<String>, Option<String>) {
     let products = &data["me"]["ownedGameProducts"];
@@ -318,7 +326,7 @@ impl LibrarySource for EaSource {
         }
         v
     }
-    fn store_url(&self, g: &GameRef) -> Option<String> { (!g.slug.is_empty()).then(|| format!("https://www.ea.com/games/{}", g.slug)) }
+    fn store_url(&self, g: &GameRef) -> Option<String> { game_page(&g.slug) }
 
     fn installed_scan(&self) -> Option<Vec<InstalledRow>> {
         let c = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
@@ -497,5 +505,19 @@ mod tests {
         match s.uninstall(&g).unwrap() { Action::Many(v) => assert!(matches!(&v[0], Action::Message(m) if m.contains("uninstall"))), a => panic!("{a:?}") }
         assert!(app_running(&[(1, "C:\\Program Files\\EA\\EADesktop.exe".into())]) && app_running(&[(2, "EALocalHostSvc.exe".into())]));
         assert!(!app_running(&[(3, "C:\\Games\\Bejeweled3.exe".into())]) && !app_running(&[]));
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::game_page;
+    #[test]
+    fn a_short_slug_finds_the_page_under_its_series() {
+        assert_eq!(game_page("dragon-age-2").as_deref(), Some("https://www.ea.com/games/dragon-age/dragon-age-2"));
+        assert_eq!(game_page("titanfall").as_deref(), Some("https://www.ea.com/games/titanfall/titanfall"));
+        assert_eq!(game_page("peggle").as_deref(), Some("https://www.ea.com/games/peggle"));
+        assert_eq!(game_page("new-series/new-game").as_deref(), Some("https://www.ea.com/games/new-series/new-game"));
+        assert_eq!(game_page("theme-hospital"), None);
+        assert_eq!(game_page(""), None);
     }
 }

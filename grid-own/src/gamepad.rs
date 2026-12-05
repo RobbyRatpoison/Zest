@@ -125,6 +125,10 @@ pub fn parse_remaps(state: &serde_json::Value) -> std::collections::HashMap<u8, 
 pub fn effective(remaps: &std::collections::HashMap<u8, String>, idx: u8) -> Option<Nav> {
     match remaps.get(&idx) { Some(a) => nav_of(a), None => ACTIONS.iter().find(|x| x.2 == Some(idx)).and_then(|x| nav_of(x.0)) }
 }
+/// The first button that does `n` under a set of remaps.
+pub fn button_doing(remaps: &std::collections::HashMap<u8, String>, n: Nav) -> Option<u8> { (0..17u8).find(|i| effective(remaps, *i) == Some(n)) }
+/// The same under the saved remaps, for on-screen button hints.
+pub fn button_for(n: Nav) -> Option<u8> { button_doing(&REMAPS.read().unwrap(), n) }
 /// Each action's button under a set of remaps (`None` = unset), as the editor shows it.
 pub fn assignments(remaps: &std::collections::HashMap<u8, String>) -> Vec<Option<u8>> {
     ACTIONS.iter().map(|(a, _, def)| {
@@ -557,5 +561,20 @@ mod label_tests {
         assert_eq!(parse_labels(&serde_json::json!({ "gamepad_labels": labels_to_storage(&m) })), m);
         assert_eq!(label_name(0, LabelStyle::Xbox, l), "Jump");
         assert_eq!(label_name(1, LabelStyle::Ps, l), "\u{25CB}");
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    #[test]
+    fn a_hint_names_the_button_that_does_the_job() {
+        let mut remaps = std::collections::HashMap::new();
+        assert_eq!(button_doing(&remaps, Nav::Confirm), Some(0));
+        assert_eq!(button_doing(&remaps, Nav::Select), Some(8));
+        remaps.insert(3, "a".to_string());
+        remaps.insert(0, "none".to_string());
+        assert_eq!(button_doing(&remaps, Nav::Confirm), Some(3));
+        assert_eq!(button_doing(&remaps, Nav::Edit), None);
     }
 }

@@ -148,6 +148,31 @@ fn paint_op(band: &mut [u32], band_y0: i64, stride: usize, op: &Op) {
     }
 }
 
+/// The width of a status outline.
+const OUTLINE_W: i64 = 3;
+
+/// The corner radius of a card inside its outline (Settings > Game Cards, `state.json` `card_radius`).
+static CARD_RADIUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DEFAULT_CARD_RADIUS);
+pub const DEFAULT_CARD_RADIUS: u8 = 8;
+pub const MAX_CARD_RADIUS: u8 = 30;
+pub fn card_radius() -> u8 { CARD_RADIUS.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn set_card_radius(state: &serde_json::Value) { CARD_RADIUS.store(card_radius_in(state), std::sync::atomic::Ordering::Relaxed); }
+pub fn card_radius_in(state: &serde_json::Value) -> u8 { state.get("card_radius").and_then(|v| v.as_f64()).map_or(DEFAULT_CARD_RADIUS, |v| v.round().clamp(0.0, MAX_CARD_RADIUS as f64) as u8) }
+/// The radius of a card drawn `spill` px bigger than that, to take an outline's room. Square stays square.
+pub fn spilled_radius(spill: i32) -> i32 { match card_radius() as i32 { 0 => 0, r => r + spill } }
+
+/// A card without an outline takes the room the outline would: its cover is that much bigger each way. Returns what to paint and its radius.
+fn footprint(op: Op, outlined: bool) -> (Op, u8) {
+    if outlined { return (op, card_radius()); }
+    (Op { x: op.x - OUTLINE_W, y: op.y - OUTLINE_W, w: op.w + 2 * OUTLINE_W, h: op.h + 2 * OUTLINE_W, img: op.img }, spilled_radius(OUTLINE_W as i32) as u8)
+}
+
+/// `paint_op` for a Library card: its corners are left as the layer's empty color, so the background shows there.
+fn paint_card(band: &mut [u32], band_y0: i64, stride: usize, (op, radius): &(Op, u8)) {
+    paint_op(band, band_y0, stride, op);
+    home::round_corners(band, stride, op.x as i32, (op.y - band_y0) as i32, op.w as i32, op.h as i32, *radius as i32, &|_| BG);
+}
+
 /// The persistent grid layer plus what it currently shows.
 struct Layer {
     w: usize, h: usize,
@@ -157,10 +182,12 @@ struct Layer {
     valid: bool,
     dirty: HashSet<usize>,
     stats: (u64, u64),     // (full redraws, rows exposed by scrolling)
+    outlined: std::sync::Arc<std::collections::HashMap<i64, (u8, u8, u8)>>,   // the cards that have a status outline
+    radius: u8,   // the card corners the buffer was painted with
 }
 
 impl Layer {
-    fn new() -> Self { Layer { w: 0, h: 0, buf: Vec::new(), drawn_y: 0, drawn: (0, 0, 0), valid: false, dirty: HashSet::new(), stats: (0, 0) } }
+    fn new() -> Self { Layer { w: 0, h: 0, buf: Vec::new(), drawn_y: 0, drawn: (0, 0, 0), valid: false, dirty: HashSet::new(), stats: (0, 0), outlined: Default::default(), radius: card_radius() } }
 
     fn fill_rows(&mut self, y0: usize, y1: usize) {
         let (w, y1) = (self.w, y1.min(self.h));
@@ -168,27 +195,28 @@ impl Layer {
     }
 
     /// What to draw for game `idx` (in column `col` of a row whose top is `row_y`): its card rectangle in layer coordinates and the image (or placeholder).
-    fn plan_card(core: &mut Core<Arc<Pixels>>, idx: usize, col: usize, row_y: f32, lay: Lay, y: i64) -> Op {
+    fn plan_card(&self, core: &mut Core<Arc<Pixels>>, idx: usize, col: usize, row_y: f32, lay: Lay, y: i64) -> (Op, u8) {
         let cw = lay.cw;
-        Op { x: (lay.x_off + col * (cw as usize + GAP)) as i64, y: row_y.round() as i64 + ROW_TOP as i64 - y, w: cw as i64, h: grid_core::card_h(cw) as i64,
-             img: match core.cover(idx) { Cover::Sharp(p) | Cover::Blurry(p) => Some(p), Cover::None => None } }
+        let outlined = core.games.get(idx).is_some_and(|g| self.outlined.contains_key(&g.appid));
+        footprint(Op { x: (lay.x_off + col * (cw as usize + GAP)) as i64, y: row_y.round() as i64 + ROW_TOP as i64 - y, w: cw as i64, h: grid_core::card_h(cw) as i64,
+             img: match core.cover(idx) { Cover::Sharp(p) | Cover::Blurry(p) => Some(p), Cover::None => None } }, outlined)
     }
 
     /// Cards whose rows intersect [clip0, clip1) at scroll offset y.
     fn draw_rows(&mut self, core: &mut Core<Arc<Pixels>>, lay: Lay, y: i64, clip0: i64, clip1: i64) {
         let rows: Vec<(f32, usize, usize)> = core.rows_in((y + clip0) as f32, (y + clip1) as f32).map(|i| { let r = &core.rows[i]; (r.y, r.first, r.count) }).collect();
         let mut ops = Vec::new();
-        for (ry, first, count) in rows { for k in 0..count { ops.push(Self::plan_card(core, first + k, k, ry, lay, y)); } }
+        for (ry, first, count) in rows { for k in 0..count { ops.push(self.plan_card(core, first + k, k, ry, lay, y)); } }
         self.paint(&ops, clip0, clip1);
     }
 
     /// Paint cards into rows [clip0, clip1). A cover whose size differs from its card (the window or slider just changed and the
     /// new size is still decoding) is drawn with bilinear filtering; large areas are split into bands painted on several threads.
-    fn paint(&mut self, ops: &[Op], clip0: i64, clip1: i64) {
+    fn paint(&mut self, ops: &[(Op, u8)], clip0: i64, clip1: i64) {
         let (w, h) = (self.w, self.h as i64);
         let (c0, c1) = (clip0.max(0), clip1.min(h));
         if c0 >= c1 || w == 0 { return; }
-        let scaled = ops.iter().any(|o| o.img.as_ref().map_or(false, |p| p.w as i64 != o.w || p.h as i64 != o.h));
+        let scaled = ops.iter().any(|(o, _)| o.img.as_ref().map_or(false, |p| p.w as i64 != o.w || p.h as i64 != o.h));
         let area = (c1 - c0) as usize * w;
         let region = &mut self.buf[c0 as usize * w..c1 as usize * w];
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
@@ -197,11 +225,11 @@ impl Layer {
             std::thread::scope(|sc| {
                 for (i, band) in region.chunks_mut(rows_per * w).enumerate() {
                     let band_y0 = c0 + (i * rows_per) as i64;
-                    sc.spawn(move || for op in ops { paint_op(band, band_y0, w, op); });
+                    sc.spawn(move || for op in ops { paint_card(band, band_y0, w, op); });
                 }
             });
         } else {
-            for op in ops { paint_op(region, c0, w, op); }
+            for op in ops { paint_card(region, c0, w, op); }
         }
     }
 
@@ -234,7 +262,7 @@ impl Layer {
         self.drawn_y = y;
         // covers that just arrived (or changed): redraw them in place; the exposed strip is already fresh
         let dirty: Vec<usize> = self.dirty.drain().collect();
-        for idx in dirty { if let Some((ry, col)) = core.pos_of(idx) { let op = Self::plan_card(core, idx, col, ry, lay, y); self.paint(&[op], 0, h as i64); } }
+        for idx in dirty { if let Some((ry, col)) = core.pos_of(idx) { let op = self.plan_card(core, idx, col, ry, lay, y); self.paint(&[op], 0, h as i64); } }
     }
 }
 
@@ -303,7 +331,7 @@ struct HomeState {
     sub_rect: Option<egui::Rect>,
     /// Which submenu of the card menu is open.
     sub_kind: Option<Sub>,
-    /// Each Steam game's trailers, once its Trailers list was opened.
+    /// Each game's trailers, once its Trailers list was opened.
     trailers: std::collections::HashMap<i64, TrailerList>,
     /// A trailer picked in the card menu: the window takes it over after the frame.
     play_trailer: Option<trailer_view::Ask>,
@@ -1147,11 +1175,18 @@ impl HomeState {
     }
 
     /// Do what a fired rule says. Anything that needs the backend (launch, edit, status, delete, uninstall) only shows a toast for now.
-    /// The Edit dialog's store link for a game from another store: the source's own store page, when it has one for this game (the label is the store's name).
+    /// The Edit dialog's store link for a game from another store: its page, else a search. None for a game that is not from a store.
     fn store_link_text(&self, appid: i64) -> Option<String> {
+        use pd_filter::sources::StorePage;
         let gr = self.data.game_ref(appid)?;
-        let src = self.sources.for_game(&gr.platform, &gr.platform_id)?;
-        src.store_url(&gr).map(|_| format!("View on {} Store", src.label()))
+        let label = self.sources.label(&gr.platform);
+        Some(match self.sources.store_page(&gr)? {
+            StorePage::Page(_) if gr.platform == "battle_net" => "View the Game's Site".to_string(),
+            StorePage::Page(_) => format!("View on {label} Store"),
+            StorePage::StoreSearch(_) if label.ends_with("eShop") => format!("Search the {label}"),
+            StorePage::StoreSearch(_) => format!("Search the {label} Store"),
+            StorePage::WebSearch(_) => "Search the Web for It".to_string(),
+        })
     }
 
     fn run_action(&mut self, action: &str, appid: i64, pos: (f32, f32)) {
@@ -1183,12 +1218,20 @@ impl HomeState {
                     Err(e) => { pd_filter::net::log(&format!("Could not launch {exe}: {e}")); self.fail("Could not launch this game (see the log)"); }
                 }
             }
-            "store" | "achievements" | "community_hub" | "uninstall" | "launch" if self.data.game_ref(appid).map_or(true, |gr| self.sources.for_game(&gr.platform, &gr.platform_id).is_none() && pd_filter::sources::origin(&gr.platform, &gr.platform_id) != pd_filter::sources::Origin::Emulated) => self.toast(format!("{} games need their source, which is not built yet", plat_label_of(&g.platform))),
-            "store" | "achievements" | "community_hub" => {
+            "store" => match self.data.game_ref(appid).and_then(|gr| self.sources.store_page(&gr).map(|p| (gr, p))) {
+                // IndieGala's own page is found by the matched Steam id, and has to be asked for
+                Some((gr, p)) => match self.data.steam_match(appid).filter(|_| gr.platform == "indiegala") {
+                    Some(steam) => { let other = p.url().to_string(); std::thread::spawn(move || open_url(&pd_filter::sources::indiegala::store_game_page(&pd_filter::net::UreqHttp::new(), steam).unwrap_or(other))); }
+                    None => open_url(p.url()),
+                },
+                None => self.toast("This game has no store page"),
+            },
+            "achievements" | "community_hub" | "uninstall" | "launch" if self.data.game_ref(appid).map_or(true, |gr| self.sources.for_game(&gr.platform, &gr.platform_id).is_none() && pd_filter::sources::origin(&gr.platform, &gr.platform_id) != pd_filter::sources::Origin::Emulated) => self.toast(format!("{} games need their source, which is not built yet", plat_label_of(&g.platform))),
+            "achievements" | "community_hub" => {
                 let Some(gr) = self.data.game_ref(appid) else { return };
                 let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() else { return };
-                let url = match action { "store" => src.store_url(&gr), "achievements" => src.achievements_url(&gr, self.data.account_id.as_deref()), _ => src.community_url(&gr) };
-                match url { Some(u) => open_url(&u), None => self.toast(match action { "store" => format!("{} has no store page for this game", src.label()), "achievements" => format!("Achievements are not available for {} games", src.label()), _ => format!("Community Hub is not available for {} games", src.label()) }) }
+                let url = match action { "achievements" => src.achievements_url(&gr, self.data.account_id.as_deref()), _ => src.community_url(&gr) };
+                match url { Some(u) => open_url(&u), None => self.toast(match action { "achievements" => format!("Achievements are not available for {} games", src.label()), _ => format!("Community Hub is not available for {} games", src.label()) }) }
             }
             "open_folder" => match self.data.install_path(appid) {
                 Some(p) if std::path::Path::new(&p).exists() => open_url(&p),
@@ -1456,8 +1499,10 @@ struct Own {
     pass_limit: usize,
     next_wake: Option<Instant>,
     keep_drawing: bool,
-    /// A Steam trailer on screen, in place of the page.
+    /// The Steam trailer player, when one is open.
     trailer: Option<Box<trailer_view::View>>,
+    /// The page as it was when a trailer was picked: what the player sits on.
+    behind: trailer_view::Behind,
     sfx: sfx::Cues,
     pad_cur: Option<i64>,   // the gamepad cursor's card
     lib_zoom: std::collections::HashMap<i64, (f32, egui::Rect)>,   // Library hover/gamepad zoom: 0..1 grow animation and the card's rectangle relative to the grid area
@@ -1614,7 +1659,7 @@ impl Own {
                 if let Some(&(r8, g8, b8)) = self.core.games.get(idx).and_then(|g| self.outlines.get(&g.appid)) {
                     let cmin = rect.min + egui::vec2(lay.x_off as f32 + c as f32 * (cw as f32 + GAP as f32), row.y + ROW_TOP - y);
                     let card = egui::Rect::from_min_size(cmin, egui::vec2(cw as f32, grid_core::card_h(cw) as f32));
-                    painter.rect_stroke(card, 4, egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside);   // `outline: 3px solid var(--outline-color)`
+                    painter.rect_stroke(card, card_radius(), egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside);   // `outline: 3px solid var(--outline-color)`
                 }
                 if let (Some(cfg), Some(g)) = (self.badge_cfg.clone(), self.core.games.get(idx)) {
                     let cmin = rect.min + egui::vec2(lay.x_off as f32 + c as f32 * (cw as f32 + GAP as f32), row.y + ROW_TOP - y);
@@ -1665,10 +1710,12 @@ impl Own {
             self.lib_zoom_tex.retain(|a, _| live.iter().any(|l| l.0 == *a));
             for (a, t, rel) in live {
                 {   // painted again every frame (the cover may still be sharpening): the whole card is rendered on its own, not cut from the grid's picture, which has only what is on screen, so a card cut off at the grid's edge grows whole too
-                    let (w, h) = (rel.width().round() as usize, rel.height().round() as usize);
+                    let outlined = self.outlines.contains_key(&a);
+                    let spill = if outlined { 0 } else { OUTLINE_W as usize };
+                    let (w, h) = (rel.width().round() as usize + 2 * spill, rel.height().round() as usize + 2 * spill);
                     let mut buf = vec![BG; w * h];
                     let img = match self.core.index_of(a).map(|i| self.core.cover(i)) { Some(Cover::Sharp(p)) | Some(Cover::Blurry(p)) => Some(p), _ => None };
-                    paint_op(&mut buf, 0, w, &Op { x: 0, y: 0, w: w as i64, h: h as i64, img });
+                    paint_card(&mut buf, 0, w, &(Op { x: 0, y: 0, w: w as i64, h: h as i64, img }, spilled_radius(spill as i32) as u8));
                     let px: Vec<egui::Color32> = buf.iter().map(|&p| if p >> 24 != 0 { egui::Color32::TRANSPARENT } else { egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8) }).collect();
                     let img = egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels: px };
                     let tex = ui.ctx().load_texture(format!("lib-zoom-{a}"), img, egui::TextureOptions::LINEAR);
@@ -1679,13 +1726,14 @@ impl Own {
                     let card = rel.translate(rect.min.to_vec2());
                     let big = egui::Rect::from_center_size(card.center(), card.size() * k);
                     let zp = ui.painter().with_clip_rect(rect.expand2(egui::vec2(12.0, 0.0)));
-                    zp.image(tex.id(), big, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    let cover = if self.outlines.contains_key(&a) { big } else { big.expand(OUTLINE_W as f32 * k) };
+                    zp.image(tex.id(), cover, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                     // a card with no cover shows its name, drawn over the grid; the grown card is opaque and covers that one, so it carries the name itself
                     if let Some(i) = self.core.index_of(a).filter(|i| !self.core.has_image(*i)) {
                         let g = zp.layout(self.core.games[i].name.clone(), egui::FontId::proportional(13.0 * k), egui::Color32::from_rgb(0x8a, 0x93, 0xa3), ((card.width() - 16.0) * k).max(20.0));
                         zp.galley(big.center() - g.size() / 2.0, g, egui::Color32::WHITE);
                     }
-                    if let Some(&(r8, g8, b8)) = self.outlines.get(&a) { zp.rect_stroke(big, (4.0 * k) as u8, egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside); }
+                    if let Some(&(r8, g8, b8)) = self.outlines.get(&a) { zp.rect_stroke(big, (card_radius() as f32 * k) as u8, egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside); }
                     if let (Some(cfg), Some(g)) = (self.badge_cfg.clone(), self.core.index_of(a).and_then(|i| self.core.games.get(i))) { let installed = g.installed; self.paint_badges(ui, &zp, big, &cfg, a, installed); }
                     // the edit pencil was drawn with the plain card, under this grown copy: put it on the grown card's corner, on top
                     if let (Some(corner), Some(p), true) = (self.edit_corner.clone(), zoom_ptr, hov.map_or(false, |h| h.0 == a)) {
@@ -1733,8 +1781,8 @@ impl Own {
                         match dice_alpha(t0.elapsed().as_secs_f32()) {
                             Some(a) => {
                                 let col = |k: f32| egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (a * k * 255.0) as u8);
-                                painter.rect_stroke(card, 4, egui::Stroke::new(6.0_f32, col(0.5)), egui::StrokeKind::Outside);   // box-shadow: 0 0 0 6px, 50%
-                                painter.rect_stroke(card, 4, egui::Stroke::new(3.0_f32, col(1.0)), egui::StrokeKind::Outside);   // outline: 3px
+                                painter.rect_stroke(card, card_radius(), egui::Stroke::new(6.0_f32, col(0.5)), egui::StrokeKind::Outside);   // box-shadow: 0 0 0 6px, 50%
+                                painter.rect_stroke(card, card_radius(), egui::Stroke::new(3.0_f32, col(1.0)), egui::StrokeKind::Outside);   // outline: 3px
                                 ui.ctx().request_repaint_after(Duration::from_millis(16));
                             }
                             None => self.dice = None,
@@ -1752,6 +1800,9 @@ impl Own {
     /// A shape whose covers were never prepared is built in the background first and switched to when ready (`shape_tick`); true then.
     fn apply_orientation(&mut self, o: &str) -> bool {
         let (horiz, fill) = (o == "horizontal", grid_core::HORIZONTAL_FILL.load(std::sync::atomic::Ordering::Relaxed));
+        pd_filter::net::log(&format!("library view: {o} asked for ({} covers on screen, ready {})", if grid_core::is_horizontal() { "horizontal" } else { "vertical" }, grid_core::packs_ready(&self.root, horiz, fill)));
+        // asked again while its covers are being prepared: the build under way is the one to wait for
+        if self.shape_job.as_ref().is_some_and(|(_, to)| to == o) { return true; }
         self.shape_job = None;
         if horiz != grid_core::is_horizontal() && !grid_core::packs_ready(&self.root, horiz, fill) {
             self.shape_job = Some((grid_core::prepare_packs_async(&self.root, horiz, fill, grid_core::bucket(self.lay.cw)), o.to_string()));
@@ -1774,6 +1825,8 @@ impl Own {
     fn shape_tick(&mut self) {
         if !self.shape_job.as_ref().map_or(false, |(done, _)| done.load(std::sync::atomic::Ordering::Relaxed)) { return; }
         if let Some((_, o)) = self.shape_job.take() {
+            let (horiz, fill) = (o == "horizontal", grid_core::HORIZONTAL_FILL.load(std::sync::atomic::Ordering::Relaxed));
+            if !grid_core::packs_ready(&self.root, horiz, fill) { pd_filter::net::log(&format!("covers: preparing them for the {o} view did not finish")); }
             self.show_orientation(&o);
             if let Some(h) = self.home.as_mut() { h.dirty = true; }
             if let Some(w) = &self.window { w.request_redraw(); }
@@ -2363,10 +2416,13 @@ impl Own {
             ui.horizontal_wrapped(|ui| {
                 label(ui, "Display");
                 let horiz = grid_core::is_horizontal();
-                if ui_kit::view_button(ui, "\u{25AE} Vertical", !horiz && !self.list_mode, true, r).clicked() && (horiz || self.list_mode) { self.view_changes.push(("artwork_orientation", serde_json::json!("vertical"))); }
-                if ui_kit::view_button(ui, "\u{25AC} Horizontal", horiz && !self.list_mode, true, r).clicked() && (!horiz || self.list_mode) { self.view_changes.push(("artwork_orientation", serde_json::json!("horizontal"))); }
-                if ui_kit::view_button(ui, "\u{2630} List", self.list_mode, true, r).clicked() && !self.list_mode { self.view_changes.push(("artwork_orientation", serde_json::json!("list"))); }
+                // while another view is being prepared, a press on the one on screen stays with it
+                let waiting = self.shape_job.is_some();
+                if ui_kit::view_button(ui, "\u{25AE} Vertical", !horiz && !self.list_mode, true, r).clicked() && (horiz || self.list_mode || waiting) { self.view_changes.push(("artwork_orientation", serde_json::json!("vertical"))); }
+                if ui_kit::view_button(ui, "\u{25AC} Horizontal", horiz && !self.list_mode, true, r).clicked() && (!horiz || self.list_mode || waiting) { self.view_changes.push(("artwork_orientation", serde_json::json!("horizontal"))); }
+                if ui_kit::view_button(ui, "\u{2630} List", self.list_mode, true, r).clicked() && (!self.list_mode || waiting) { self.view_changes.push(("artwork_orientation", serde_json::json!("list"))); }
             });
+            if let Some((_, to)) = &self.shape_job { ui.horizontal(|ui| { ui.spinner(); ui.label(ui_kit::muted(format!("Preparing the covers for the {to} view\u{2026}"), 0.8 * r)); }); }
             ui.add_space(0.5 * r);
             let full_w = edge.get() - ui.cursor().min.x;
             ui.add_enabled_ui(!auto, |ui| { ui_kit::slider(ui, &mut cw, 120.0, 400.0, 10.0, full_w, accent); });
@@ -2956,6 +3012,7 @@ impl Own {
                         let shelves_changed = updates.iter().any(|(k, _)| k == "shelves");
                         let fill = updates.iter().find(|(k, _)| k == "horizontal_fill").and_then(|(_, v)| v.as_bool());
                         for (k, v) in updates { hs.data.save_pref(&k, v); }
+                        set_card_radius(hs.data.state_json());
                         if let Some(fill) = fill {
                             self.fill_wanted = fill;
                             if grid_core::is_horizontal() && fill != grid_core::HORIZONTAL_FILL.load(std::sync::atomic::Ordering::Relaxed) { hs.toast("Preparing the covers. They change when it is done."); }
@@ -3652,9 +3709,9 @@ impl Own {
         clicked
     }
 
-    fn ask_trailers(appid: i64) -> TrailerList {
+    fn ask_trailers(store: pd_filter::trailers::Store) -> TrailerList {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || { let _ = tx.send(pd_filter::trailers::list(&pd_filter::net::UreqHttp::new(), appid)); });
+        std::thread::spawn(move || { let _ = tx.send(pd_filter::trailers::list_from(&pd_filter::net::UreqHttp::new(), &store)); });
         TrailerList::Asking(rx)
     }
 
@@ -3673,7 +3730,7 @@ impl Own {
         match list {
             TrailerList::Asking(_) => note(ui, "Loading\u{2026}"),
             TrailerList::Failed(e) => note(ui, e),
-            TrailerList::Got(t) if t.is_empty() => note(ui, "Steam lists no trailers for this game."),
+            TrailerList::Got(t) if t.is_empty() => note(ui, "No trailers found for this game."),
             TrailerList::Got(t) => {
                 egui::ScrollArea::vertical().id_salt("trailer_rows").max_height(20.0 * r).show(ui, |ui| {
                     for (n, trailer) in t.iter().enumerate() {
@@ -3781,12 +3838,16 @@ impl Own {
         }
         if let Some((appid, pos)) = hs.menu {
             if let Some(g) = hs.data.info(appid).cloned() {
-                let caps = hs.data.game_ref(appid).and_then(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).map(|s| s.caps())).unwrap_or_default();
+                let gr = hs.data.game_ref(appid);
+                let caps = gr.as_ref().and_then(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).map(|s| s.caps())).unwrap_or_default();
+                // Epic's page can differ from the stored slug (`store_pages::epic_slug`)
+                let page = gr.as_ref().and_then(|gr| hs.sources.store_page(gr));
+                let slug = match &page { Some(p) if g.platform == "epic_games" => p.url().strip_prefix("https://store.epicgames.com/p/").unwrap_or(""), _ => gr.as_ref().map_or("", |gr| &gr.slug) };
+                let trailer_store = pd_filter::trailers::Store::of(&g.platform, appid, slug).filter(|_| appid > 0 || g.platform != "steam");
                 let r = ui_kit::rem(ui.ctx());
                 let accent = hs.accent;
                 let (mut chosen, mut comp, mut film): (Option<String>, Option<egui::Rect>, Option<egui::Rect>) = (None, None, None);
                 let mut want: Option<Sub> = None;
-                let steam = g.platform == "steam" && appid > 0;
                 // a list stays open while the pointer is on it
                 let over_sub = hs.pointer.zip(hs.sub_rect).map_or(false, |(p, rr)| rr.contains(p));
                 let resp = egui::Area::new(egui::Id::new("card_menu")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ui.ctx(), |ui| {
@@ -3798,13 +3859,13 @@ impl Own {
                         if first.clicked() { chosen = Some("launch".into()); }
                         // opened with the pad: nothing has the focus yet, and the first Down would Tab to something behind the menu; start on the first row
                         if ui.memory(|m| m.focused().is_none()) { first.request_focus(); }
-                        let rr = ui_kit::menu_row(ui, "\u{2197}", "Open Store Page", ui_kit::TEXT(), false, r); main_ids.push(rr.id);
-                        if rr.clicked() { chosen = Some("store".into()); }
+                        // not for an emulated game or one added by hand
+                        if page.is_some() { let rr = ui_kit::menu_row(ui, "\u{2197}", "Open Store Page", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("store".into()); } }
                         if caps.achievements_page { let rr = ui_kit::menu_row(ui, "\u{2605}", "Achievements", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("achievements".into()); } }
                         if caps.community_page { let rr = ui_kit::menu_row(ui, "\u{2709}", "Community Hub", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("community_hub".into()); } }
                         let c = ui_kit::menu_row(ui, "\u{2714}", "Completion Status", ui_kit::TEXT(), true, r);
                         comp = Some(c.rect); main_ids.push(c.id);
-                        let t = steam.then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
+                        let t = trailer_store.is_some().then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
                         if let Some(t) = &t { film = Some(t.rect); main_ids.push(t.id); }
                         let rr = ui_kit::menu_row(ui, "\u{270E}", "Edit Game", ui_kit::TEXT(), false, r); main_ids.push(rr.id);
                         if rr.clicked() { chosen = Some("edit".into()); }
@@ -3840,7 +3901,7 @@ impl Own {
                                     if row.clicked() { chosen = Some(format!("status:{st}")); }
                                     inside |= ui.memory(|m| m.focused()) == Some(row.id);
                                 },
-                                Sub::Trailers => inside = Self::trailer_rows(ui, hs.trailers.entry(appid).or_insert_with(|| Self::ask_trailers(appid)), &mut chosen, accent, r),
+                                Sub::Trailers => if let Some(store) = &trailer_store { inside = Self::trailer_rows(ui, hs.trailers.entry(appid).or_insert_with(|| Self::ask_trailers(store.clone())), &mut chosen, accent, r) },
                             }
                             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("card_sub_focus"), inside));
                         });
@@ -3889,46 +3950,10 @@ impl Own {
         let navs: Vec<(Nav, bool)> = { let mut q = self.pad_queue.lock().unwrap(); q.drain(..).collect() };
         let navs = if gamepad::enabled() { navs } else { Vec::new() };   // Settings > Gamepad > off: the pad does nothing here
         let navs = if gamepad::testing() { if !navs.is_empty() { eprintln!("gamepad: {} press(es) ignored (Controller test is on)", navs.len()); } Vec::new() } else { navs };   // Settings > Gamepad > TEST BUTTONS: nothing reaches Zest
-        if !self.pad_free() || std::env::var_os("ZEST_PAD_ANY").is_some() { let waiting = { static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new(); let wait: u64 = std::env::var("ZEST_PAD_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0); START.get_or_init(Instant::now).elapsed().as_millis() < wait as u128 };   // test hook: hold the keys until a dialog has loaded
-        let keys = if waiting { String::new() } else { let mut g = SHOT_PAD.lock().unwrap(); let mut it = g.chars(); let first: String = it.next().into_iter().collect(); *g = it.collect(); first }; if !keys.is_empty() { if let Ok(mut q) = self.pad_queue.lock() { for c in keys.chars() { let n = match c { 'u' => Nav::Up, 'd' => Nav::Down, 'l' => Nav::Left, 'r' => Nav::Right, 'a' => Nav::Confirm, 'b' => Nav::Back, 'm' => Nav::Select, _ => continue }; q.push_back((n, true)); q.push_back((n, false)); } } } }
+        self.test_pad();
         if !window.has_focus() && self.shot.is_none() { return out; }
         { let (open, typing) = (self.sound_open(), self.typing()); self.sfx.pad(&navs, open, typing, self.pad_show || self.ctx.memory(|m| m.focused()).is_some()); }
-        // test hook (--script): one mouse or keyboard action every fourth frame, after the wait
-        if self.shot_size.is_some() {
-            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-            static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let wait: u64 = std::env::var("ZEST_PAD_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            if T0.get_or_init(Instant::now).elapsed().as_millis() >= wait as u128 && TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 4 == 0 {
-                let act = { let mut q = SHOT_SCRIPT.lock().unwrap(); if q.is_empty() { None } else { Some(q.remove(0)) } };
-                if let Some(act) = act {
-                    let (verb, rest) = act.split_once(' ').map_or((act.as_str(), ""), |(v, r)| (v, r.trim()));
-                    match verb {
-                        "click" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
-                            let pos = egui::pos2(x, y);
-                            self.pad_show = false; self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("zest_pad_show"), false));
-                            // press now, release on the next action: a click's two halves land in different frames, as with a real mouse (a press and release in one frame also clears the focus a list that opens on it asks for)
-                            raw.events.push(egui::Event::PointerMoved(pos));
-                            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-                            SHOT_SCRIPT.lock().unwrap().insert(0, format!("release {x},{y}"));
-                        },
-                        "release" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
-                            raw.events.push(egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
-                        },
-                        // a drag: `press x,y` (no automatic release), `move x,y` as often as needed, then `release x,y`
-                        "press" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
-                            let pos = egui::pos2(x, y);
-                            raw.events.push(egui::Event::PointerMoved(pos));
-                            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-                        },
-                        "move" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) { raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y))); },
-                        "type" => raw.events.push(egui::Event::Text(rest.to_string())),
-                        "key" => if let Some(k) = egui::Key::from_name(rest) { for pressed in [true, false] { raw.events.push(egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers: Default::default() }); } },
-                        _ => {}
-                    }
-                    if std::env::var_os("ZEST_PAD_DEBUG").is_some() { eprintln!("script: {act}"); }
-                }
-            }
-        }
+        self.test_script(raw);
         // right stick: scroll (PlayDate's input.js: 20 px per frame at full deflection, ramping up after a second held)
         {
             let now = Instant::now();
@@ -4787,7 +4812,7 @@ impl Own {
                         if let Some((c0, c1)) = b.clip { clip = clip.intersect(egui::Rect::from_min_max(egui::pos2(c0 as f32, clip.min.y), egui::pos2(c1 as f32, clip.max.y))); }
                     }
                 } }
-                let outlined = self.pad_cur.map_or(false, |a| if on_pick { hs.data.pick_outlines.contains_key(&a) } else { hs.data.home_outlines.contains_key(&a) }); let rad = if on_pick { 0.625 * ui_kit::rem(ui.ctx()) } else { 8.0 }; self.pad_ring_card(ui.ctx(), r, clip, if outlined { Some(rad) } else { None }); }
+                let outlined = self.pad_cur.map_or(false, |a| if on_pick { hs.data.pick_outlines.contains_key(&a) } else { hs.data.home_outlines.contains_key(&a) }); let rad = card_radius() as f32; self.pad_ring_card(ui.ctx(), r, clip, if outlined || !on_pick { Some(rad) } else { None }); }
             if on_pick { pick_page::show(ui, &mut hs.pick, &mut hs.data, &theme, &hs.hover, &hs.covers.missing); } else if !hold { clicked = Self::home_overlay(ui, &hs, &boxes, h as i32, &theme); }
             {
                 let painter = ui.painter().clone();
@@ -4796,7 +4821,7 @@ impl Own {
                 let clips: std::collections::HashMap<i64, egui::Rect> = slid.iter().flatten().filter(|b| b.clip.is_some()).flat_map(|b| { let (c0, c1) = b.clip.unwrap(); b.cards.iter().map(move |c| (c.appid, egui::Rect::from_min_max(egui::pos2(c0 as f32, 0.0), egui::pos2(c1 as f32, 100000.0)))) }).collect();
                 let spots: Vec<(i64, egui::Rect)> = if on_pick { hs.pick.rects.clone() } else if hold { Vec::new() } else { slid.iter().flatten().flat_map(|b| b.cards.iter()).map(|c| (c.appid, egui::Rect::from_min_size(egui::pos2(c.x as f32, c.y as f32), egui::vec2(c.w as f32, c.h as f32)))).collect() };
                 let page = if on_pick { "pick6" } else { "home" };
-                if !on_pick { for (a, rc) in &spots { if let Some(&(r8, g8, b8)) = hs.data.home_outlines.get(a) { clips.get(a).map_or(painter.clone(), |c| painter.with_clip_rect(*c)).rect_stroke(egui::Rect::from_center_size(rc.center(), rc.size() * { let g = hs.hover.get(a).copied().unwrap_or(0.0); 0.95 + 0.05 * (g * (2.0 - g)) }), 8, egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside); } } }
+                if !on_pick { for (a, rc) in &spots { if let Some(&(r8, g8, b8)) = hs.data.home_outlines.get(a) { clips.get(a).map_or(painter.clone(), |c| painter.with_clip_rect(*c)).rect_stroke(egui::Rect::from_center_size(rc.center(), rc.size() * { let g = hs.hover.get(a).copied().unwrap_or(0.0); 0.95 + 0.05 * (g * (2.0 - g)) }), card_radius(), egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside); } } }
                 if hs.tip_pin.is_none() { self.tip_target = None; }
                 if let (Some(id), true) = (hs.tip_pin, self.tip_fields.is_some()) { if let Some((a, r)) = spots.iter().find(|(a, _)| *a == id) { self.tip_target = Some((*a, *r)); } }
                 else if let (Some(_), true, Some((a, r))) = (self.tip_fields.as_ref(), self.pad_show && self.pad_nav.is_none() && !self.menu_open && self.pad_free(), self.pad_cur.and_then(|a| spots.iter().find(|(s, _)| *s == a).copied())) { self.tip_target = Some((a, r)); }
@@ -4863,11 +4888,12 @@ impl Own {
                 if sliding { self.ctx.request_repaint(); }
                 let drawn = if sliding { Some(home::slide_boxes(&boxes, &hs.data, &hs.shelf_pos)) } else { None };
                 home::prefetch_neighbours(&boxes, &hs.data, &hs.shelf_pos, &mut hs.covers);   // before the visible ones: the decode queue is last in, first out
-                home::paint_cards(buffer, bg, w, drawn.as_deref().unwrap_or(&boxes), &mut hs.covers, settled, &hs.hover);
+                home::paint_cards(buffer, bg, w, drawn.as_deref().unwrap_or(&boxes), &mut hs.covers, settled, &hs.hover, &hs.data.home_outlines);
             }
             let mut bref = BufferMutRef::new(bytemuck::cast_slice_mut(buffer), w, h);
             self.renderer.render(&mut bref, &prims, &out.textures_delta, ppp);
             intro::over(&mut self.intro, &window, buffer, w, h);
+            if hs.play_trailer.is_some() { self.behind.see(buffer, w, h); window.request_redraw(); }
             if let Some((path, n)) = &mut self.shot {
                 if settled && hs.covers.pending() == 0 && !covers_changed && hs.live_rx.is_none() && self.pag.as_ref().map_or(true, |p| p.settled()) && self.miam.as_ref().map_or(true, |m| m.settled()) && self.blaeo.as_ref().map_or(true, |b| b.settled()) { *n += 1; }
                 if *n >= 8 + 2 * SHOT_PAD_N.load(std::sync::atomic::Ordering::Relaxed) as u32 && SHOT_PAD.lock().unwrap().is_empty() && SHOT_SCRIPT.lock().unwrap().is_empty() && !hs.trailers.values().any(|t| matches!(t, TrailerList::Asking(_))) {
@@ -4987,51 +5013,111 @@ impl Own {
         self.next_wake = Some(began + intro::FRAME);
     }
 
-    /// A frame of a trailer. Space or a click pauses, the arrows skip 10 seconds, M mutes, Esc closes; on a controller A pauses, B closes,
-    /// left and right (or the bumpers) skip, and Select mutes.
+    /// Test hook (--pad): hands the next controller key to the queue.
+    fn test_pad(&mut self) { self.test_pad_on(false) }
+    fn test_pad_on(&mut self, on_trailer: bool) {
+        use gamepad::Nav;
+        if !self.pad_free() || on_trailer || std::env::var_os("ZEST_PAD_ANY").is_some() { let waiting = { static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new(); let wait: u64 = std::env::var("ZEST_PAD_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0); START.get_or_init(Instant::now).elapsed().as_millis() < wait as u128 };   // test hook: hold the keys until a dialog has loaded
+        let keys = if waiting { String::new() } else { let mut g = SHOT_PAD.lock().unwrap(); let mut it = g.chars(); let first: String = it.next().into_iter().collect(); *g = it.collect(); first }; if !keys.is_empty() { if let Ok(mut q) = self.pad_queue.lock() { for c in keys.chars() { let n = match c { 'u' => Nav::Up, 'd' => Nav::Down, 'l' => Nav::Left, 'r' => Nav::Right, 'a' => Nav::Confirm, 'b' => Nav::Back, 'm' => Nav::Select, 'x' => Nav::Menu, _ => continue }; q.push_back((n, true)); q.push_back((n, false)); } } } }
+    }
+
+    /// Test hook (--script): puts the next scripted action into this frame's input.
+    fn test_script(&mut self, raw: &mut egui::RawInput) {
+        // test hook (--script): one mouse or keyboard action every fourth frame, after the wait
+        if self.shot_size.is_some() {
+            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let wait: u64 = std::env::var("ZEST_PAD_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if T0.get_or_init(Instant::now).elapsed().as_millis() >= wait as u128 && TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 4 == 0 {
+                let act = { let mut q = SHOT_SCRIPT.lock().unwrap(); if q.is_empty() { None } else { Some(q.remove(0)) } };
+                if let Some(act) = act {
+                    let (verb, rest) = act.split_once(' ').map_or((act.as_str(), ""), |(v, r)| (v, r.trim()));
+                    match verb {
+                        "click" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
+                            let pos = egui::pos2(x, y);
+                            self.pad_show = false; self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("zest_pad_show"), false));
+                            // press now, release on the next action: a click's two halves land in different frames, as with a real mouse (a press and release in one frame also clears the focus a list that opens on it asks for)
+                            raw.events.push(egui::Event::PointerMoved(pos));
+                            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                            SHOT_SCRIPT.lock().unwrap().insert(0, format!("release {x},{y}"));
+                        },
+                        "rclick" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
+                            let pos = egui::pos2(x, y);
+                            raw.events.push(egui::Event::PointerMoved(pos));
+                            for pressed in [true, false] { raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() }); }
+                        },
+                        "release" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
+                            raw.events.push(egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                        },
+                        // a drag: `press x,y` (no automatic release), `move x,y` as often as needed, then `release x,y`
+                        "press" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) {
+                            let pos = egui::pos2(x, y);
+                            raw.events.push(egui::Event::PointerMoved(pos));
+                            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                        },
+                        "move" => if let Some((x, y)) = rest.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))) { raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y))); },
+                        "type" => raw.events.push(egui::Event::Text(rest.to_string())),
+                        "key" => if let Some(k) = egui::Key::from_name(rest) { for pressed in [true, false] { raw.events.push(egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers: Default::default() }); } },
+                        _ => {}
+                    }
+                    if std::env::var_os("ZEST_PAD_DEBUG").is_some() { eprintln!("script: {act}"); }
+                }
+            }
+        }
+    }
+
+    /// A frame of a trailer. Space or a click on the picture pauses, left and right skip 5 seconds, up and down change the volume, M mutes,
+    /// F makes the player fill the window, Esc leaves that or closes. On a controller: A pauses, B as Esc, left and right (or the bumpers)
+    /// skip, up and down change the volume, X or Y expands, Select mutes.
     fn trailer_frame(&mut self, window: &Window, w: usize, h: usize) {
         use gamepad::Nav;
         use trailer_view::Do;
-        let began = Instant::now();
         let Some(mut view) = self.trailer.take() else { return };
         let mut raw = if self.shot_size.is_some() { egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))), ..Default::default() } }
             else { self.egui_winit.as_mut().unwrap().take_egui_input(window) };
+        if self.shot_size.is_some() { self.test_pad_on(true); self.test_script(&mut raw); }
         let mut acts: Vec<Do> = Vec::new();
         let navs: Vec<(Nav, bool)> = self.pad_queue.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
-        if gamepad::enabled() && window.has_focus() {
+        if gamepad::enabled() && (window.has_focus() || self.shot_size.is_some()) {
             for (nav, _) in navs.into_iter().filter(|n| n.1) {
+                self.pad_show = true;
                 match nav {
                     Nav::Confirm | Nav::Start => acts.push(Do::Pause),
-                    Nav::Back => acts.push(Do::Close),
+                    Nav::Back => acts.push(Do::Leave),
                     Nav::Left | Nav::PagePrev => acts.push(Do::Back),
                     Nav::Right | Nav::PageNext => acts.push(Do::Forward),
+                    Nav::Up => acts.push(Do::Louder),
+                    Nav::Down => acts.push(Do::Quieter),
+                    Nav::Menu | Nav::Edit => acts.push(Do::Wide),
                     Nav::Select => acts.push(Do::Mute),
                     _ => view.stir(),
                 }
             }
         }
         if raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::Key { .. })) { view.stir(); }
+        if raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. })) { self.pad_show = false; self.pad_nav = None; self.pad_bar = None; }
+        let pad = self.pad_show;
         if view.update((w, h)) { acts.push(Do::Close); }
         let accent = egui::Color32::from_rgb(self.theme.accent.0, self.theme.accent.1, self.theme.accent.2);
         let ctx = self.ctx.clone();
         raw.focused = true;
+        let mut video = egui::Rect::NOTHING;
         let out = ctx.run_ui(raw, |ui| {
-            // taken before the bar's buttons see them, so a key never does two things
-            ui.input_mut(|i| for (key, what) in [(egui::Key::Escape, Do::Close), (egui::Key::Space, Do::Pause), (egui::Key::ArrowLeft, Do::Back), (egui::Key::ArrowRight, Do::Forward), (egui::Key::M, Do::Mute)] {
+            // taken before the buttons see them, so a key never does two things
+            use egui::Key;
+            ui.input_mut(|i| for (key, what) in [(Key::Escape, Do::Leave), (Key::Space, Do::Pause), (Key::ArrowLeft, Do::Back), (Key::ArrowRight, Do::Forward), (Key::ArrowUp, Do::Louder), (Key::ArrowDown, Do::Quieter), (Key::M, Do::Mute), (Key::F, Do::Wide)] {
                 if i.consume_key(egui::Modifiers::NONE, key) { acts.push(what); }
             });
-            if let Some(what) = view.bar(ui, accent) { acts.push(what); }
-            let on_picture = ui.input(|i| i.pointer.primary_clicked()) && ui.ctx().input(|i| i.pointer.interact_pos()).map_or(false, |p| ui.ctx().layer_id_at(p).map_or(true, |l| l.order == egui::Order::Background));
-            if on_picture { acts.push(Do::Pause); }
+            video = view.ui(ui, accent, pad, &mut acts);
         });
         if let Some(st) = self.egui_winit.as_mut() { st.handle_platform_output(window, out.platform_output); }
         let mut close = false;
         for a in acts { close |= view.act(a, (w, h)); }
         let ppp = out.pixels_per_point;
-        let bar = view.bar_shown();
-        let prims = if bar { ctx.tessellate(out.shapes, ppp) } else { Vec::new() };
-        // macOS stretches a smaller picture itself (patches/softbuffer-macos-display.patch): used whenever nothing is drawn over it
-        let (pw, ph) = match view.picture_size() { Some(s) if cfg!(target_os = "macos") && !bar && self.shot_size.is_none() => s, _ => (w, h) };
+        let drawn = !view.wide() || view.bar_shown();
+        let prims = if drawn { ctx.tessellate(out.shapes, ppp) } else { Vec::new() };
+        // macOS stretches a smaller picture itself (patches/softbuffer-macos-display.patch): used whenever the picture is all there is
+        let (pw, ph) = match view.picture_size() { Some(s) if cfg!(target_os = "macos") && !drawn && self.shot_size.is_none() => s, _ => (w, h) };
         let mut local: Vec<u32> = Vec::new();
         let mut surf = None;
         if self.shot_size.is_some() { local = vec![0u32; pw * ph]; } else {
@@ -5040,27 +5126,29 @@ impl Own {
             surf = Some(surface.buffer_mut().unwrap());
         }
         let buffer: &mut [u32] = match surf.as_mut() { Some(b) => &mut b[..], None => &mut local[..] };
-        view.paint(buffer, pw, ph);
+        view.paint(buffer, pw, ph, [video.min.x * ppp, video.min.y * ppp, video.width() * ppp, video.height() * ppp]);
         let mut bref = BufferMutRef::new(bytemuck::cast_slice_mut(buffer), pw, ph);
         self.renderer.render(&mut bref, &prims, &out.textures_delta, ppp);
-        // test hook: a screenshot of a trailer waits for it to be two seconds in
-        if let Some((path, _)) = self.shot.as_ref().filter(|_| view.picture_size().is_some() && view.position() > 2.0) {
+        // test hook: a screenshot of a trailer waits for it to be two seconds in (or paused) with the script done
+        let script_done = SHOT_PAD.lock().unwrap().is_empty() && SHOT_SCRIPT.lock().unwrap().is_empty();
+        if let Some((path, _)) = self.shot.as_ref().filter(|_| script_done && view.picture_size().is_some() && (view.position() > 2.0 || view.paused())) {
             let rgb: Vec<u8> = buffer.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
             image::RgbImage::from_raw(pw as u32, ph as u32, rgb).unwrap().save(path).unwrap();
-            println!("screenshot {}x{} -> {}", pw, ph, path.display());
+            println!("{}\nscreenshot {}x{} -> {}", view.describe(), pw, ph, path.display());
             std::process::exit(0);
         }
         if let Some(b) = surf { b.present().ok(); }
         if close {
+            let (volume, wide) = view.prefs();
             self.layer.valid = false;
-            if let Some(hs) = self.home.as_mut() { hs.dirty = true; }
+            if let Some(hs) = self.home.as_mut() { hs.data.save_pref("trailer_volume", volume.into()); hs.data.save_pref("trailer_wide", wide.into()); hs.dirty = true; }
             if let Ok(mut q) = self.pad_queue.lock() { q.clear(); }
             self.next_wake = None;
             window.request_redraw();
         } else {
+            self.next_wake = Some(Instant::now() + view.until_next());
             self.trailer = Some(view);
             self.keep_drawing = false;
-            self.next_wake = Some(began + Duration::from_micros(16_667));
         }
     }
 
@@ -5081,9 +5169,15 @@ impl Own {
             self.intro = Some(intro::Run::new(&self.root, choice, sound && self.shot_size.is_none()));
         }
         if self.intro.as_ref().map_or(false, |i| i.playing()) { self.intro_frame(&window, w, h); return; }
-        if let Some(ask) = self.home.as_mut().and_then(|h| h.play_trailer.take()) {
-            if let Ok(mut q) = self.pad_queue.lock() { q.clear(); }   // the press that asked for it must not pause it
-            self.trailer = Some(Box::new(trailer_view::View::new(self.root.clone(), ask, self.shot_size.is_none())));
+        if self.behind.ready() {
+            if let Some((ask, state)) = self.home.as_mut().and_then(|h| h.play_trailer.take().map(|a| (a, h.data.state_json()))) {
+                let volume = state.get("trailer_volume").and_then(|v| v.as_u64()).unwrap_or(100).min(100) as u32;
+                let wide = state.get("trailer_wide").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Ok(mut q) = self.pad_queue.lock() { q.clear(); }   // the press that asked for it must not pause it
+                let mut view = trailer_view::View::new(self.root.clone(), ask, self.shot_size.is_none(), volume, wide);
+                view.set_behind(self.behind.take());
+                self.trailer = Some(Box::new(view));
+            }
         }
         if self.trailer.is_some() { self.trailer_frame(&window, w, h); return; }
         if std::mem::take(&mut self.want_fullscreen) { window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(winit::window::Fullscreen::Borderless(None)) }); }
@@ -5300,7 +5394,7 @@ impl Own {
                         let card = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, grid_core::card_h(self.core.card_w) as f32));
                         // the hovered / cursor card grows (see the zoom above): the ring goes round the grown card
                         let k = self.lib_zoom.get(&a).map_or(1.0, |(t, _)| 1.0 + 0.05 * (t * (2.0 - t)));
-                        self.pad_ring_card(ui.ctx(), egui::Rect::from_center_size(card.center(), card.size() * k), rect, if self.outlines.contains_key(&a) { Some(4.0 * k) } else { None });
+                        self.pad_ring_card(ui.ctx(), egui::Rect::from_center_size(card.center(), card.size() * k), rect, Some(card_radius() as f32 * k));
                     }
                 }
             }
@@ -5456,6 +5550,8 @@ impl Own {
         self.last_y = y;
         let lay = self.lay;
         self.core.update_view(y, gh as f32, dir);
+        if !Arc::ptr_eq(&self.layer.outlined, &self.outlines) { self.layer.outlined = self.outlines.clone(); self.layer.valid = false; }
+        if self.layer.radius != card_radius() { self.layer.radius = card_radius(); self.layer.valid = false; }
         self.layer.update(&mut self.core, gw, gh, y as i64, lay, &changed);
         let t_grid = t1.elapsed().as_secs_f32() * 1000.0;
         {
@@ -5558,6 +5654,7 @@ impl Own {
             }
         }
         let t_over = t3.elapsed().as_secs_f32() * 1000.0;
+        if self.home.as_ref().map_or(false, |h| h.play_trailer.is_some()) { if let Some(b) = surf.as_deref() { self.behind.see(b, w, h); } else { self.behind.see(&local, w, h); } window.request_redraw(); }
         let t4 = Instant::now();
         let stale = self.shot.is_none() && self.auto.is_none() && !WINDOW_SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) && reveal_window(&window);
         if let Some(b) = surf.take() { if !stale { b.present().ok(); finish_reveal(&window); } }
@@ -5813,8 +5910,20 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         // used from the start only when its covers are already built; otherwise `fill_tick` builds them in the background and switches then
         grid_core::HORIZONTAL_FILL.store(fill_wanted && grid_core::packs_ready(&root, true, true), std::sync::atomic::Ordering::Relaxed);
     }
+    // the saved view's covers were never finished (Zest was closed while preparing them, say) but the other shape's are there: start with
+    // those and prepare the saved one beside the window, instead of keeping the window from opening until it is done
+    let mut shape_waiting = None;
+    if let Some(o) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v.get("artwork_orientation").and_then(|o| o.as_str()).map(String::from)).filter(|o| o == "vertical" || o == "horizontal") {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (horiz, fill) = (o == "horizontal", grid_core::HORIZONTAL_FILL.load(Relaxed));
+        if !grid_core::packs_ready(&root, horiz, fill) && grid_core::packs_ready(&root, !horiz, fill) {
+            grid_core::HORIZONTAL.store(!horiz, Relaxed);
+            shape_waiting = Some((grid_core::prepare_packs_async(&root, horiz, fill, 208), o));
+        }
+    }
     let list_start = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v.get("artwork_orientation").and_then(|o| o.as_str()).map(|o| o == "list")).unwrap_or(false);
     grid_core::set_bucket_step(1);
+    pd_filter::store_pages::start(&root, !args.iter().any(|a| a == "--screenshot"));
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let size: [f32; 2] = arg("--size").and_then(|v| { let (w, h) = v.split_once('x')?; Some([w.parse().ok()?, h.parse().ok()?]) }).unwrap_or([1300.0, 900.0]);
     let cw: f32 = arg("--cw").and_then(|v| v.parse().ok()).unwrap_or(200.0);
@@ -5835,6 +5944,8 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     ctx.all_styles_mut(|s| s.interaction.select_word_on_press = true);
     ctx.all_styles_mut(|s| s.spacing.scroll.fade.strength = 0.0);   // egui's gradient at the edge of every scroll area faded the buttons that sat there
     let loaded = load_sources(&root);
+    // before any page draws: Home and Pick 6 have their own frame
+    if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
     let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
@@ -5879,9 +5990,9 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     theme::install_fonts(&ctx, false);
     let now = Instant::now();
     let mut app = Own {
-        window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None, trailer: None, sfx: Default::default(),
+        window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None, trailer: None, behind: Default::default(), sfx: Default::default(),
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, fill_wanted, fill_job: None, shape_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
         next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,

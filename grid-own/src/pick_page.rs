@@ -378,9 +378,9 @@ pub fn show(ui: &mut Ui, ps: &mut PickState, data: &mut HomeData, t: &Theme, hov
         ps.art.push((c.appid, art));
         if !shown { continue; }
         let outline = data.pick_outlines.get(&c.appid).copied();
-        if let Some((r8, g8, b8)) = outline { painter.rect_stroke(r, (0.625 * rem * s) as u8, Stroke::new(3.0_f32, Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside); }   // `.result-card[--outline-color]`
+        if let Some((r8, g8, b8)) = outline { painter.rect_stroke(r, (crate::card_radius() as f32 * s) as u8, Stroke::new(3.0_f32, Color32::from_rgb(r8, g8, b8)), egui::StrokeKind::Outside); }   // `.result-card[--outline-color]`
         let info = Rect::from_min_max(Pos2::new(art.min.x, art.max.y), r.max - Vec2::splat(1.0));
-        let radius = (0.625 * rem * s) as u8;
+        let radius = (crate::card_radius() as f32 * s) as u8;
         painter.rect_filled(info, egui::CornerRadius { nw: 0, ne: 0, sw: radius.saturating_sub(1), se: radius.saturating_sub(1) }, PANEL());
         let edge = if let Some((r8, g8, b8)) = outline { Color32::from_rgb(r8, g8, b8) } else if t > 0.5 { accent } else if c.relaxed { Color32::from_rgb(0x3a, 0x4a, 0x5e) } else { EDGE() };
         painter.rect_stroke(r, radius, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
@@ -427,7 +427,7 @@ pub fn paint(buf: &mut [u32], bg: &[u32], stride: usize, ps: &mut PickState, cov
         if !ps.revealed { continue; }
         let (x, y, w, h) = (art.min.x.round() as i64, art.min.y.round() as i64, art.width().round() as i64, art.height().round() as i64);
         crate::paint_op(buf, 0, stride, &crate::Op { x, y, w, h, img });
-        home::round_corners(buf, stride, x as i32, y as i32, w as i32, h as i32, 9, &|i| bg[i]);
+        home::round_corners(buf, stride, x as i32, y as i32, w as i32, h as i32, crate::spilled_radius(1), &|i| bg[i]);
     }
     if !ps.revealed && !ps.art.is_empty() && (all_ready || ps.hold_until.map_or(true, |t| std::time::Instant::now() >= t)) { ps.revealed = true; ps.wants_redraw = true; }
 }

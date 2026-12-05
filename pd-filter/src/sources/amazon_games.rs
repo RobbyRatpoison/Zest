@@ -21,7 +21,6 @@ const APP_NAME: &str = "AGSLauncher for Windows";
 const APP_VERSION: &str = "1.0.0";
 const CLIENT_UA: &str = "com.amazon.agslauncher.win/3.0.9202.1";
 const DEVICE_TYPE: &str = "A2UMVHOX7UP4V7";
-const STORE: &str = "https://gaming.amazon.com/home";
 const DISTRIBUTION: &str = "https://gaming.amazon.com/api/distribution/v2/public";
 const SDK_CHANNEL: &str = "https://gaming.amazon.com/api/distribution/v2/public/download/channel/87d38116-4cbf-4af0-a371-a5b498975346";
 const NOT_CONNECTED: &str = "Not connected \u{2014} please connect your Amazon account first.";
@@ -403,7 +402,6 @@ impl LibrarySource for AmazonSource {
         crate::account::plugin_remove(&self.config_dir, "amazon_games").map_err(|_| "Could not save".to_string())
     }
 
-    fn store_url(&self, _g: &GameRef) -> Option<String> { Some(STORE.into()) }
 
     fn sync(&self, _cx: &SourceCtx, sink: &mut dyn FnMut(Vec<GameRecord>), cancel: &Cancel) -> Result<usize, String> {
         match self.nile_file("library.json") { Some(p) => self.sync_nile(&p, sink), None => self.sync_api(sink, cancel) }
@@ -486,7 +484,7 @@ mod behaviour {
         let reqs = site.seen.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         let second: Value = serde_json::from_str(&reqs[1].1).unwrap(); assert_eq!(second["nextToken"], "T2"); assert_eq!(second["hardwareHash"].as_str().unwrap().len(), 64);
-        assert_eq!(s.store_url(&GameRef::default()).as_deref(), Some(STORE));
+        assert_eq!(s.store_url(&GameRef::default()), None, "no page of its own: Zest searches for the name");
     }
     #[test] fn an_expired_token_is_refreshed_and_a_dead_login_or_a_server_error_stops_the_sync() {
         let (s, site, d) = setup("refresh", fake(), Some(tokens(1)));

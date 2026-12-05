@@ -776,6 +776,10 @@ impl HomeData {
     }
 
     pub fn state_json(&self) -> &Value { &self.state }
+    /// The Steam game Zest matched this game of another store to, if it did.
+    pub fn steam_match(&self, appid: i64) -> Option<i64> {
+        self.dup_conn().ok()?.query_row("SELECT steam_appid FROM games WHERE appid = ?", [appid], |r| r.get::<_, Option<i64>>(0)).ok().flatten().filter(|id| *id > 0)
+    }
     /// What a source needs to know about a game (`sources::GameRef`), read from the database.
     pub fn game_ref(&self, appid: i64) -> Option<pd_filter::sources::GameRef> {
         let c = self.dup_conn().ok()?;
@@ -1316,7 +1320,8 @@ pub fn prefetch_neighbours(boxes: &[ShelfBox], data: &HomeData, pos: &HashMap<us
 }
 
 /// The covers, over a buffer that already holds the panels (cheap enough to redo every frame of the hover animation).
-pub fn paint_cards(buf: &mut [u32], bg: &[u32], stride: usize, boxes: &[ShelfBox], covers: &mut Covers, settled: bool, hover: &HashMap<i64, f32>) {
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cards(buf: &mut [u32], bg: &[u32], stride: usize, boxes: &[ShelfBox], covers: &mut Covers, settled: bool, hover: &HashMap<i64, f32>, outlined: &HashMap<i64, (u8, u8, u8)>) {
     use crate::theme::shade;
     for b in boxes {
         for c in &b.cards {
@@ -1325,6 +1330,9 @@ pub fn paint_cards(buf: &mut [u32], bg: &[u32], stride: usize, boxes: &[ShelfBox
             let scale = 0.95 + 0.05 * (grow * (2.0 - grow));   // ease-out
             let (iw, ih) = ((c.w as f32 * scale).round() as i32, (c.h as f32 * scale).round() as i32);
             let (ix, iy) = (c.x + (c.w - iw) / 2, c.y + (c.h - ih) / 2);
+            // without a status outline the cover takes the outline's room too
+            let spill = if outlined.contains_key(&c.appid) { 0 } else { crate::OUTLINE_W as i32 };
+            let (ix, iy, iw, ih) = (ix - spill, iy - spill, iw + 2 * spill, ih + 2 * spill);
             let w = (c.w as f32 * 0.95).round() as u32;   // covers are decoded at the resting size
             if settled || b.clip.is_some() { covers.request(c.appid, w); }   // a sliding card needs its image now, not once the slide is over
             let img = covers.get(c.appid, w);
@@ -1338,7 +1346,7 @@ pub fn paint_cards(buf: &mut [u32], bg: &[u32], stride: usize, boxes: &[ShelfBox
             if img.is_none() && b.clip.is_some() { covers.note_blank(c.appid, w); }
             if img.is_none() { map_rect(buf, bg, stride, ix, iy, iw, ih, |p| (shade(p) & 0x00fe_fefe) / 2 + 0x0008_0a12); }
             paint_op(buf, 0, stride, &Op { x: ix as i64, y: iy as i64, w: iw as i64, h: ih as i64, img });
-            round_corners(buf, stride, ix, iy, iw, ih, 8, &|i| shade(bg[i]));
+            round_corners(buf, stride, ix, iy, iw, ih, crate::spilled_radius(spill), &|i| shade(bg[i]));
             if let (Some((c0, c1)), Some((x0, x1, y0, v))) = (b.clip, saved) {
                 let wd = (x1 - x0) as usize;
                 if wd > 0 { for (k, line) in v.chunks(wd).enumerate() { let o = (y0 as usize + k) * stride; for (j, px) in line.iter().enumerate() { let x = x0 + j as i32; if x < c0 || x >= c1 { buf[o + x as usize] = *px; } } } }
@@ -1959,7 +1967,7 @@ mod slide_tests {
         for (card_x, name) in [(60, "left"), (290, "right")] {
             let mut buf = bg.clone();
             let b = ShelfBox { idx: 0, x: 78, y: 40, w: 300, h: 200, label_y: 47, cards: vec![CardBox { appid: 1, name: "g".into(), x: card_x, y: 50, w: 94, h: 140 }], widget: None, pie: None, off: 0, fit: 3, total: 9, clip: Some((89, 367)) };
-            paint_cards(&mut buf, &bg, w, &[b], &mut covers, false, &HashMap::new());
+            paint_cards(&mut buf, &bg, w, &[b], &mut covers, false, &HashMap::new(), &HashMap::new());
             let at = |x: usize, y: usize| buf[y * w + x];
             let (inside, outside) = if name == "left" { (at(120, 120), at(70, 120)) } else { (at(300, 120), at(380, 120)) };
             assert_ne!(inside, 0x0010_1010, "{name}: the part inside the clip is drawn");

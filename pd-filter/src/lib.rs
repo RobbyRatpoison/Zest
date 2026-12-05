@@ -49,6 +49,7 @@ pub mod steamowned;
 pub mod secrets;
 pub mod steamlicenses;
 pub mod art_leftovers;
+pub mod store_pages;
 pub mod whats_new;
 pub mod hltb_ops;
 pub mod schema;

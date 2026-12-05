@@ -254,6 +254,37 @@ pub fn origin(platform: &str, platform_id: &str) -> Origin {
     }
 }
 
+/// Where "Open Store Page" goes for a store's game: its own page, else a search for its name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StorePage { Page(String), StoreSearch(String), WebSearch(String) }
+impl StorePage {
+    pub fn url(&self) -> &str { match self { StorePage::Page(u) | StorePage::StoreSearch(u) | StorePage::WebSearch(u) => u } }
+}
+
+/// A search for `name`: in the store where it has a search address, else on the web (EA, Battle.net and plugins have none that works).
+fn search_page(platform: &str, label: &str, name: &str) -> Option<StorePage> {
+    let name: String = name.chars().filter(|c| !matches!(c, '\u{2122}' | '\u{00AE}' | '\u{00A9}')).collect();
+    let name = name.trim();
+    if name.is_empty() { return None; }
+    let q = crate::net::enc(name);
+    let own = match platform {
+        "epic_games" => format!("https://store.epicgames.com/browse?q={q}"),
+        "gog" => format!("https://www.gog.com/en/games?query={q}"),
+        "humble" => format!("https://www.humblebundle.com/store/search?search={q}"),
+        "itch_io" => format!("https://itch.io/search?q={q}"),
+        "nintendo" => format!("https://www.nintendo.com/us/search/#q={q}"),
+        "playstation" => format!("https://store.playstation.com/en-us/search/{}", q.replace('+', "%20")),
+        "xbox" => format!("https://www.xbox.com/en-US/Search/Results?q={q}"),
+        "ubisoft" => format!("https://store.ubisoft.com/us/search?q={q}"),
+        "amazon_games" => format!("https://www.amazon.com/s?k={q}&i=videogames"),
+        "legacy_games" => format!("https://legacygames.com/?s={q}&post_type=product"),
+        "rockstar" => format!("https://store.rockstargames.com/search?q={q}"),
+        "indiegala" => format!("https://www.indiegala.com/search/{}", q.replace('+', "%20")),
+        _ => return Some(StorePage::WebSearch(format!("https://duckduckgo.com/?q={}", crate::net::enc(&format!("{name} {label} store"))))),
+    };
+    Some(StorePage::StoreSearch(own))
+}
+
 /// What a built-in source is built from.
 #[derive(Clone)]
 pub struct SourceEnv { pub http: Arc<dyn Http>, pub config_dir: PathBuf, pub db: PathBuf }
@@ -287,6 +318,12 @@ impl Registry {
     pub fn for_game(&self, platform: &str, platform_id: &str) -> Option<&Arc<dyn LibrarySource>> {
         if origin(platform, platform_id) == Origin::Emulated { return None; }
         self.get(platform)
+    }
+    /// None for a game that is not from a store: an emulated one, or one added by hand.
+    pub fn store_page(&self, g: &GameRef) -> Option<StorePage> {
+        if g.platform == "custom" || origin(&g.platform, &g.platform_id) == Origin::Emulated { return None; }
+        if let Some(url) = self.get(&g.platform).and_then(|s| s.store_url(g)) { return Some(StorePage::Page(url)); }
+        search_page(&g.platform, &self.label(&g.platform), &g.name)
     }
     pub fn all(&self) -> &[Arc<dyn LibrarySource>] { &self.sources }
     /// Display label: a registered source's, else the known one, else the id with spaces.
@@ -444,4 +481,25 @@ pub fn platform_rows(db: &std::path::Path, appids: &[i64]) -> Vec<(i64, String, 
     let _ = c.busy_timeout(std::time::Duration::from_secs(5));
     let Ok(mut st) = c.prepare("SELECT COALESCE(platform_id,''), COALESCE(platform_ns,'') FROM games WHERE appid = ?") else { return vec![] };
     appids.iter().map(|id| { let (p, n) = st.query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap_or_default(); (*id, p, n) }).collect()
+}
+
+#[cfg(test)]
+mod store_page_tests {
+    use super::*;
+    #[test]
+    fn a_stores_game_without_a_page_is_searched_for_and_others_have_none() {
+        let dir = std::env::temp_dir();
+        let r = Registry::builtin_with(&dir, &dir.join("none.db"));
+        let g = |platform: &str, id: &str, name: &str| GameRef { appid: 620, name: name.into(), platform: platform.into(), platform_id: id.into(), ..Default::default() };
+        assert_eq!(r.store_page(&g("steam", "", "Portal")), Some(StorePage::Page("https://store.steampowered.com/app/620".into())));
+        let humble = r.store_page(&g("humble", "x", "Game\u{2122}: A & B")).unwrap();
+        assert!(matches!(&humble, StorePage::StoreSearch(u) if u.starts_with("https://www.humblebundle.com/store/search?search=Game%3A") && u.contains("%26") && !u.contains("%E2%84%A2")), "{humble:?}");
+        assert!(matches!(r.store_page(&g("battle_net", "WTCG", "Hearthstone")), Some(StorePage::Page(_))));
+        assert!(matches!(r.store_page(&g("battle_net", "D1", "Diablo")), Some(StorePage::WebSearch(_))));
+        assert!(matches!(r.store_page(&g("xbox", "store:9PJ8266BHFWN", "Forza")), Some(StorePage::StoreSearch(_))));
+        assert_eq!(r.store_page(&g("custom", "", "Mine")), None);
+        assert_eq!(r.store_page(&g("n64", "/roms/a.z64", "Mario")), None);
+        assert_eq!(r.store_page(&g("xbox", "/roms/a.iso", "Halo")), None);
+        assert_eq!(r.store_page(&g("gog", "1", "  ")), None);
+    }
 }

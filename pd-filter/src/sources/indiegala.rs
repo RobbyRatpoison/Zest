@@ -31,6 +31,13 @@ fn descendant_with_class<'a>(el: ElementRef<'a>, tag: Option<&str>, class: &str)
     el.descendants().filter_map(ElementRef::wrap).find(|e| tag.map_or(true, |t| e.value().name() == t) && has_class(*e, class))
 }
 
+/// The game's page in IndieGala's store, when it sells it. The library only links a freebie's showcase, but a store page is addressed by the game's Steam
+/// id alone (the store adds the name); an id it does not sell lands on the store's front page.
+pub fn store_game_page(http: &dyn Http, steam_appid: i64) -> Option<String> {
+    let (r, url) = http.get_final(&format!("https://www.indiegala.com/store/game/{steam_appid}"), &[("User-Agent", UA)], Duration::from_secs(10)).ok()?;
+    (r.status == 200 && url.contains("/store/game/")).then_some(url)
+}
+
 /// One game on the library page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listed { pub prod_id: String, pub prod_name: String, pub date_str: String, pub img_url: String, pub showcase_url: String, pub store_url: String }
@@ -539,5 +546,16 @@ mod behaviour {
         assert_eq!(site.asked.lock().unwrap().len(), 3);   // one walk served both
         assert!(s.rescrape(&cx(&d, site), &g("unknown")).unwrap().is_none());
         assert!(s.caps().sync && s.caps().auth && !s.enrich_new());
+    }
+}
+
+#[cfg(test)]
+mod store_page_tests {
+    /// `cargo test -p pd-filter indiegala_store_page -- --ignored`
+    #[test] #[ignore]
+    fn indiegala_store_page_is_found_by_the_steam_id() {
+        let http = crate::net::UreqHttp::new();
+        assert_eq!(super::store_game_page(&http, 539450).as_deref(), Some("https://www.indiegala.com/store/game/crab-dub/539450"));
+        assert_eq!(super::store_game_page(&http, 1), None);
     }
 }

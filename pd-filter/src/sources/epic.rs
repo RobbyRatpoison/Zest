@@ -618,7 +618,11 @@ impl LibrarySource for EpicSource {
         if ns.is_empty() && cid.is_empty() { return Err("Could not read your Epic entitlements. Reconnect Epic and try again.".into()); }
         Ok(super::platform_rows(&cx.db, appids).into_iter().map(|(id, pid, pns)| (id, cid.get(&pid).or_else(|| ns.get(&pns)).copied())).collect())
     }
-    fn store_url(&self, g: &GameRef) -> Option<String> { let s = g.slug.trim(); (!s.is_empty()).then(|| format!("https://store.epicgames.com/p/{s}")) }
+    fn store_url(&self, g: &GameRef) -> Option<String> {
+        let ns: Option<String> = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+            .and_then(|c| c.query_row("SELECT COALESCE(platform_ns,'') FROM games WHERE appid = ?", [g.appid], |r| r.get(0)).ok());
+        crate::store_pages::epic_slug(ns.as_deref().unwrap_or(""), &g.slug).map(|s| format!("https://store.epicgames.com/p/{s}"))
+    }
 
     fn auth_status(&self) -> Result<AuthStatus, String> { Ok(AuthStatus { connected: self.connected(), username: self.connected().then(|| self.secret("display_name")).flatten() }) }
     fn web_login_done(&self) -> Option<serde_json::Value> { Some(serde_json::json!({"kind": "body", "url_contains": "/id/api/redirect", "text_contains": "authorizationCode"})) }
