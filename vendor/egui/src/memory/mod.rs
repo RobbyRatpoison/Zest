@@ -507,6 +507,9 @@ pub(crate) struct Focus {
 
     /// A cache of widget IDs that are interested in focus with their corresponding rectangles.
     focus_widgets_cache: IdMap<Rect>,
+
+    /// Zest: the widgets that were interested in focus in this pass.
+    interested_this_pass: crate::IdSet,
 }
 
 /// The widget with focus.
@@ -540,6 +543,7 @@ impl Focus {
 
     fn begin_pass(&mut self, new_input: &crate::data::input::RawInput) {
         self.id_previous_frame = self.focused();
+        self.interested_this_pass.clear();
         if let Some(id) = self.id_next_frame.take() {
             self.focused_widget = Some(FocusWidget::new(id));
         }
@@ -622,6 +626,8 @@ impl Focus {
             self.reset_focus();
         }
 
+        self.interested_this_pass.insert(id);
+
         // The rect is updated at the end of the frame.
         self.focus_widgets_cache
             .entry(id)
@@ -699,8 +705,10 @@ impl Focus {
         };
 
         // Update cache with new rects
+        // Zest: an ID still on screen is not enough, it must still take the focus. A label drawn where a button was a page ago gets
+        // the button's ID, and the direction search chose it: the focus landed on it and vanished.
         self.focus_widgets_cache.retain(|id, old_rect| {
-            if let Some(new_rect) = new_rects.get(id) {
+            if let Some(new_rect) = new_rects.get(id).filter(|_| self.interested_this_pass.contains(id)) {
                 *old_rect = *new_rect;
                 true // Keep the item
             } else {
