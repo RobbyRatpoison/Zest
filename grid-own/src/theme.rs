@@ -1,5 +1,6 @@
 //! The app's look, read from the same files as the web UI: theme.json (CSS variables), the background image, and the font stack.
-use std::path::Path;
+use crate::intro::Choice;
+use std::path::{Path, PathBuf};
 
 pub type Rgb = (u8, u8, u8);
 pub fn pack(c: Rgb) -> u32 { ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | c.2 as u32 }
@@ -76,6 +77,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Zest's extras: an empty value means automatic (derived from the colors above)
     ("--bg-hover", ""), ("--divider", ""), ("--focus-ring", ""), ("--bg-button", ""), ("--selection", "#1f4e73"), ("--backdrop", "#000000"),
     ("--bg-image-opacity", "1"),
+    // the theme's own startup intro: empty = the Zest intro, else "video" or "picture" with the name of its file in `static/img/themes`
+    ("--intro-kind", ""), ("--intro-file", ""),
 ];
 
 /// PlayDate's five built-in themes (`THEME_PRESETS` in modal_tools.js), variable for variable, then Zest's own.
@@ -159,6 +162,70 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ("--on-accent", "#120808"), ("--accent-positive", "#5c8a2a"), ("--border", "#46222a"), ("--color-danger", "#b3202f"),
         ("--text-danger", "#ff8a8a"), ("--color-warning", "#e0902a"),
     ]),
+    // the console themes: palettes of Zest's own after each machine's look, no artwork, sounds or intros of theirs
+    ("PlayStation", &[
+        ("--bg-page", "#a9aaae"), ("--bg-surface", "#c4c5c9"), ("--bg-raised", "#b7b8bd"), ("--bg-input", "#d9dade"),
+        ("--bg-card", "#bbbcc1"), ("--bg-nav", "#9c9da2"), ("--text-primary", "#1c1d22"), ("--text-heading", "#0b0c10"),
+        ("--text-secondary", "#43454e"), ("--text-input", "#0b0c10"), ("--text-bright", "#ffffff"), ("--accent", "#2a4b9b"),
+        ("--on-accent", "#ffffff"), ("--accent-positive", "#2e7a45"), ("--border", "#7f8088"), ("--color-danger", "#b02a2a"),
+        ("--text-danger", "#8c1414"), ("--color-warning", "#8a5a00"), ("--selection", "#9fb2e4"),
+    ]),
+    ("PlayStation 2", &[
+        ("--bg-page", "#02030a"), ("--bg-surface", "#080d1f"), ("--bg-raised", "#0d1430"), ("--bg-input", "#030512"),
+        ("--bg-card", "#0e1634"), ("--bg-nav", "#010208"), ("--text-primary", "#c3cdea"), ("--text-heading", "#eef2ff"),
+        ("--text-secondary", "#7d89b3"), ("--text-input", "#eef2ff"), ("--text-bright", "#ffffff"), ("--accent", "#4f7dff"),
+        ("--on-accent", "#02030a"), ("--accent-positive", "#3f8f6a"), ("--border", "#1f2b57"), ("--color-danger", "#8f2440"),
+        ("--text-danger", "#ff8aa0"), ("--color-warning", "#d09a30"), ("--selection", "#1d3a8f"),
+    ]),
+    ("Xbox", &[
+        ("--bg-page", "#050805"), ("--bg-surface", "#0d140b"), ("--bg-raised", "#131d0f"), ("--bg-input", "#060a05"),
+        ("--bg-card", "#162211"), ("--bg-nav", "#030502"), ("--text-primary", "#cfe3c4"), ("--text-heading", "#eefbe6"),
+        ("--text-secondary", "#85a077"), ("--text-input", "#eefbe6"), ("--text-bright", "#ffffff"), ("--accent", "#8ad623"),
+        ("--on-accent", "#071004"), ("--accent-positive", "#4c8f14"), ("--border", "#2b4a1c"), ("--color-danger", "#98281e"),
+        ("--text-danger", "#ff8a76"), ("--color-warning", "#d6a11e"), ("--selection", "#2f5a12"),
+    ]),
+    ("GameCube", &[
+        ("--bg-page", "#17102e"), ("--bg-surface", "#251a4a"), ("--bg-raised", "#2f225c"), ("--bg-input", "#140e29"),
+        ("--bg-card", "#322563"), ("--bg-nav", "#110b24"), ("--text-primary", "#d9d2f4"), ("--text-heading", "#f3efff"),
+        ("--text-secondary", "#9d91cb"), ("--text-input", "#f3efff"), ("--text-bright", "#ffffff"), ("--accent", "#a592ff"),
+        ("--on-accent", "#140e29"), ("--accent-positive", "#4a9a58"), ("--border", "#463585"), ("--color-danger", "#a02c5a"),
+        ("--text-danger", "#ff93b4"), ("--color-warning", "#e5a53a"), ("--selection", "#4b37a0"),
+    ]),
+    ("Wii", &[
+        ("--bg-page", "#e9edf0"), ("--bg-surface", "#ffffff"), ("--bg-raised", "#f4f6f8"), ("--bg-input", "#ffffff"),
+        ("--bg-card", "#dde3e8"), ("--bg-nav", "#ffffff"), ("--text-primary", "#35404a"), ("--text-heading", "#131b22"),
+        ("--text-secondary", "#66727d"), ("--text-input", "#131b22"), ("--text-bright", "#ffffff"), ("--accent", "#0a7ea8"),
+        ("--on-accent", "#ffffff"), ("--accent-positive", "#2e7d4f"), ("--border", "#c3ccd4"), ("--color-danger", "#c0392b"),
+        ("--text-danger", "#b52e20"), ("--color-warning", "#9a6400"), ("--selection", "#bfe6f5"),
+    ]),
+    ("Dreamcast", &[
+        ("--bg-page", "#eceae6"), ("--bg-surface", "#fbfaf7"), ("--bg-raised", "#f3f1ec"), ("--bg-input", "#ffffff"),
+        ("--bg-card", "#e1ded7"), ("--bg-nav", "#fbfaf7"), ("--text-primary", "#33322f"), ("--text-heading", "#14130f"),
+        ("--text-secondary", "#6b6860"), ("--text-input", "#14130f"), ("--text-bright", "#ffffff"), ("--accent", "#c2530a"),
+        ("--on-accent", "#ffffff"), ("--accent-positive", "#39753c"), ("--border", "#cbc6bb"), ("--color-danger", "#b93227"),
+        ("--text-danger", "#a82a20"), ("--color-warning", "#8f6000"), ("--selection", "#fbd9bd"),
+    ]),
+    ("Super Nintendo", &[
+        ("--bg-page", "#23212b"), ("--bg-surface", "#33303e"), ("--bg-raised", "#3d3a4a"), ("--bg-input", "#1d1b24"),
+        ("--bg-card", "#413e4f"), ("--bg-nav", "#1b1a22"), ("--text-primary", "#dcd9e8"), ("--text-heading", "#f4f2fb"),
+        ("--text-secondary", "#a19db6"), ("--text-input", "#f4f2fb"), ("--text-bright", "#ffffff"), ("--accent", "#a99ae8"),
+        ("--on-accent", "#1d1b24"), ("--accent-positive", "#4f8f4f"), ("--border", "#55506b"), ("--color-danger", "#9c3038"),
+        ("--text-danger", "#ff9298"), ("--color-warning", "#d8a038"), ("--selection", "#4b4180"),
+    ]),
+    ("Genesis", &[
+        ("--bg-page", "#050506"), ("--bg-surface", "#121214"), ("--bg-raised", "#1a1a1d"), ("--bg-input", "#070708"),
+        ("--bg-card", "#1d1d21"), ("--bg-nav", "#000000"), ("--text-primary", "#d4d4da"), ("--text-heading", "#f6f6f9"),
+        ("--text-secondary", "#8c8c96"), ("--text-input", "#f6f6f9"), ("--text-bright", "#ffffff"), ("--accent", "#2f8fe8"),
+        ("--on-accent", "#04070c"), ("--accent-positive", "#3d8a46"), ("--border", "#33333a"), ("--color-danger", "#b3202a"),
+        ("--text-danger", "#ff7a7a"), ("--color-warning", "#d89a22"), ("--selection", "#12457a"),
+    ]),
+    ("Game Boy", &[
+        ("--bg-page", "#0f2a12"), ("--bg-surface", "#1d4020"), ("--bg-raised", "#264c27"), ("--bg-input", "#0c220f"),
+        ("--bg-card", "#2a522a"), ("--bg-nav", "#0a1e0d"), ("--text-primary", "#cfe08a"), ("--text-heading", "#e8f5a8"),
+        ("--text-secondary", "#96b25c"), ("--text-input", "#e8f5a8"), ("--text-bright", "#ffffff"), ("--accent", "#b5cc2e"),
+        ("--on-accent", "#0f2a12"), ("--accent-positive", "#5c8a1e"), ("--border", "#3f6b2f"), ("--color-danger", "#8a3a1e"),
+        ("--text-danger", "#ffa27a"), ("--color-warning", "#d9b02a"), ("--selection", "#4a6e1c"),
+    ]),
 ];
 
 /// A built-in theme's variables, completed with `current` for what it does not set (the background opacity).
@@ -200,11 +267,122 @@ fn clean(vars: &[(String, String)]) -> serde_json::Map<String, serde_json::Value
     let mut m = serde_json::Map::new();
     for (k, v) in vars {
         if !DEFAULTS.iter().any(|(d, _)| d == k) { continue; }
-        let ok = if k == "--bg-image-opacity" { v.trim().parse::<f32>().is_ok() } else { hex(v).is_some() };
+        let ok = match k.as_str() {
+            "--bg-image-opacity" => v.trim().parse::<f32>().is_ok(),
+            "--intro-kind" => matches!(v.trim(), "video" | "picture"),
+            "--intro-file" => plain_name(v.trim()),
+            _ => hex(v).is_some(),
+        };
         if ok { m.insert(k.clone(), serde_json::Value::String(v.trim().to_string())); }
     }
     m
 }
+// ───────────────────────── a theme's startup intro ─────────────────────────
+
+pub const VIDEO_TYPES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi", "gif"];
+pub const PICTURE_TYPES: &[&str] = &["png", "jpg", "jpeg"];
+
+/// The files themes show at startup.
+pub fn media_dir(root: &Path) -> PathBuf { root.join("static/img/themes") }
+
+/// A file name and nothing that could lead out of its folder.
+fn plain_name(n: &str) -> bool { !n.is_empty() && !n.starts_with('.') && !n.contains(['/', '\\', ':']) }
+
+fn value<'a>(vars: &'a [(String, String)], key: &str) -> &'a str { vars.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str()) }
+
+/// What these variables show at startup. The Zest intro when the theme names nothing, or names a file that is not there.
+pub fn intro_choice(root: &Path, vars: &[(String, String)]) -> Choice {
+    let name = value(vars, "--intro-file");
+    let file = media_dir(root).join(name);
+    if !plain_name(name) || !file.is_file() { return Choice::Zest; }
+    match value(vars, "--intro-kind") { "video" => Choice::Video(file), "picture" => Choice::Picture(file), _ => Choice::Zest }
+}
+
+fn same_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    if x.metadata().map(|m| m.len()).ok() != y.metadata().map(|m| m.len()).ok() { return false; }
+    let (mut p, mut q) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let Ok(n) = x.read(&mut p) else { return false };
+        if n == 0 { return true; }
+        if y.read_exact(&mut q[..n]).is_err() || p[..n] != q[..n] { return false; }
+    }
+}
+
+/// Copies a chosen video or picture into the data folder and returns the name it has there.
+pub fn import_media(root: &Path, from: &Path) -> Result<String, String> {
+    let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if !VIDEO_TYPES.contains(&ext.as_str()) && !PICTURE_TYPES.contains(&ext.as_str()) { return Err("Zest cannot show that kind of file.".into()); }
+    let stem: String = from.file_stem().and_then(|s| s.to_str()).unwrap_or("intro").chars().map(|c| if c.is_alphanumeric() || " -_()".contains(c) { c } else { '_' }).take(60).collect();
+    let dir = media_dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for n in 1..1000 {
+        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") };
+        let to = dir.join(&name);
+        if to.exists() { if same_content(from, &to) { return Ok(name); } continue; }
+        let part = dir.join(format!(".{name}.part"));
+        std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, &to)).map_err(|e| { let _ = std::fs::remove_file(&part); format!("Could not copy the file: {e}") })?;
+        return Ok(name);
+    }
+    Err("Too many files with that name.".into())
+}
+
+/// Removes the files no theme names any more. `also` = names still in use by a draft that is not saved.
+pub fn prune_media(root: &Path, also: &[&str]) {
+    let m = read_json(root);
+    let named = |t: &serde_json::Map<String, serde_json::Value>| t.get("--intro-file").and_then(|v| v.as_str()).map(String::from);
+    let mut used: Vec<String> = named(&m).into_iter().collect();
+    if let Some(s) = m.get("_saved").and_then(|v| v.as_object()) { used.extend(s.values().filter_map(|t| t.as_object()).filter_map(named)); }
+    // an unreadable theme file names nothing, which must not cost anyone their files
+    if m.is_empty() && root.join("theme.json").exists() { return; }
+    let Ok(dir) = std::fs::read_dir(media_dir(root)) else { return };
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !used.contains(&name) && !also.contains(&name.as_str()) { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+
+/// Writes a theme to share: plain JSON, or a zip holding the JSON and the startup file when the theme has one.
+pub fn export(root: &Path, vars: &[(String, String)], to: &Path) -> Result<(), String> {
+    let m: serde_json::Map<String, serde_json::Value> = vars.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
+    let json = serde_json::to_string_pretty(&serde_json::json!({ "playdate_theme": m })).map_err(|e| e.to_string())?;   // the same wrapper PlayDate's export uses
+    let media = match intro_choice(root, vars) { Choice::Video(f) | Choice::Picture(f) => f, Choice::Zest => return std::fs::write(to, json).map_err(|e| e.to_string()) };
+    // a name ending in .json would hide that this is a zip
+    let to = to.with_extension("zip");
+    let out = std::fs::File::create(&to).map_err(|e| e.to_string())?;
+    let mut z = pd_filter::zipwrite::ZipOut::new(std::io::BufWriter::new(out));
+    z.add_bytes("theme.json", json.as_bytes(), true).map_err(|e| e.to_string())?;
+    z.add_file(&format!("media/{}", value(vars, "--intro-file")), &media, false).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    z.finish().and_then(|mut w| w.flush()).map_err(|e| e.to_string())
+}
+
+/// Reads a theme file (JSON, or a zip made by `export`) as its variables, bringing a zip's startup file into the data folder.
+pub fn import(root: &Path, from: &Path) -> Result<serde_json::Value, String> {
+    let bad = || "That is not a theme file.".to_string();
+    if !pd_filter::archive::is_zip_payload(from) {
+        let text = std::fs::read_to_string(from).map_err(|e| e.to_string())?;
+        return serde_json::from_str(&text).map_err(|_| bad());
+    }
+    let work = root.join(".theme-import");
+    let _ = std::fs::remove_dir_all(&work);
+    let done = (|| {
+        let mut zip = pd_filter::archive::ZipReader::open(from)?;
+        zip.extract("theme.json", &work.join("theme.json")).map_err(|_| bad())?;
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(work.join("theme.json")).map_err(|e| e.to_string())?).map_err(|_| bad())?;
+        let vars = if v["playdate_theme"].is_object() { &mut v["playdate_theme"] } else { &mut v };
+        if let Some(name) = vars.get("--intro-file").and_then(|n| n.as_str()).filter(|n| plain_name(n)).map(String::from) {
+            let at = work.join(&name);
+            zip.extract(&format!("media/{name}"), &at)?;
+            vars["--intro-file"] = serde_json::Value::String(import_media(root, &at)?);
+        }
+        Ok(v)
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    done
+}
+
 /// `save_theme`: replaces the active variables, keeps the saved themes (`_saved`).
 pub fn save_active(root: &Path, vars: &[(String, String)]) -> Result<(), String> {
     let old = read_json(root);
@@ -468,6 +646,31 @@ pub fn bold(size: f32) -> egui::FontId { egui::FontId::new(size, egui::FontFamil
 mod edit_tests {
     use super::*;
     fn tmp() -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("zest_theme_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    #[test] fn a_themes_startup_file_is_copied_shared_and_dropped_with_it() {
+        let d = std::env::temp_dir().join(format!("zest_theme_intro_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("a")).unwrap();
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::write(d.join("My: clip.MP4"), b"video").unwrap();
+        let name = import_media(&a, &d.join("My: clip.MP4")).unwrap();
+        assert_eq!((name.as_str(), import_media(&a, &d.join("My: clip.MP4")).unwrap()), ("My_ clip.mp4", "My_ clip.mp4".to_string()), "the same file is kept once");
+        let mut vars = read_vars(&a);
+        let set = |v: &mut Vec<(String, String)>, k: &str, x: &str| v.iter_mut().find(|e| e.0 == k).unwrap().1 = x.to_string();
+        set(&mut vars, "--intro-kind", "video"); set(&mut vars, "--intro-file", &name);
+        assert!(matches!(intro_choice(&a, &vars), Choice::Video(_)));
+        save_named(&a, "Mine", &vars).unwrap();
+        prune_media(&a, &[]);
+        assert!(media_dir(&a).join(&name).is_file(), "a saved theme still names it");
+        export(&a, &vars, &d.join("shared.json")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let got = import(&b, &d.join("shared.zip")).unwrap();
+        assert_eq!(got["playdate_theme"]["--intro-file"], "My_ clip.mp4");
+        assert_eq!(std::fs::read(media_dir(&b).join("My_ clip.mp4")).unwrap(), b"video");
+        delete_named(&a, "Mine").unwrap();
+        prune_media(&a, &[]);
+        assert!(!media_dir(&a).join(&name).exists(), "nothing names it any more");
+        set(&mut vars, "--intro-file", "../theme.json");
+        assert_eq!(intro_choice(&a, &vars), Choice::Zest);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test] fn the_active_theme_and_saved_themes_live_in_one_file_like_playdates() {
         let d = tmp();
         assert_eq!(read_vars(&d).iter().find(|(k, _)| k == "--accent").unwrap().1, "#66c0f4");

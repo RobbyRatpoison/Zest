@@ -220,7 +220,7 @@ impl EditDialog {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let x = ui.add(egui::Label::new(RichText::new("\u{2715}").size(1.3 * r).color(MUTED())).selectable(false).sense(Sense::click()));
                     if x.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                    if x.clicked() { out = EditOut::Close; }
+                    if x.clicked() { out = EditOut::Close; crate::sfx::want(crate::sfx::Sound::Back); }
                     if !five { for (id, text, fill) in items.iter().rev() { if ui_kit::nav_button_sized(ui, text, 2.35 * r, r, *fill).clicked() { out = act(id); } } }
                 });
             });
@@ -317,6 +317,9 @@ impl EditDialog {
                     ui.set_width(art_w_pt);
                     ui.spacing_mut().item_spacing = Vec2::new(0.5 * r, 0.5 * r);
                     self.art_panel(ui, art_w_pt, r, &mut out);
+                    // the pad treats the artwork as a column of its own (`padnav::column_step`)
+                    let (seen, layer, area) = (ui.ctx().cumulative_frame_nr(), ui.layer_id(), ui.min_rect());
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("zest_pad_column"), (seen, layer, area)));
                 });
             });
             ui.add_space(0.8 * r);

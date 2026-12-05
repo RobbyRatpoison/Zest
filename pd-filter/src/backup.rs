@@ -38,6 +38,10 @@ pub fn create(root: &Path, dest: &Path, include_art: bool, sign_ins: bool, progr
         let badges = root.join("static/img/badges");
         for p in files_like(&badges, "", "").into_iter().filter(|p| p.extension().map_or(false, |x| x.to_string_lossy().eq_ignore_ascii_case("png"))) { plain.push((arc(root, &p), p, false)); }
         let bg = root.join("static/img/backgrounds/background.jpg"); if bg.is_file() { plain.push(("static/img/backgrounds/background.jpg".into(), bg, false)); }
+        // the videos and pictures themes show at startup
+        for p in files_like(&root.join("static/img/themes"), "", "") { if !p.file_name().map_or(true, |n| n.to_string_lossy().starts_with('.')) { plain.push((arc(root, &p), p, false)); } }
+        // sound effects the user replaced
+        for p in files_like(&root.join("static/sounds"), "", ".wav") { plain.push((arc(root, &p), p, false)); }
         let mut art = vec![];
         if include_art { walk_jpg(&root.join("static/img/library"), &mut art); art.sort(); }
         let total = plain.len() + dbs.len() + art.len();
@@ -139,7 +143,7 @@ pub fn restore(root: &Path, zip: &Path, progress: &mut dyn FnMut(usize, usize), 
     for n in &names {
         if cancel.is_set() { return Err("Cancelled".into()); }
         let cover = n.starts_with("static/img/library/") && n.ends_with(".jpg");
-        let img = (n.starts_with("static/img/badges/") && n.ends_with(".png")) || n == "static/img/backgrounds/background.jpg";
+        let img = (n.starts_with("static/img/badges/") && n.ends_with(".png")) || n == "static/img/backgrounds/background.jpg" || n.starts_with("static/img/themes/") || (n.starts_with("static/sounds/") && n.ends_with(".wav"));
         if !cover && !img { continue; }
         let Some(d) = safe(n) else { continue };
         zr.extract(n, &d)?;
@@ -240,12 +244,13 @@ mod tests {
         std::fs::write(a.join("steamgifts_wins_1.json"), "{}").unwrap(); std::fs::write(a.join("junk.txt"), "x").unwrap();
         std::fs::create_dir_all(a.join("static/img/library/vertical")).unwrap(); std::fs::write(a.join("static/img/library/vertical/1.jpg"), [0xffu8, 0xd8, 1, 2, 3]).unwrap();
         std::fs::create_dir_all(a.join("static/img/badges")).unwrap(); std::fs::write(a.join("static/img/badges/b.png"), [1u8, 2]).unwrap();
+        std::fs::create_dir_all(a.join("static/img/themes")).unwrap(); std::fs::write(a.join("static/img/themes/my intro.mp4"), [7u8, 7]).unwrap(); std::fs::create_dir_all(a.join("static/sounds")).unwrap(); std::fs::write(a.join("static/sounds/back.wav"), [8u8]).unwrap();
         let z = a.join("backup.zip");
         let n = create(&a, &z, true, false, &mut |_, _| {}, &Cancel::new()).unwrap();
-        assert_eq!(n, 6, "config, state, db, wins, badge and one cover; the junk file stays out");
+        assert_eq!(n, 8, "config, state, db, wins, badge, a theme's video, a replaced sound and one cover; the junk file stays out");
         assert!(!a.join("backup.zip.partial").exists() && !z.with_extension("zip.partial").exists());
         // without art the covers are left out
-        let z2 = a.join("small.zip"); assert_eq!(create(&a, &z2, false, false, &mut |_, _| {}, &Cancel::new()).unwrap(), 5);
+        let z2 = a.join("small.zip"); assert_eq!(create(&a, &z2, false, false, &mut |_, _| {}, &Cancel::new()).unwrap(), 7);
         // restore into another folder that already has a different library open
         let b = tmp("b"); library(&b, "games_1.db");
         let live = Connection::open(b.join("games_1.db")).unwrap(); live.execute("DELETE FROM games", []).unwrap();
@@ -255,6 +260,8 @@ mod tests {
         assert_eq!(c.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0)).unwrap(), 2, "the live database now holds the backed-up library");
         assert_eq!(live.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0)).unwrap(), 2, "an open connection sees it too");
         assert_eq!(std::fs::read(b.join("static/img/library/vertical/1.jpg")).unwrap(), vec![0xffu8, 0xd8, 1, 2, 3]);
+        assert_eq!(std::fs::read(b.join("static/img/themes/my intro.mp4")).unwrap(), vec![7u8, 7]);
+        assert_eq!(std::fs::read(b.join("static/sounds/back.wav")).unwrap(), vec![8u8]);
         let st: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(b.join("state.json")).unwrap()).unwrap();
         assert_eq!(st, serde_json::json!({"sort": "name"}), "machine-bound keys are dropped");
         assert!(!b.join("junk.txt").exists());

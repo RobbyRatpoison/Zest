@@ -38,6 +38,9 @@ mod sgdb_picker;
 mod badge_defaults;
 mod gamepad;
 mod intro;
+mod video;
+mod trailer_view;
+mod sfx;
 mod padnav;
 
 #[cfg(feature = "dhat-heap")]
@@ -273,6 +276,11 @@ fn start_steam_watch(paths: Vec<PathBuf>, ctx: egui::Context) -> Option<SteamWat
     any.then_some(SteamWatch { _watcher: w, rx })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sub { Status, Trailers }
+
+enum TrailerList { Asking(std::sync::mpsc::Receiver<Result<Vec<pd_filter::trailers::Trailer>, String>>), Got(Vec<pd_filter::trailers::Trailer>), Failed(String) }
+
 struct HomeState {
     steam_watch: Option<SteamWatch>,
     install_watch: Option<install_watch::InstallWatch>,   // installs and uninstalls of non-Steam games (EA, Legacy Games, Battle.net and the folder stores)
@@ -293,6 +301,12 @@ struct HomeState {
     menu: Option<(i64, egui::Pos2)>,
     menu_rect: Option<egui::Rect>,
     sub_rect: Option<egui::Rect>,
+    /// Which submenu of the card menu is open.
+    sub_kind: Option<Sub>,
+    /// Each Steam game's trailers, once its Trailers list was opened.
+    trailers: std::collections::HashMap<i64, TrailerList>,
+    /// A trailer picked in the card menu: the window takes it over after the frame.
+    play_trailer: Option<trailer_view::Ask>,
     open_edit: Option<i64>,
     tip_pin: Option<i64>,   // the `tooltip` click rule: shown until the next press or Esc
     shelf_off: std::collections::HashMap<usize, usize>,   // per shelf: the first card shown when its pool scrolls
@@ -561,7 +575,7 @@ impl HomeState {
                     hs.pointer = Some(*pos);
                     if *pressed { hs.tip_pin = None; }
                     if hs.menu.is_some() {
-                        if *pressed && !hs.menu_rect.is_some_and(|r| r.contains(*pos)) { hs.menu = None; }
+                        if *pressed && !hs.menu_rect.is_some_and(|r| r.contains(*pos)) { hs.menu = None; sfx::want(sfx::Sound::Back); }
                         continue;
                     }
                     use card_actions::Button as B;
@@ -583,6 +597,7 @@ impl HomeState {
     /// waits for the next mouse movement: a click held back for a double click fires from a timer, with no input to bring a further frame.
     fn finish(&mut self, fired: Vec<card_actions::Fired>, pick: Option<(String, i64)>, answer: Option<(i64, bool)>) -> bool {
         let acted = !fired.is_empty() || pick.is_some() || answer.is_some();
+        if acted { sfx::want(sfx::Sound::Press); }
         let hs = self;
         if let Some(m) = hs.pick.toast.take() { hs.toast(m); }
         for f in fired { hs.run_action(&f.action, f.appid, f.pos); }
@@ -1056,7 +1071,7 @@ impl HomeState {
     fn launch_now(&mut self, appid: i64) {
         let Some(gr) = self.data.game_ref(appid) else { return };
         let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() else { return };
-        match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.toast(e) }
+        match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
     }
     /// The builds a worker found for "ask each time": more than one asks the person, one is taken, none starts the install as usual (the install says why when it cannot).
     fn poll_install_options(&mut self) {
@@ -1071,6 +1086,9 @@ impl HomeState {
             Ok(opts) => { if let Some(o) = opts.first() { pd_filter::sources::set_install_choice(appid, &o.key); } self.begin_install(appid, &platform, &name); }
         }
     }
+
+    /// A notice about something that did not start.
+    fn fail(&mut self, msg: impl Into<String>) { sfx::want(sfx::Sound::Error); self.toast(msg); }
 
     fn toast(&mut self, msg: impl Into<String>) {
         let m: String = msg.into();
@@ -1106,7 +1124,7 @@ impl HomeState {
                                 Ok(None) => { if let Some(mut e) = child.stderr.take() { use std::io::Read; let mut b = [0u8; 4096]; while matches!(e.read(&mut b), Ok(n) if n > 0) {} } let _ = child.wait(); }
                                 Err(_) => {}
                             } }); }
-                    Err(e) => self.toast(format!("Could not start {program}: {e}")),
+                    Err(e) => self.fail(format!("Could not start {program}: {e}")),
                 }
             }
             A::Message(m) => self.toast(m),
@@ -1144,10 +1162,10 @@ impl HomeState {
                 // no store or plugin stands behind these: run the program set in the Edit dialog (`system.py`'s custom branch)
                 let (exe, args) = self.data.custom_launch(appid).unwrap_or_default();
                 let exe = home::expand_home(exe.trim());
-                if exe.is_empty() { self.toast("No program set for this game. Edit it to add one."); return; }
+                if exe.is_empty() { self.fail("No program set for this game. Edit it to add one."); return; }
                 let p = std::path::Path::new(&exe);
                 let sandboxed = pd_filter::sandbox::in_flatpak();   // the program is on the host: it cannot be looked at from here, and is started there
-                if !sandboxed && !p.is_file() && !(cfg!(target_os = "macos") && exe.ends_with(".app") && p.exists()) { self.toast("That program was not found; it may have moved. Edit the game to update it."); return; }
+                if !sandboxed && !p.is_file() && !(cfg!(target_os = "macos") && exe.ends_with(".app") && p.exists()) { self.fail("That program was not found; it may have moved. Edit the game to update it."); return; }
                 let args = home::split_args(&args);
                 let win_exe_on_linux = cfg!(target_os = "linux") && exe.to_lowercase().ends_with(".exe");
                 let (prog, mut all): (String, Vec<String>) = if win_exe_on_linux { ("wine".into(), vec![exe.clone()]) }
@@ -1159,10 +1177,10 @@ impl HomeState {
                 let mut cmd = std::process::Command::new(prog); cmd.args(all);
                 if !sandboxed { if let Some(d) = &dir { cmd.current_dir(d); } }
                 match cmd.spawn() {
-                    Ok(_) => { pd_filter::net::log(&format!("Launched manual game {} ({})", g.name, exe)); if self.data.record_launch(appid) { self.dirty = true; } }
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => self.toast("That file is not marked executable; check its permissions."),
-                    Err(e) if win_exe_on_linux && e.kind() == std::io::ErrorKind::NotFound => self.toast("This is a Windows program: install Wine to run it."),
-                    Err(e) => { pd_filter::net::log(&format!("Could not launch {exe}: {e}")); self.toast("Could not launch this game (see the log)"); }
+                    Ok(_) => { sfx::want(sfx::Sound::Launch); pd_filter::net::log(&format!("Launched manual game {} ({})", g.name, exe)); if self.data.record_launch(appid) { self.dirty = true; } }
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => self.fail("That file is not marked executable; check its permissions."),
+                    Err(e) if win_exe_on_linux && e.kind() == std::io::ErrorKind::NotFound => self.fail("This is a Windows program: install Wine to run it."),
+                    Err(e) => { pd_filter::net::log(&format!("Could not launch {exe}: {e}")); self.fail("Could not launch this game (see the log)"); }
                 }
             }
             "store" | "achievements" | "community_hub" | "uninstall" | "launch" if self.data.game_ref(appid).map_or(true, |gr| self.sources.for_game(&gr.platform, &gr.platform_id).is_none() && pd_filter::sources::origin(&gr.platform, &gr.platform_id) != pd_filter::sources::Origin::Emulated) => self.toast(format!("{} games need their source, which is not built yet", plat_label_of(&g.platform))),
@@ -1181,8 +1199,8 @@ impl HomeState {
                 if pd_filter::sources::origin(&gr.platform, &gr.platform_id) == pd_filter::sources::Origin::Emulated {
                     if action == "launch" {
                         match pd_filter::emulators::launch(&self.data.root_dir(), &gr.platform, &gr.platform_id) {
-                            Ok(a) => { pd_filter::net::log(&format!("launch {} ({}): {:?}", gr.name, gr.platform, a)); self.do_action_for(Some(appid), a); if self.data.record_launch(appid) { self.dirty = true; } }
-                            Err(e) => { pd_filter::net::log(&format!("launch {} ({}) failed: {e}", gr.name, gr.platform)); self.toast(e) } }
+                            Ok(a) => { pd_filter::net::log(&format!("launch {} ({}): {:?}", gr.name, gr.platform, a)); sfx::want(sfx::Sound::Launch); self.do_action_for(Some(appid), a); if self.data.record_launch(appid) { self.dirty = true; } }
+                            Err(e) => { pd_filter::net::log(&format!("launch {} ({}) failed: {e}", gr.name, gr.platform)); self.fail(e) } }
                     } else { self.toast("An emulated game is not installed by Zest; remove its file to uninstall it"); }
                     return;
                 }
@@ -1203,7 +1221,7 @@ impl HomeState {
                     let (slot, ctx, g2) = (self.update_slot.clone(), self.companion_ctx.clone(), gr.clone());
                     std::thread::spawn(move || { let r = src.update_available(&g2); if let Ok(mut s) = slot.lock() { *s = Some((g2.appid, r)); } if let Some(c) = ctx { c.request_repaint(); } });
                 } else if action == "launch" {
-                    match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.toast(e) }
+                    match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
                 } else { match src.uninstall(&gr) {
                     Ok(a) => {
                         // an uninstaller was started (Windows): the game leaves the installed shelves once its entry or its folder is gone
@@ -1213,6 +1231,15 @@ impl HomeState {
                     Err(e) => self.toast(e) } }
             }
             "delete" => self.confirm = Some(appid),
+            s if s.starts_with("trailer:") => {
+                // "trailer:<number in the list>:<hd|sd>"
+                let mut part = s.splitn(3, ':').skip(1);
+                let (Some(n), Some(quality)) = (part.next().and_then(|n| n.parse::<usize>().ok()), part.next().and_then(pd_filter::trailers::Quality::from_key)) else { return };
+                if let Some(TrailerList::Got(list)) = self.trailers.get(&appid) {
+                    if let Some(t) = list.get(n) { let title = if t.name.to_lowercase().contains(&g.name.to_lowercase()) { t.name.clone() } else { format!("{}: {}", g.name, t.name) };
+                        self.play_trailer = Some(trailer_view::Ask { title, playlist: t.playlist.clone(), quality }); }
+                }
+            }
             s if s.starts_with("status:") => match self.data.set_status(appid, &s["status:".len()..]) { Ok(()) => {}, Err(e) => self.toast(format!("Could not save: {e}")) },
             "edit" => self.open_edit = Some(appid),
             "tooltip" => { self.tip_pin = Some(appid); }
@@ -1304,7 +1331,7 @@ struct Own {
     want_fullscreen: bool,
     shot: Option<(PathBuf, u32)>,
     intro: Option<intro::Run>,   // the startup intro (or a replay asked for), until it has dissolved into the page
-    play_intro: Option<bool>,   // a dialog asked to play the intro (with sound or not): started once its pass is over
+    play_intro: Option<(bool, Option<intro::Choice>)>,   // a dialog asked to play the intro (with sound or not; `None` = the active theme's): started once its pass is over
     shot_size: Option<(usize, usize)>,   // --screenshot renders at exactly this size, whatever size the compositor gives the window
     want_page: Option<Page>,
     home: Option<HomeState>,
@@ -1429,6 +1456,9 @@ struct Own {
     pass_limit: usize,
     next_wake: Option<Instant>,
     keep_drawing: bool,
+    /// A Steam trailer on screen, in place of the page.
+    trailer: Option<Box<trailer_view::View>>,
+    sfx: sfx::Cues,
     pad_cur: Option<i64>,   // the gamepad cursor's card
     lib_zoom: std::collections::HashMap<i64, (f32, egui::Rect)>,   // Library hover/gamepad zoom: 0..1 grow animation and the card's rectangle relative to the grid area
     lib_zoom_tex: std::collections::HashMap<i64, (egui::TextureHandle, u64)>,   // the card's pixels cut from the layer (and the cover epoch they were cut at)
@@ -1438,6 +1468,7 @@ struct Own {
     pad_nav: Option<usize>,   // the cursor is on the nav bar: 0 menu button, 1 to 3 the page tabs
     pad_bar: Option<usize>,   // the cursor is on the Library toolbar (an index into pad_bar_items)
     pad_nav_rects: Vec<egui::Rect>,   // the nav bar's four controls last frame (menu button, three tabs), so the pad can start on the one the mouse rests on
+    pad_empty: Option<egui::Rect>,   // the empty Library's Show All Games button
     pad_bar_items: Vec<egui::Rect>,   // the toolbar's controls last frame, left to right
     pad_menu: bool,   // the menu was opened with the pad: focus its first item
     pad_dir: Option<(egui::Id, gamepad::Nav)>,   // dialog: the focus and direction of the last Up/Down press, to fall back to Tab when egui's geometry finds nothing
@@ -1492,16 +1523,20 @@ impl Own {
             if self.tier_job.is_some() { ui.label(egui::RichText::new("Preparing covers for this size\u{2026}").weak()); }
         });
         if self.view_open { self.view_panel(ui); }
+        self.pad_empty = None;
         if self.list_mode { self.list_ui(ui, grid); return; }
-        if self.lib_loaded && self.lib_full.as_ref().map_or(false, |(g, _)| g.is_empty()) {
-            // nothing passes the filter and the hidden libraries (the page's `library-empty-state`)
+        if self.lib_loaded && self.lib_full.is_some() && self.core.games.is_empty() {
+            // nothing passes the filter, the hidden libraries or the search (the page's `library-empty-state`)
             let r = ui_kit::rem(ui.ctx());
             ui.vertical_centered(|ui| {
                 ui.add_space(6.0 * r);
                 ui.label(egui::RichText::new("No games to show.").size(1.1 * r));
                 if self.lib_head.filtered || !self.search.trim().is_empty() {
                     ui.add_space(1.0 * r);
-                    if ui_kit::toolbar_button(ui, "Show All Games", false, r).clicked() { self.want_show_all = true; }
+                    let b = ui_kit::toolbar_button(ui, "Show All Games", false, r);
+                    if b.clicked() { self.want_show_all = true; }
+                    self.pad_empty = Some(b.rect);
+                    if self.pad_show && self.pad_nav.is_none() && self.pad_bar.is_none() && !self.menu_open && self.pad_free() { self.pad_ring_draw(ui.ctx(), b.rect.expand(2.0), ui.ctx().content_rect(), false, 4.0); }
                 }
             });
             *grid = Some((egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, 1.0)), 0.0));   // the frame needs a grid rectangle even when there are no cards (as the list view gives one)
@@ -2384,6 +2419,7 @@ impl Own {
             });
         });
         let outside = ui.input(|i| i.pointer.any_pressed()) && ui.input(|i| i.pointer.interact_pos()).map_or(false, |p| !resp.response.rect.contains(p) && !button.contains(p));
+        if outside { sfx::want(sfx::Sound::Back); }
         if outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.menu_open = false; }
         if let Some(c) = chosen { self.menu_open = false; self.menu_action = Some(c); }
     }
@@ -2881,7 +2917,7 @@ impl Own {
                 match out {
                     settings_dialog::SettingsOut::None => Some(Modal::Settings(d)),
                     settings_dialog::SettingsOut::Close => None,
-                    settings_dialog::SettingsOut::PlayIntro { sound } => { self.play_intro = Some(sound); Some(Modal::Settings(d)) }
+                    settings_dialog::SettingsOut::PlayIntro { sound, choice } => { self.play_intro = Some((sound, choice)); Some(Modal::Settings(d)) }
                     settings_dialog::SettingsOut::Menu(k) => { self.menu_action = Some(k); None }
                     settings_dialog::SettingsOut::Appearance(a) => {
                         use appearance::AppearanceOut as A;
@@ -2896,6 +2932,7 @@ impl Own {
                                 hs.base = None; self.layer = Layer::new();   // the pages keep a finished copy of the background and panels: drop it so the change shows at once
                                 hs.dirty = true;
                             }
+                            A::PreviewIntro(_) | A::IntroOn => {}   // the settings dialog turns these into its own
                             A::Live(vars) => {
                                 // the Theme Editor's draft, shown at once and not saved (closing the editor reloads the saved theme)
                                 self.theme = theme::Theme::from_pairs(&vars);
@@ -3268,7 +3305,7 @@ impl Own {
                     });
                 });
                 if let Some(on) = at_start { hs.data.save_pref("intro", serde_json::json!(on)); }
-                if play { self.play_intro = Some(hs.data.state_bool("intro_sound", true)); }
+                if play { self.play_intro = Some((hs.data.state_bool("intro_sound", true), None)); }
                 if out.closed { hs.data.save_pref("whats_new_seen", serde_json::json!(pd_filter::updater::VERSION)); None } else { Some(Modal::WhatsNew { sections }) }
             }
             Modal::RolledBack(n) => {
@@ -3458,7 +3495,7 @@ impl Own {
         let hresp = ui.interact(hb, ui.id().with("hamburger"), egui::Sense::click());
         if hresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         self.pad_nav_rects.clear(); self.pad_nav_rects.push(hb);
-        if hresp.clicked() { self.menu_open = !self.menu_open; }
+        if hresp.clicked() { self.menu_open = !self.menu_open; if !self.menu_open { sfx::want(sfx::Sound::Back); } }
         if self.pad_nav == Some(0) { self.pad_ring_draw(ui.ctx(), hb.shrink2(egui::vec2(4.0, bar_h * 0.12)), screen, false, 4.0); }
         let hcol = if hresp.hovered() || self.menu_open { col(t.accent) } else { col(t.text_secondary) };
         for k in 0..3 { let y = rect.center().y - font * 0.34 + k as f32 * font * 0.34; ui.painter().line_segment([egui::pos2(rect.left() + pad + 10.0, y), egui::pos2(rect.left() + pad + 10.0 + glyph_w, y)], egui::Stroke::new(1.3_f32, hcol)); }
@@ -3615,6 +3652,50 @@ impl Own {
         clicked
     }
 
+    fn ask_trailers(appid: i64) -> TrailerList {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(pd_filter::trailers::list(&pd_filter::net::UreqHttp::new(), appid)); });
+        TrailerList::Asking(rx)
+    }
+
+    /// The card menu's list of a game's trailers: each name with its HD and SD buttons. True = the focus is on one of them.
+    fn trailer_rows(ui: &mut egui::Ui, list: &mut TrailerList, chosen: &mut Option<String>, accent: egui::Color32, r: f32) -> bool {
+        if let TrailerList::Asking(rx) = list {
+            match rx.try_recv() {
+                Ok(Ok(got)) => *list = TrailerList::Got(got),
+                Ok(Err(e)) => *list = TrailerList::Failed(e),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(100)),
+                Err(_) => *list = TrailerList::Failed("The list could not be read.".into()),
+            }
+        }
+        let note = |ui: &mut egui::Ui, t: &str| { ui.horizontal_wrapped(|ui| { ui.add_space(r); ui.label(ui_kit::muted(t, 0.82 * r)); }); };
+        let mut inside = false;
+        match list {
+            TrailerList::Asking(_) => note(ui, "Loading\u{2026}"),
+            TrailerList::Failed(e) => note(ui, e),
+            TrailerList::Got(t) if t.is_empty() => note(ui, "Steam lists no trailers for this game."),
+            TrailerList::Got(t) => {
+                egui::ScrollArea::vertical().id_salt("trailer_rows").max_height(20.0 * r).show(ui, |ui| {
+                    for (n, trailer) in t.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(0.8 * r);
+                            ui.allocate_ui_with_layout(egui::vec2(15.5 * r, 1.7 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_width(15.5 * r);
+                                ui.add(egui::Label::new(egui::RichText::new(&trailer.name).size(0.82 * r).color(ui_kit::TEXT())).truncate()).on_hover_text(&trailer.name);
+                            });
+                            for (label, quality) in [("HD", pd_filter::trailers::Quality::Hd), ("SD", pd_filter::trailers::Quality::Sd)] {
+                                let b = ui_kit::pill(ui, label, false, accent, 0.72 * r);
+                                if b.clicked() { *chosen = Some(format!("trailer:{n}:{}", quality.key())); }
+                                inside |= b.has_focus();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        inside
+    }
+
     /// The context menu and the toast. Returns a menu pick as (action, appid); status picks are "status:<name>".
     fn home_popups(ui: &mut egui::Ui, hs: &mut HomeState) -> (Option<(String, i64)>, Option<(i64, bool)>) {
         
@@ -3703,8 +3784,11 @@ impl Own {
                 let caps = hs.data.game_ref(appid).and_then(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).map(|s| s.caps())).unwrap_or_default();
                 let r = ui_kit::rem(ui.ctx());
                 let accent = hs.accent;
-                let (mut chosen, mut comp): (Option<String>, Option<egui::Rect>) = (None, None);
-                let mut comp_hot = false;
+                let (mut chosen, mut comp, mut film): (Option<String>, Option<egui::Rect>, Option<egui::Rect>) = (None, None, None);
+                let mut want: Option<Sub> = None;
+                let steam = g.platform == "steam" && appid > 0;
+                // a list stays open while the pointer is on it
+                let over_sub = hs.pointer.zip(hs.sub_rect).map_or(false, |(p, rr)| rr.contains(p));
                 let resp = egui::Area::new(egui::Id::new("card_menu")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ui.ctx(), |ui| {
                     ui_kit::menu_frame(r).show(ui, |ui| {
                         ui.set_width(13.125 * r);
@@ -3720,43 +3804,50 @@ impl Own {
                         if caps.community_page { let rr = ui_kit::menu_row(ui, "\u{2709}", "Community Hub", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("community_hub".into()); } }
                         let c = ui_kit::menu_row(ui, "\u{2714}", "Completion Status", ui_kit::TEXT(), true, r);
                         comp = Some(c.rect); main_ids.push(c.id);
+                        let t = steam.then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
+                        if let Some(t) = &t { film = Some(t.rect); main_ids.push(t.id); }
                         let rr = ui_kit::menu_row(ui, "\u{270E}", "Edit Game", ui_kit::TEXT(), false, r); main_ids.push(rr.id);
                         if rr.clicked() { chosen = Some("edit".into()); }
                         if g.installed { let rr = ui_kit::menu_row(ui, "\u{232B}", "Uninstall Game", red, false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("uninstall".into()); } }
                         let rr = ui_kit::menu_row(ui, "\u{2715}", "Delete Game", red, false, r); main_ids.push(rr.id);
                         if rr.clicked() { chosen = Some("delete".into()); }
-                        // the status list opens under the pointer or when the pad is on the row (or already inside the list). Focus on something that is not a row of this menu is inside the
-                        // list: it must stay open then, or the row the pad just moved to vanishes, the focus is lost and falls back to the first row (Right into the list).
+                        // a list opens under the pointer or when the pad is on its row, and stays while it is inside the list. Focus on something that is not a row of this
+                        // menu is inside the list: it must stay open then, or the row the pad just moved to vanishes, the focus is lost and falls back to the first row.
                         let f = ui.memory(|m| m.focused());
-                        comp_hot = c.hovered() || f == Some(c.id) || ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("card_sub_focus"))).unwrap_or(false) || f.map_or(false, |f| !main_ids.contains(&f));
+                        let on = |row: &egui::Response| row.hovered() || f == Some(row.id);
+                        let inside = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("card_sub_focus"))).unwrap_or(false) || f.map_or(false, |f| !main_ids.contains(&f));
+                        want = if on(&c) { Some(Sub::Status) } else if t.as_ref().map_or(false, on) { Some(Sub::Trailers) } else if inside || over_sub { hs.sub_kind } else { None };
                     });
                 });
                 let main_rect = resp.response.rect;
                 let mut full = main_rect;
-                // the status submenu opens to the right while the pointer is on its row or on the submenu itself
-                let over = |rect: Option<egui::Rect>| hs.pointer.zip(rect).map_or(false, |(p, rr)| rr.contains(p));
-                if let Some(cr) = comp {
-                    if comp_hot || over(hs.sub_rect) {
-                        let sub_w = 10.0 * r;
-                        let screen = ui.ctx().content_rect();
-                        let x = if main_rect.max.x + sub_w + 4.0 < screen.max.x { main_rect.max.x - 1.0 } else { main_rect.min.x - sub_w + 1.0 };
-                        let sub = egui::Area::new(egui::Id::new("card_menu_sub")).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, cr.min.y - 4.0)).show(ui.ctx(), |ui| {
-                            ui_kit::menu_frame(r).show(ui, |ui| {
-                                ui.set_width(sub_w);
-                                let mut inside = false;
-                                for st in ["Never Played", "Unfinished", "Beaten", "Completed", "Won't Play"] {
+                // the list opens beside its row
+                if want != hs.sub_kind { hs.sub_rect = None; }
+                hs.sub_kind = want;
+                let row_rect = match want { Some(Sub::Status) => comp, Some(Sub::Trailers) => film, None => None };
+                if let Some((kind, cr)) = want.zip(row_rect) {
+                    let sub_w = if kind == Sub::Status { 10.0 * r } else { 24.0 * r };
+                    let screen = ui.ctx().content_rect();
+                    let x = if main_rect.max.x + sub_w + 4.0 < screen.max.x { main_rect.max.x - 1.0 } else { main_rect.min.x - sub_w + 1.0 };
+                    let sub = egui::Area::new(egui::Id::new(("card_menu_sub", kind == Sub::Status))).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, cr.min.y - 4.0)).constrain(true).show(ui.ctx(), |ui| {
+                        ui_kit::menu_frame(r).show(ui, |ui| {
+                            ui.set_width(sub_w);
+                            let mut inside = false;
+                            match kind {
+                                Sub::Status => for st in ["Never Played", "Unfinished", "Beaten", "Completed", "Won't Play"] {
                                     let on = g.status == st;
                                     let row = ui_kit::menu_row(ui, if on { "\u{2713}" } else { "" }, st, if on { accent } else { ui_kit::TEXT() }, false, r);
                                     if row.clicked() { chosen = Some(format!("status:{st}")); }
                                     inside |= ui.memory(|m| m.focused()) == Some(row.id);
-                                }
-                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("card_sub_focus"), inside));
-                            });
+                                },
+                                Sub::Trailers => inside = Self::trailer_rows(ui, hs.trailers.entry(appid).or_insert_with(|| Self::ask_trailers(appid)), &mut chosen, accent, r),
+                            }
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("card_sub_focus"), inside));
                         });
-                        hs.sub_rect = Some(sub.response.rect);
-                        full = full.union(sub.response.rect);
-                    } else { hs.sub_rect = None; ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("card_sub_focus"), false)); }
-                }
+                    });
+                    hs.sub_rect = Some(sub.response.rect);
+                    full = full.union(sub.response.rect);
+                } else { hs.sub_rect = None; ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("card_sub_focus"), false)); }
                 if let Some(k) = chosen { pick = Some((k, appid)); }
                 hs.menu_rect = Some(full);
             } else { hs.menu = None; }
@@ -3799,8 +3890,9 @@ impl Own {
         let navs = if gamepad::enabled() { navs } else { Vec::new() };   // Settings > Gamepad > off: the pad does nothing here
         let navs = if gamepad::testing() { if !navs.is_empty() { eprintln!("gamepad: {} press(es) ignored (Controller test is on)", navs.len()); } Vec::new() } else { navs };   // Settings > Gamepad > TEST BUTTONS: nothing reaches Zest
         if !self.pad_free() || std::env::var_os("ZEST_PAD_ANY").is_some() { let waiting = { static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new(); let wait: u64 = std::env::var("ZEST_PAD_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0); START.get_or_init(Instant::now).elapsed().as_millis() < wait as u128 };   // test hook: hold the keys until a dialog has loaded
-        let keys = if waiting { String::new() } else { let mut g = SHOT_PAD.lock().unwrap(); let mut it = g.chars(); let first: String = it.next().into_iter().collect(); *g = it.collect(); first }; if !keys.is_empty() { if let Ok(mut q) = self.pad_queue.lock() { for c in keys.chars() { let n = match c { 'u' => Nav::Up, 'd' => Nav::Down, 'l' => Nav::Left, 'r' => Nav::Right, 'a' => Nav::Confirm, 'b' => Nav::Back, _ => continue }; q.push_back((n, true)); q.push_back((n, false)); } } } }
+        let keys = if waiting { String::new() } else { let mut g = SHOT_PAD.lock().unwrap(); let mut it = g.chars(); let first: String = it.next().into_iter().collect(); *g = it.collect(); first }; if !keys.is_empty() { if let Ok(mut q) = self.pad_queue.lock() { for c in keys.chars() { let n = match c { 'u' => Nav::Up, 'd' => Nav::Down, 'l' => Nav::Left, 'r' => Nav::Right, 'a' => Nav::Confirm, 'b' => Nav::Back, 'm' => Nav::Select, _ => continue }; q.push_back((n, true)); q.push_back((n, false)); } } } }
         if !window.has_focus() && self.shot.is_none() { return out; }
+        { let (open, typing) = (self.sound_open(), self.typing()); self.sfx.pad(&navs, open, typing, self.pad_show || self.ctx.memory(|m| m.focused()).is_some()); }
         // test hook (--script): one mouse or keyboard action every fourth frame, after the wait
         if self.shot_size.is_some() {
             static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -4172,6 +4264,10 @@ impl Own {
                     if let Some(h) = h { self.ctx.memory_mut(|m| m.request_focus(h)); self.ctx.request_repaint(); continue; }
                 }
             }
+            // a dialog with a column of its own (Edit: the artwork) is entered, walked and left by its own rules
+            if pressed && self.pad_show && !self.pad_typing && !self.menu_open && !self.pad_free() && !egui::Popup::is_any_open(&self.ctx) {
+                if let Some(to) = self.pad_column_step(n) { self.ctx.memory_mut(|m| m.request_focus(to)); self.ctx.request_repaint(); continue; }
+            }
             if text_id.is_some() && !self.menu_open {
                 fn tap(raw: &mut egui::RawInput, k: egui::Key, mods: egui::Modifiers) { for pr in [true, false] { raw.events.push(egui::Event::Key { key: k, physical_key: Some(k), pressed: pr, repeat: false, modifiers: mods }); } }
                 if !self.pad_typing {
@@ -4199,18 +4295,18 @@ impl Own {
             // Select (PlayDate's Back button) opens and closes the menu, on any page, but never from inside a dialog
             if n == Nav::Select {
                 if pressed {
-                    if self.menu_open { self.menu_open = false; self.pad_menu = false; }
+                    if self.menu_open { self.menu_open = false; self.pad_menu = false; sfx::want(sfx::Sound::Back); }
                     else if free_any { self.pad_nav = None; self.pad_bar = None; self.menu_open = true; self.pad_menu = true; }
                 }
                 continue;
             }
             if free_any {
                 if matches!(n, Nav::PagePrev | Nav::PageNext | Nav::Back) {
-                    // LB / RB switch the page, B opens the menu (or leaves the nav bar)
+                    // LB / RB switch the page, B leaves the nav bar or Library toolbar (the menu belongs to Back / Select)
                     if pressed {
                         let here = PAGES.iter().position(|p| *p == self.page).unwrap_or(0);
                         match n {
-                            Nav::Back => { if self.pad_bar.is_some() { self.pad_bar = None; } else if self.pad_nav.is_some() { self.pad_nav = None; } else { self.menu_open = true; self.pad_menu = true; } }
+                            Nav::Back => { if self.pad_bar.take().is_some() || self.pad_nav.take().is_some() { sfx::want(sfx::Sound::Back); } }
                             _ => {
                                 let to = if n == Nav::PagePrev { here.saturating_sub(1) } else { (here + 1).min(2) };
                                 if to != here { self.want_page = Some(PAGES[to]); self.pad_cur = None; self.pad_nav = None; self.pad_bar = None; }
@@ -4235,7 +4331,8 @@ impl Own {
                             Nav::Left => self.pad_bar = Some(i.saturating_sub(1)),
                             Nav::Right => self.pad_bar = Some((i + 1).min(last)),
                             Nav::Up => { self.pad_bar = None; self.pad_nav = Some(self.page_nav_index()); }
-                            Nav::Down => self.pad_bar = None,
+                            // nothing to go down to on an empty page without its button: stay
+                            Nav::Down => if !self.core.games.is_empty() || self.pad_empty.is_some() { self.pad_bar = None; },
                             Nav::Confirm => if let Some(rc) = self.pad_bar_items.get(i) {
                                 let pos = rc.center();
                                 raw.events.push(egui::Event::PointerMoved(pos));
@@ -4286,6 +4383,35 @@ impl Own {
             if let Some(key) = gamepad::egui_key(n) { raw.events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Default::default() }); }
         }
         out
+    }
+
+    fn sound_open(&self) -> bool { self.menu_open || !self.pad_free() }
+    fn typing(&self) -> bool { self.ctx.memory(|m| m.focused()).is_some_and(|id| egui::text_edit::TextEditState::load(&self.ctx, id).is_some()) }
+    fn sound_input(&mut self, events: &[egui::Event]) {
+        let (open, typing, focused) = (self.sound_open(), self.typing(), self.ctx.memory(|m| m.focused()).is_some());
+        self.sfx.events(events, open, typing, focused);
+    }
+    /// After each frame: what it did is turned into at most one sound.
+    fn sound_tick(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.ctx.memory(|m| m.focused()), self.pad_show, self.pad_cur, self.pad_nav, self.pad_bar, self.list_sel, self.page_nav_index()).hash(&mut h);
+        // only a control is heard: text that can be selected and dialog backdrops also take clicks, but never the focus
+        let clicked = self.ctx.interaction_snapshot(|i| i.clicked).and_then(|id| self.ctx.read_response(id)).is_some_and(|r| r.sense.is_focusable());
+        let setting = self.home.as_ref().map_or((false, 0), |h| (h.data.state_bool("sfx", false), h.data.state_json().get("sfx_volume").and_then(|v| v.as_u64()).unwrap_or(sfx::DEFAULT_VOLUME)));
+        let off: Vec<&str> = self.home.as_ref().and_then(|h| h.data.state_json().get("sfx_off")).and_then(|v| v.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str()).collect());
+        self.sfx.finish(clicked, h.finish(), setting, &off, &self.root);
+    }
+
+    fn pad_column_step(&self, n: gamepad::Nav) -> Option<egui::Id> {
+        let (seen, layer, area) = self.ctx.data(|d| d.get_temp::<(u64, egui::LayerId, egui::Rect)>(egui::Id::new("zest_pad_column")))?;
+        if self.ctx.cumulative_frame_nr().saturating_sub(seen) > 2 { return None; }
+        let cur = self.ctx.read_response(self.ctx.memory(|m| m.focused())?).filter(|r| r.layer_id == layer)?;
+        let xywh = |r: egui::Rect| [r.min.x, r.min.y, r.width(), r.height()];
+        let others: Vec<egui::Response> = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter(|o| *o != cur.id).filter_map(|o| self.ctx.read_response(o))
+            .filter(|r| r.layer_id == layer && r.sense.is_focusable()).collect();
+        let rects: Vec<[f32; 4]> = others.iter().map(|r| xywh(r.rect)).collect();
+        padnav::column_step(xywh(cur.rect), &rects, xywh(area), n).map(|i| others[i].id)
     }
 
     fn page_nav_index(&self) -> usize { match self.page { Page::Home => 1, Page::Library => 2, Page::Pick => 3 } }
@@ -4420,6 +4546,7 @@ impl Own {
                   else { self.egui_winit.as_mut().unwrap().take_egui_input(window) };
         let mut raw = raw;
         let pad_navs = self.pad_take(window, &mut raw, true);
+        self.sound_input(&raw.events);
         if let Some((x, y)) = self.shot_hover { raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y))); hs.pointer = Some(egui::pos2(x, y)); }
         if self.shot_hover.is_some() && hs.size.0 > 0 && settled { if let Some(n) = self.shot_wheel.take() { raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -40.0 * n), modifiers: Default::default(), phase: egui::TouchPhase::Move }); } }
         if !on_pick {
@@ -4743,7 +4870,7 @@ impl Own {
             intro::over(&mut self.intro, &window, buffer, w, h);
             if let Some((path, n)) = &mut self.shot {
                 if settled && hs.covers.pending() == 0 && !covers_changed && hs.live_rx.is_none() && self.pag.as_ref().map_or(true, |p| p.settled()) && self.miam.as_ref().map_or(true, |m| m.settled()) && self.blaeo.as_ref().map_or(true, |b| b.settled()) { *n += 1; }
-                if *n >= 8 + 2 * SHOT_PAD_N.load(std::sync::atomic::Ordering::Relaxed) as u32 && SHOT_PAD.lock().unwrap().is_empty() && SHOT_SCRIPT.lock().unwrap().is_empty() {
+                if *n >= 8 + 2 * SHOT_PAD_N.load(std::sync::atomic::Ordering::Relaxed) as u32 && SHOT_PAD.lock().unwrap().is_empty() && SHOT_SCRIPT.lock().unwrap().is_empty() && !hs.trailers.values().any(|t| matches!(t, TrailerList::Asking(_))) {
                     let rgb: Vec<u8> = buffer.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
                     image::RgbImage::from_raw(w as u32, h as u32, rgb).unwrap().save(&path).unwrap();
                     for b in &boxes { println!("  shelf {:<18} {:>2} cards shown (of {}), card box {}x{} px at ({},{}), shelf box y {}..{}", hs.data.shelves[b.idx].id, b.cards.len(), hs.data.shelves[b.idx].games.len(), b.cards.first().map_or(0, |c| c.w), b.cards.first().map_or(0, |c| c.h), b.cards.first().map_or(0, |c| c.x), b.cards.first().map_or(0, |c| c.y), b.y, b.y + b.h); }
@@ -4758,7 +4885,9 @@ impl Own {
         }
         if std::env::var_os("HOME_TIMING").is_some() && (animating || !hs.hover.is_empty()) { eprintln!("frame {:.1} ms", t_frame.elapsed().as_secs_f32() * 1000.0); }
         let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
-        if !self.healthy_marked && self.shot.is_none() { self.healthy_marked = true; let r = self.root.clone(); std::thread::spawn(move || { pd_filter::rollback_marker::housekeeping(&r); if let Ok(exe) = std::env::current_exe() { pd_filter::selfupdate::cleanup(&r, &exe); } if pd_filter::rollback_marker::mark_healthy(&r) { eprintln!("update marker cleared: this version started"); } }); }
+        if !self.healthy_marked && self.shot.is_none() { self.healthy_marked = true; let r = self.root.clone(); std::thread::spawn(move || { pd_filter::rollback_marker::housekeeping(&r); if let Ok(exe) = std::env::current_exe() { pd_filter::selfupdate::cleanup(&r, &exe); } if pd_filter::rollback_marker::mark_healthy(&r) { eprintln!("update marker cleared: this version started"); }
+            // an update made by a version without it did not bring the video player along (a build run from source uses the system's ffmpeg)
+            if !pd_filter::updater::VERSION.ends_with("-dev") { match pd_filter::ffmpeg::fetch_if_missing(&pd_filter::net::UreqHttp::new(), &r) { Ok(true) => pd_filter::net::log("ffmpeg downloaded"), Ok(false) => {} Err(e) => pd_filter::net::log(&format!("ffmpeg download: {e}")) } } }); }
         let keep = hold || hs.covers.pending() > 0 || hs.pick.take_redraw() || !hs.pick.is_revealed() || self.shot.is_some() || covers_changed || clicked.is_some() || acted || animating || delay == Duration::ZERO;
         self.keep_drawing = keep;
         self.next_wake = if keep { None } else if !settled || self.bg.size != (w, h) { Some(Instant::now() + Duration::from_millis(130)) } else if delay < Duration::from_secs(3600) { Some(Instant::now() + delay) } else { None };
@@ -4848,11 +4977,91 @@ impl Own {
             }
             return;
         }
-        let mut surf = self.surface.as_mut().unwrap().buffer_mut().unwrap();
+        let (w, h) = run.present_size(w, h);
+        let surface = self.surface.as_mut().unwrap();
+        surface.resize(NonZeroU32::new(w as u32).unwrap(), NonZeroU32::new(h as u32).unwrap()).ok();
+        let mut surf = surface.buffer_mut().unwrap();
         run.paint(&mut surf, w, h);
         let stale = self.auto.is_none() && !WINDOW_SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) && reveal_window(window);
         if !stale { surf.present().ok(); finish_reveal(window); run.presented(); }
         self.next_wake = Some(began + intro::FRAME);
+    }
+
+    /// A frame of a trailer. Space or a click pauses, the arrows skip 10 seconds, M mutes, Esc closes; on a controller A pauses, B closes,
+    /// left and right (or the bumpers) skip, and Select mutes.
+    fn trailer_frame(&mut self, window: &Window, w: usize, h: usize) {
+        use gamepad::Nav;
+        use trailer_view::Do;
+        let began = Instant::now();
+        let Some(mut view) = self.trailer.take() else { return };
+        let mut raw = if self.shot_size.is_some() { egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))), ..Default::default() } }
+            else { self.egui_winit.as_mut().unwrap().take_egui_input(window) };
+        let mut acts: Vec<Do> = Vec::new();
+        let navs: Vec<(Nav, bool)> = self.pad_queue.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        if gamepad::enabled() && window.has_focus() {
+            for (nav, _) in navs.into_iter().filter(|n| n.1) {
+                match nav {
+                    Nav::Confirm | Nav::Start => acts.push(Do::Pause),
+                    Nav::Back => acts.push(Do::Close),
+                    Nav::Left | Nav::PagePrev => acts.push(Do::Back),
+                    Nav::Right | Nav::PageNext => acts.push(Do::Forward),
+                    Nav::Select => acts.push(Do::Mute),
+                    _ => view.stir(),
+                }
+            }
+        }
+        if raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::Key { .. })) { view.stir(); }
+        if view.update((w, h)) { acts.push(Do::Close); }
+        let accent = egui::Color32::from_rgb(self.theme.accent.0, self.theme.accent.1, self.theme.accent.2);
+        let ctx = self.ctx.clone();
+        raw.focused = true;
+        let out = ctx.run_ui(raw, |ui| {
+            // taken before the bar's buttons see them, so a key never does two things
+            ui.input_mut(|i| for (key, what) in [(egui::Key::Escape, Do::Close), (egui::Key::Space, Do::Pause), (egui::Key::ArrowLeft, Do::Back), (egui::Key::ArrowRight, Do::Forward), (egui::Key::M, Do::Mute)] {
+                if i.consume_key(egui::Modifiers::NONE, key) { acts.push(what); }
+            });
+            if let Some(what) = view.bar(ui, accent) { acts.push(what); }
+            let on_picture = ui.input(|i| i.pointer.primary_clicked()) && ui.ctx().input(|i| i.pointer.interact_pos()).map_or(false, |p| ui.ctx().layer_id_at(p).map_or(true, |l| l.order == egui::Order::Background));
+            if on_picture { acts.push(Do::Pause); }
+        });
+        if let Some(st) = self.egui_winit.as_mut() { st.handle_platform_output(window, out.platform_output); }
+        let mut close = false;
+        for a in acts { close |= view.act(a, (w, h)); }
+        let ppp = out.pixels_per_point;
+        let bar = view.bar_shown();
+        let prims = if bar { ctx.tessellate(out.shapes, ppp) } else { Vec::new() };
+        // macOS stretches a smaller picture itself (patches/softbuffer-macos-display.patch): used whenever nothing is drawn over it
+        let (pw, ph) = match view.picture_size() { Some(s) if cfg!(target_os = "macos") && !bar && self.shot_size.is_none() => s, _ => (w, h) };
+        let mut local: Vec<u32> = Vec::new();
+        let mut surf = None;
+        if self.shot_size.is_some() { local = vec![0u32; pw * ph]; } else {
+            let surface = self.surface.as_mut().unwrap();
+            surface.resize(NonZeroU32::new(pw as u32).unwrap(), NonZeroU32::new(ph as u32).unwrap()).ok();
+            surf = Some(surface.buffer_mut().unwrap());
+        }
+        let buffer: &mut [u32] = match surf.as_mut() { Some(b) => &mut b[..], None => &mut local[..] };
+        view.paint(buffer, pw, ph);
+        let mut bref = BufferMutRef::new(bytemuck::cast_slice_mut(buffer), pw, ph);
+        self.renderer.render(&mut bref, &prims, &out.textures_delta, ppp);
+        // test hook: a screenshot of a trailer waits for it to be two seconds in
+        if let Some((path, _)) = self.shot.as_ref().filter(|_| view.picture_size().is_some() && view.position() > 2.0) {
+            let rgb: Vec<u8> = buffer.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+            image::RgbImage::from_raw(pw as u32, ph as u32, rgb).unwrap().save(path).unwrap();
+            println!("screenshot {}x{} -> {}", pw, ph, path.display());
+            std::process::exit(0);
+        }
+        if let Some(b) = surf { b.present().ok(); }
+        if close {
+            self.layer.valid = false;
+            if let Some(hs) = self.home.as_mut() { hs.dirty = true; }
+            if let Ok(mut q) = self.pad_queue.lock() { q.clear(); }
+            self.next_wake = None;
+            window.request_redraw();
+        } else {
+            self.trailer = Some(view);
+            self.keep_drawing = false;
+            self.next_wake = Some(began + Duration::from_micros(16_667));
+        }
     }
 
     fn frame(&mut self, el: &ActiveEventLoop) {
@@ -4866,11 +5075,17 @@ impl Own {
         if self.shot_size.is_none() { self.surface.as_mut().unwrap().resize(NonZeroU32::new(w as u32).unwrap(), NonZeroU32::new(h as u32).unwrap()).ok(); }
 
         if self.shot_size.is_none() { self.track_window(&window, w, h); }
-        if let Some(sound) = self.play_intro.take() {
+        if let Some((sound, choice)) = self.play_intro.take() {
             if let Ok(mut q) = self.pad_queue.lock() { q.clear(); }   // the press that asked for it must not skip it
-            self.intro = Some(intro::Run::new(sound && self.shot_size.is_none()));
+            let choice = choice.unwrap_or_else(|| theme::intro_choice(&self.root, &theme::read_vars(&self.root)));
+            self.intro = Some(intro::Run::new(&self.root, choice, sound && self.shot_size.is_none()));
         }
         if self.intro.as_ref().map_or(false, |i| i.playing()) { self.intro_frame(&window, w, h); return; }
+        if let Some(ask) = self.home.as_mut().and_then(|h| h.play_trailer.take()) {
+            if let Ok(mut q) = self.pad_queue.lock() { q.clear(); }   // the press that asked for it must not pause it
+            self.trailer = Some(Box::new(trailer_view::View::new(self.root.clone(), ask, self.shot_size.is_none())));
+        }
+        if self.trailer.is_some() { self.trailer_frame(&window, w, h); return; }
         if std::mem::take(&mut self.want_fullscreen) { window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(winit::window::Fullscreen::Borderless(None)) }); }
         self.bg.update(w, h);
         if !self.cjk_done && self.home.as_ref().map_or(false, |h| h.data.has_cjk()) { theme::install_fonts(&self.ctx, true); self.cjk_done = true; }
@@ -4903,6 +5118,7 @@ impl Own {
         if let (Some(h), Some((id, _))) = (hs.as_mut(), self.edit_arg.take()) { h.open_edit = Some(id); if let Some((_, k)) = self.crop_arg.take() { self.crop = crop_dialog::CropDialog::open(&self.ctx, &h.data.root_dir(), id, k); } }
         let mut raw = self.egui_winit.as_mut().unwrap().take_egui_input(&window);
         let pad_navs = self.pad_take(&window, &mut raw, true);
+        self.sound_input(&raw.events);
         self.lib_pad_refocus();
         if self.shot_size.is_some() { raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))); }
         if self.shot.as_ref().map_or(false, |s| s.1 >= 2) { if let Some(o) = self.shot_switch.take() { self.view_changes.push(("artwork_orientation", serde_json::json!(o))); if let Some((p, _)) = self.shot.as_mut().map(|s| (s.0.clone(), 0)) { let _ = p; } if let Some(s) = self.shot.as_mut() { s.1 = 0; } } }
@@ -4986,6 +5202,14 @@ impl Own {
                 use gamepad::Nav;
                 let live: Vec<&grid_core::Row> = self.core.rows.iter().filter(|r| r.count > 0).collect();
                 let rows: Vec<(usize, usize)> = live.iter().map(|r| (r.first, r.count)).collect();
+                if rows.is_empty() {
+                    // no cards: the one thing below the toolbar is Show All Games, when a filter or search emptied the page; without it the cursor goes back up
+                    for n in pad_navs.iter().copied() {
+                        let was_hidden = !std::mem::replace(&mut self.pad_show, true);
+                        if n == Nav::Up || self.pad_empty.is_none() { if self.pad_bar_items.is_empty() { self.pad_nav = Some(self.page_nav_index()); } else { self.pad_bar = Some(self.pad_bar_items.len() / 2); } }
+                        else if n == Nav::Confirm && !was_hidden { self.want_show_all = true; sfx::want(sfx::Sound::Press); }
+                    }
+                }
                 if let (false, Some((rect, mut sy))) = (rows.is_empty(), self.lib_grid) {
                     let cw = self.core.card_w;
                     let page_rows = ((rect.height() / row_height(cw)) as usize).saturating_sub(1).max(1);
@@ -5446,7 +5670,7 @@ impl ApplicationHandler for Own {
         }
         match ev {
             WindowEvent::CloseRequested => { self.leave(el) }
-            WindowEvent::RedrawRequested => { LAST_FRAME_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed); let t0 = Instant::now(); self.frame(el); if std::env::var_os("ZEST_FRAME_MS").is_some() { eprintln!("frame {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); } }
+            WindowEvent::RedrawRequested => { LAST_FRAME_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed); let t0 = Instant::now(); self.frame(el); self.sound_tick(); if std::env::var_os("ZEST_FRAME_MS").is_some() { eprintln!("frame {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); } }
             other => {
                 if let winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } = &other { self.ctx.set_zoom_factor(1.0 / *scale_factor as f32); }   // moved to another screen: still one point per physical pixel
                 if let (Some(w), Some(st)) = (self.window.clone(), self.egui_winit.as_mut()) {
@@ -5605,7 +5829,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     ctx.all_styles_mut(|s| s.interaction.select_word_on_press = true);
     ctx.all_styles_mut(|s| s.spacing.scroll.fade.strength = 0.0);   // egui's gradient at the edge of every scroll area faded the buttons that sat there
     let loaded = load_sources(&root);
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
@@ -5649,12 +5873,12 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     theme::install_fonts(&ctx, false);
     let now = Instant::now();
     let mut app = Own {
-        window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None,
+        window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None, trailer: None, sfx: Default::default(),
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
         cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done: false, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, fill_wanted, fill_job: None, shape_job: None, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
-        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
+        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
     };
     if open_view { app.view_open = true; }
     if args.iter().any(|a| a == "--menu-open") { app.menu_open = true; app.pad_menu = true; app.pad_show = true; }   // test hook: as if opened with the pad
@@ -5794,6 +6018,7 @@ fn main() {
     // pictures staged by an Edit dialog never outlive the run (anything left is from a crash)
     if !helper_run { let _ = std::fs::remove_dir_all(artstore::staging_root(&root)); }
     // the app's own log lines go to <data folder>/zest.log (what Send Log to Developer sends), not only to the terminal
+    if args.iter().any(|a| a == "--screenshot") { sfx::silence(); }
     if args.iter().all(|a| a != "--screenshot") { pd_filter::sendlog::install_file_logger(&root); }
     // secrets (API keys, sign-in tokens, cookies) live in the system keyring where there is one (pd_filter::secrets): a secret still in config.json is moved there now. Headless runs
     // (screenshots, self-tests) and ZEST_NO_KEYRING=1 leave config.json as it is, so test data never reaches the real keyring.
@@ -5891,7 +6116,8 @@ fn main() {
         let at: Option<f32> = arg("--intro-at").and_then(|v| v.parse().ok());
         let fade_at: Option<f32> = arg("--intro-fade").and_then(|v| v.parse().ok());
         if (!headless_run && (flag("intro", false) || args.iter().any(|a| a == "--intro"))) || at.is_some() || fade_at.is_some() {
-            let mut run = intro::Run::new(flag("intro_sound", true) && !headless_run);
+            let choice = theme::intro_choice(&root, &theme::read_vars(&root));
+            let mut run = intro::Run::new(&root, choice, flag("intro_sound", true) && !headless_run);
             run.at = at; run.fade_at = fade_at;
             app.intro = Some(run);
         }

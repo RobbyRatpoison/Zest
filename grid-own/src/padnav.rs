@@ -54,9 +54,42 @@ pub fn nearest(cards: &[(i64, [f32; 4])], cur: i64, dir: Nav) -> Option<i64> {
     }).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0)
 }
 
+/// A dialog with a column of its own on the right (the Edit dialog's artwork): the rows of the two sides do not line up, so moving by
+/// rows jumped out of the column going down and found nothing going sideways. Returns the control (an index into `others`) the press
+/// goes to, or `None` to leave it to the usual rules. Rects are (x, y, w, h); `column` is the area the column's controls lie in.
+pub fn column_step(cur: [f32; 4], others: &[[f32; 4]], column: [f32; 4], dir: Nav) -> Option<usize> {
+    let mid = |r: &[f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    let inside = |r: &[f32; 4]| { let (x, y) = mid(r); x >= column[0] && x <= column[0] + column[2] && y >= column[1] && y <= column[1] + column[3] };
+    let (cx, cy) = mid(&cur);
+    let same_row = |r: &[f32; 4]| (mid(r).1 - cy).abs() < (r[3].min(cur[3])) / 2.0;
+    // the closest by height, then across
+    let by_height = |keep: &dyn Fn(&[f32; 4]) -> bool| others.iter().enumerate().filter(|(_, r)| keep(r))
+        .min_by(|a, b| { let k = |r: &[f32; 4]| ((mid(r).1 - cy).abs(), (mid(r).0 - cx).abs()); k(a.1).partial_cmp(&k(b.1)).unwrap_or(std::cmp::Ordering::Equal) }).map(|x| x.0);
+    let level_with_column = cy >= column[1] && cy <= column[1] + column[3];
+    match (inside(&cur), dir) {
+        (true, Nav::Down) => by_height(&|r| inside(r) && mid(r).1 > cy && !same_row(r)),
+        (true, Nav::Up) => by_height(&|r| inside(r) && mid(r).1 < cy && !same_row(r)),
+        (true, Nav::Left) if !others.iter().any(|r| inside(r) && same_row(r) && mid(r).0 < cx) => by_height(&|r| r[0] + r[2] <= column[0] && mid(r).1 >= column[1] && mid(r).1 <= column[1] + column[3]),
+        (false, Nav::Right) if level_with_column && cx < column[0] && !others.iter().any(|r| !inside(r) && same_row(r) && mid(r).0 > cx) => by_height(&|r| inside(r)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_side_column_is_entered_walked_and_left() {
+        // left: two rows of fields; right: a tab, then two buttons far below it
+        let (left_a, left_b) = ([0.0, 10.0, 100.0, 20.0], [0.0, 100.0, 100.0, 20.0]);
+        let (tab, one, two) = ([210.0, 10.0, 60.0, 20.0], [210.0, 300.0, 80.0, 30.0], [210.0, 340.0, 80.0, 30.0]);
+        let column = [200.0, 0.0, 200.0, 400.0];
+        assert_eq!(column_step(tab, &[left_a, left_b, one, two], column, Nav::Down), Some(2));   // down stays in the column
+        assert_eq!(column_step(one, &[left_a, left_b, tab, two], column, Nav::Up), Some(2));
+        assert_eq!(column_step(two, &[left_a, left_b, tab, one], column, Nav::Down), None);   // past the end: the usual rules
+        assert_eq!(column_step(left_b, &[left_a, tab, one, two], column, Nav::Right), Some(1));   // the nearest in height
+        assert_eq!(column_step(one, &[left_a, left_b, tab, two], column, Nav::Left), Some(1));
+    }
     #[test]
     fn grid_moves() {
         let rows = [(0, 4), (4, 4), (8, 2)];

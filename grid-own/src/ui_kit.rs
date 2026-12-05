@@ -163,7 +163,7 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
     egui::Area::new(egui::Id::new((id, "scrim"))).order(scrim_order).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::CLICK | Sense::DRAG);   // not FOCUSABLE: the pad must never land on the scrim
         ui.painter().rect_filled(rect, 0.0, backdrop());
-        if resp.clicked() { closed = true; }
+        if resp.clicked() { closed = true; crate::sfx::want(crate::sfx::Sound::Back); }
     });
     // a dialog stacked over another one: its scrim above the dialog beneath, its own window above the scrim, every frame (egui remembers a layer's place between openings, and a scrim
     // that had been clicked once could end up over its own window: the dialog then showed dimmed and every click closed it)
@@ -198,7 +198,7 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
                 let hot = x_resp.hovered();
                 ui.painter().text(x_rect.center(), Align2::CENTER_CENTER, "\u{2715}", FontId::proportional(1.3 * r), if hot { Color32::WHITE } else { MUTED() });
                 if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                if x_resp.clicked() { closed = true; }
+                if x_resp.clicked() { closed = true; crate::sfx::want(crate::sfx::Sound::Back); }
                 let hr = Rect::from_min_max(Pos2::new(bar.min.x + 1.5 * r, mid - 1.4 * r), Pos2::new(x_rect.min.x - 0.6 * r, mid + 1.4 * r));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(hr).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| header_right(ui, r));
                 ui.painter().line_segment([Pos2::new(bar.min.x, bar.max.y), Pos2::new(bar.max.x, bar.max.y)], Stroke::new(1.0_f32, RULE()));
@@ -496,7 +496,7 @@ pub fn dialog_shell<R>(ctx: &egui::Context, id: &str, width_rem: f32, close_on_o
     egui::Area::new(egui::Id::new((id, "scrim"))).order(scrim_order).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::CLICK | Sense::DRAG);   // not FOCUSABLE: the pad must never land on the scrim
         ui.painter().rect_filled(rect, 0.0, backdrop());
-        if close_on_outside && resp.clicked() { closed = true; }
+        if close_on_outside && resp.clicked() { closed = true; crate::sfx::want(crate::sfx::Sound::Back); }
     });
     if scrim_order == egui::Order::Foreground { ctx.move_to_top(egui::LayerId::new(scrim_order, egui::Id::new((id, "scrim")))); }   // see modal_full
     // the scrim is the modal layer: egui keeps keyboard / gamepad focus and clicks off everything below it (the page behind), while the dialog above it stays live

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { Accounts, Library, Art, Outlines, Badges, Mouse, Gamepad, Appearance, Tuning, Updates, Cards, Startup }
+enum Tab { Accounts, Library, Art, Outlines, Badges, Mouse, Gamepad, Appearance, Tuning, Updates, Cards, Startup, Sound }
 
 /// Appearance's own dialogs, opened from its list.
 #[derive(Clone, Copy, PartialEq)]
@@ -18,15 +18,16 @@ impl AppSub { fn title(self) -> &'static str { match self { AppSub::Background =
 
 /// The Settings list as PlayDate shows it (Account, Appearance, Library, Gamepad, Tuning): each entry opens its own dialog, here the tabs it owns.
 #[derive(Clone, Copy, PartialEq)]
-enum Group { Account, Appearance, Cards, Startup, Library, Gamepad, Updates, Tuning }
+enum Group { Account, Appearance, Cards, Startup, Sound, Library, Gamepad, Updates, Tuning }
 impl Group {
-    const ALL: [Group; 8] = [Group::Account, Group::Appearance, Group::Cards, Group::Startup, Group::Library, Group::Gamepad, Group::Updates, Group::Tuning];
-    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Startup => "Startup", Group::Library => "Library", Group::Gamepad => "Gamepad", Group::Updates => "Updates", Group::Tuning => "Tuning" } }
+    const ALL: [Group; 9] = [Group::Account, Group::Appearance, Group::Cards, Group::Startup, Group::Sound, Group::Library, Group::Gamepad, Group::Updates, Group::Tuning];
+    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Startup => "Startup", Group::Sound => "Sound", Group::Library => "Library", Group::Gamepad => "Gamepad", Group::Updates => "Updates", Group::Tuning => "Tuning" } }
     fn tabs(self) -> &'static [(Tab, &'static str)] { match self {
         Group::Account => &[(Tab::Accounts, "ACCOUNTS")],
         Group::Appearance => &[(Tab::Appearance, "APPEARANCE")],
         Group::Cards => &[(Tab::Cards, "CARDS"), (Tab::Mouse, "MOUSE")],
         Group::Startup => &[(Tab::Startup, "STARTUP")],
+        Group::Sound => &[(Tab::Sound, "SOUND")],
         Group::Library => &[(Tab::Library, "LIBRARY"), (Tab::Art, "ART")],
         Group::Gamepad => &[(Tab::Gamepad, "GAMEPAD")],
         Group::Tuning => &[(Tab::Tuning, "TUNING")],
@@ -128,6 +129,11 @@ pub struct SettingsDialog {
     horizontal_fill: bool,
     intro: bool,
     intro_sound: bool,
+    sfx: bool,
+    sfx_volume: f32,
+    sfx_off: Vec<String>,
+    sfx_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,   // a chosen sound file being converted
+    sfx_error: Option<String>,
     /// Account tab: where sign-ins go without a working keyring (`keyring_fallback`: ask, file, session).
     kr: String,
     /// Card Outlines tab: `card_outlines` as being edited, the saved filters (id, name) a rule can use, and the add-rule form when open.
@@ -147,7 +153,7 @@ pub struct SettingsDialog {
 pub enum SettingsOut {
     None, Close,
     /// Play the startup intro now, over the open dialog.
-    PlayIntro { sound: bool },
+    PlayIntro { sound: bool, choice: Option<crate::intro::Choice> },
     /// Keys to write into `state.json`; `tags` / `reviews` ask for the matching recalculation afterwards.
     Apply { updates: Vec<(String, Value)>, tags: bool, reviews: bool, section: Option<&'static str> },
     /// The theme, background or scale changed; the app reloads it.
@@ -173,7 +179,7 @@ impl SettingsDialog {
         let startup = state.get("startup_page").and_then(|v| v.as_str()).filter(|p| matches!(*p, "home" | "library" | "pick")).unwrap_or("home").to_string();
         let kr = state.get("keyring_fallback").and_then(|v| v.as_str()).unwrap_or("ask").to_string();
         let pins = pd_filter::tagaffinity::normalize_overrides(state.get("tag_similarity_overrides").unwrap_or(&Value::Null)).as_object().cloned().unwrap_or_default();
-        SettingsDialog { group: None, saved_vals: vals.clone(), outlines: with_builtins(state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines)), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, tip_pages, tip_fields, startup, horizontal_fill: state.get("horizontal_fill").and_then(|v| v.as_bool()).unwrap_or(false), intro: state.get("intro").and_then(|v| v.as_bool()).unwrap_or(false), intro_sound: state.get("intro_sound").and_then(|v| v.as_bool()).unwrap_or(true), kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false, adv_auto: state.get("check_updates").and_then(|v| v.as_bool()).unwrap_or(true), adv_beta: state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(pd_filter::updater::VERSION.contains('-')), form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, Ok("startup") => Tab::Startup, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
+        SettingsDialog { group: None, saved_vals: vals.clone(), outlines: with_builtins(state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines)), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, tip_pages, tip_fields, startup, horizontal_fill: state.get("horizontal_fill").and_then(|v| v.as_bool()).unwrap_or(false), intro: state.get("intro").and_then(|v| v.as_bool()).unwrap_or(false), intro_sound: state.get("intro_sound").and_then(|v| v.as_bool()).unwrap_or(true), sfx: state.get("sfx").and_then(|v| v.as_bool()).unwrap_or(false), sfx_volume: state.get("sfx_volume").and_then(|v| v.as_u64()).unwrap_or(crate::sfx::DEFAULT_VOLUME).min(100) as f32, sfx_off: state.get("sfx_off").and_then(|v| v.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()), sfx_rx: None, sfx_error: None, kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false, adv_auto: state.get("check_updates").and_then(|v| v.as_bool()).unwrap_or(true), adv_beta: state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(pd_filter::updater::VERSION.contains('-')), form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, Ok("startup") => Tab::Startup, Ok("sound") => Tab::Sound, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
     }
     /// The stores of the library as (platform, label, has its own art), for the Artwork Sources lists.
     pub fn with_art_platforms(mut self, p: Vec<(String, String, bool)>) -> Self { self.art_plats = p; self }
@@ -212,6 +218,59 @@ impl SettingsDialog {
         self.accts = account::list_accounts(&self.dir);
         let a = account::load_account(&self.dir).unwrap_or_default();
         self.form = crate::account_form::AccountForm::from_account(a);
+    }
+
+    /// What the dialog passes on for something the Appearance pages did.
+    fn appearance_out(&mut self, o: crate::appearance::AppearanceOut) -> Option<SettingsOut> {
+        use crate::appearance::AppearanceOut as A;
+        Some(match o {
+            A::None => return None,
+            A::PreviewIntro(choice) => SettingsOut::PlayIntro { sound: self.intro_sound, choice: Some(choice) },
+            A::IntroOn => { self.intro = true; SettingsOut::Apply { updates: vec![("intro".to_string(), json!(true))], tags: false, reviews: false, section: None } }
+            other => SettingsOut::Appearance(other),
+        })
+    }
+
+    /// Each sound on its own: on or off, a listen, and a file of the user's in place of Zest's.
+    fn sounds_ui(&mut self, ui: &mut egui::Ui, r: f32, accent: egui::Color32, out: &mut SettingsOut) {
+        use crate::sfx::{self, Sound};
+        if let Some(done) = self.sfx_rx.as_ref().and_then(|rx| rx.try_recv().ok()) { self.sfx_rx = None; self.sfx_error = done.err(); }
+        ui.add_space(0.4 * r);
+        ui.label(egui::RichText::new("EACH SOUND").size(0.72 * r).color(ui_kit::MUTED()));
+        for s in Sound::ALL {
+            let own = sfx::custom_file(&self.dir, s).is_file();
+            ui.push_id(s.key(), |ui| ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(11.0 * r, 2.4 * r), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_width(11.0 * r);
+                    ui.spacing_mut().item_spacing.y = 0.1 * r;
+                    ui.label(egui::RichText::new(s.title()).size(0.88 * r).color(ui_kit::TEXT()));
+                    ui.label(ui_kit::muted(if own { "Your own file" } else { s.about() }, 0.7 * r));
+                });
+                let on = !self.sfx_off.iter().any(|k| k == s.key());
+                if ui_kit::pill_w(ui, if on { "ON" } else { "OFF" }, on, accent, 0.75 * r, 3.2 * r).clicked() {
+                    if on { self.sfx_off.push(s.key().to_string()); } else { self.sfx_off.retain(|k| k != s.key()); }
+                    *out = SettingsOut::Apply { updates: vec![("sfx_off".to_string(), json!(self.sfx_off))], tags: false, reviews: false, section: None };
+                }
+                if ui_kit::button(ui, "PLAY", Kind::Plain, accent, 0.75 * r).clicked() { sfx::preview(s); }
+                if ui_kit::button(ui, "CHOOSE FILE\u{2026}", Kind::Plain, accent, 0.75 * r).clicked() && self.sfx_rx.is_none() { self.pick_sound(ui.ctx().clone(), s); }
+                if own && ui_kit::button(ui, "RESET", Kind::Plain, accent, 0.75 * r).clicked() { sfx::reset(&self.dir, s); sfx::preview(s); }
+            }));
+        }
+        if let Some(e) = &self.sfx_error { ui.label(egui::RichText::new(e).size(0.8 * r).color(ui_kit::text_danger())); }
+        ui.label(ui_kit::muted("A file of your own is cut off after 5 seconds. RESET brings Zest's sound back.", 0.75 * r));
+    }
+
+    fn pick_sound(&mut self, ctx: egui::Context, s: crate::sfx::Sound) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sfx_rx = Some(rx);
+        self.sfx_error = None;
+        let root = self.dir.clone();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new().set_title(format!("Choose a sound for {}", s.title())).add_filter("Sounds", crate::sfx::AUDIO_TYPES).pick_file();
+            let done = picked.map_or(Ok(()), |p| crate::sfx::import(&root, s, &p));
+            let _ = tx.send(done);
+            ctx.request_repaint();
+        });
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> (SettingsOut, Option<String>) {
@@ -254,7 +313,7 @@ impl SettingsDialog {
             return (if res.closed { SettingsOut::Close } else { SettingsOut::None }, None);
         };
         let title = match (group, self.tune_sec, self.app_sub, self.pad_sub) { (Group::Tuning, Some(i), _, _) => SECTIONS[i].title, (Group::Appearance | Group::Cards, _, Some(a), _) => a.title(), (Group::Gamepad, _, _, Some(1)) => "Gamepad Controls", (Group::Gamepad, _, _, Some(_)) => "Gamepad Setup", _ => group.title() };
-        let width = if (group == Group::Tuning && self.tune_sec.is_none()) || (group == Group::Appearance && self.app_sub.is_none()) || (group == Group::Gamepad && self.pad_sub.is_none()) || group == Group::Startup || group == Group::Updates { 24.0 } else if group == Group::Appearance && self.app_sub == Some(AppSub::Editor) { 62.0 } else { 56.0 };
+        let width = if (group == Group::Tuning && self.tune_sec.is_none()) || (group == Group::Appearance && self.app_sub.is_none()) || (group == Group::Gamepad && self.pad_sub.is_none()) || group == Group::Startup || group == Group::Updates { 24.0 } else if group == Group::Sound { 36.0 } else if group == Group::Appearance && self.app_sub == Some(AppSub::Editor) { 62.0 } else { 56.0 };
         ui_kit::NO_FOOTER.store(true, std::sync::atomic::Ordering::Relaxed);
         let art_open = self.art_edit.is_some();   // Esc or a click outside that closes the artwork dialog must not also close this one
         let res = ui_kit::modal(ctx, "settings", title, width, |ui, r| {
@@ -279,8 +338,9 @@ impl SettingsDialog {
                     match self.app_sub {
                         Some(AppSub::Background) | Some(AppSub::Theme) | Some(AppSub::Editor) => {
                             let part = match self.app_sub { Some(AppSub::Theme) => Part::Theme, Some(AppSub::Editor) => Part::Editor, _ => Part::Background };
+                            self.appearance.intro_on = self.intro;
                             let o = egui::ScrollArea::vertical().id_salt("appearance_sub").max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| self.appearance.show(ui, r, accent, part)).inner;
-                            if o != crate::appearance::AppearanceOut::None { out = SettingsOut::Appearance(o); }
+                            if let Some(v) = self.appearance_out(o) { out = v; }
                             if std::mem::take(&mut self.appearance.done) { self.app_sub = None; }
                         }
                         Some(AppSub::Outlines) => { if self.outlines_ui(ui, r, accent) { out = SettingsOut::Apply { updates: vec![("card_outlines".to_string(), self.outlines.clone())], tags: false, reviews: false, section: None }; } }
@@ -359,7 +419,28 @@ impl SettingsDialog {
                     }
                     ui.label(ui_kit::muted("The intro plays when Zest starts. Any key, click or controller button skips it.", 0.78 * r));
                     ui.add_space(0.5 * r);
-                    if ui_kit::button(ui, "PLAY INTRO", Kind::Plain, accent, 0.8 * r).clicked() { out = SettingsOut::PlayIntro { sound: self.intro_sound }; }
+                    if ui_kit::button(ui, "PLAY INTRO", Kind::Plain, accent, 0.8 * r).clicked() { out = SettingsOut::PlayIntro { sound: self.intro_sound, choice: None }; }
+                    ui.label(ui_kit::muted(self.appearance.playing(), 0.78 * r));
+                    ui.label(ui_kit::muted("A theme can bring its own video or picture: Appearance > Theme Editor.", 0.78 * r));
+                }
+                Tab::Sound => {
+                    let small = |ui: &mut egui::Ui, t: &str| { ui.add_space(0.4 * r); ui.label(egui::RichText::new(t).size(0.72 * r).color(ui_kit::MUTED())); ui.add_space(0.2 * r); };
+                    small(ui, "SOUND EFFECTS");
+                    ui.horizontal(|ui| {
+                        for (on, name) in [(false, "OFF"), (true, "ON")] {
+                            if ui_kit::pill(ui, name, self.sfx == on, accent, 0.8 * r).clicked() && self.sfx != on { self.sfx = on; out = SettingsOut::Apply { updates: vec![("sfx".to_string(), json!(on))], tags: false, reviews: false, section: None }; }
+                        }
+                    });
+                    small(ui, "VOLUME");
+                    let live = self.sfx;
+                    let resp = ui.add_enabled_ui(live, |ui| ui.horizontal(|ui| {
+                        let resp = ui_kit::add_slider(ui, egui::Slider::new(&mut self.sfx_volume, 0.0..=100.0).step_by(5.0));
+                        ui_kit::slider_value(ui, format!("{}%", self.sfx_volume as i64), 0.88 * r);
+                        resp
+                    }).inner).inner;
+                    if resp.changed() { out = SettingsOut::Apply { updates: vec![("sfx_volume".to_string(), json!(self.sfx_volume as u64))], tags: false, reviews: false, section: None }; }
+                    ui.add_space(0.4 * r);
+                    self.sounds_ui(ui, r, accent, &mut out);
                 }
                 Tab::Accounts => {
                     {   // the dialog itself scrolls when the window is too short (ui_kit::fit_scroll)

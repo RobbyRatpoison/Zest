@@ -11,7 +11,9 @@ pub enum AppearanceOut { None, /// theme.json changed (colors or opacity)
     Live(Vec<(String, String)>), /// the Background dialog opened: get the picture ready for dragging the opacity
     Prewarm, /// the background picture changed
     Background, /// the scale in percent (75 to 150), to save in state.json
-    Scale(u32) }
+    Scale(u32), /// the Theme Editor's PREVIEW: play this startup intro now
+    PreviewIntro(crate::intro::Choice), /// the Theme Editor's TURN ON: switch the startup intro on
+    IntroOn }
 
 pub struct Appearance {
     root: PathBuf,
@@ -38,6 +40,10 @@ pub struct Appearance {
     /// A saved theme whose X was pressed once: pressing it again within 3 s deletes it.
     confirm_del: Option<(String, std::time::Instant)>,
     rx: Option<Receiver<(&'static str, Option<PathBuf>)>>,
+    /// Settings > Startup > Startup intro, for the editor's note.
+    pub intro_on: bool,
+    /// A startup video or picture being chosen and copied in: its name in the data folder.
+    intro_rx: Option<Receiver<Option<Result<String, String>>>>,
 }
 
 /// The Theme Editor's rows, as PlayDate's `THEME_VAR_META`: variable, group, label, what it colors.
@@ -82,7 +88,7 @@ pub enum Part { Theme, Editor, Background, Scale }
 impl Appearance {
     pub fn new(root: PathBuf, scale: u32) -> Appearance {
         let vars = theme::read_vars(&root);
-        Appearance { vars: vars.clone(), applied: vars, saved_cols: theme::saved_names(&root).iter().map(|n| theme::saved_vars(&root, n).and_then(|v| theme::swatch(&v))).collect(), saved: theme::saved_names(&root), root, name: String::new(), scale: scale.clamp(75, 150) as f64, status: None, done: false, confirm_del: None, adv_open: std::env::var_os("ZEST_ADV_OPEN").is_some(), opacity_pending: false, prewarmed: false, last_live: None, last_change: None, tab: std::env::var("ZEST_PREVIEW_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0), hex_buf: Default::default(), rx: None }
+        Appearance { vars: vars.clone(), applied: vars, saved_cols: theme::saved_names(&root).iter().map(|n| theme::saved_vars(&root, n).and_then(|v| theme::swatch(&v))).collect(), saved: theme::saved_names(&root), root, name: String::new(), scale: scale.clamp(75, 150) as f64, status: None, done: false, confirm_del: None, adv_open: std::env::var_os("ZEST_ADV_OPEN").is_some(), opacity_pending: false, prewarmed: false, last_live: None, last_change: None, tab: std::env::var("ZEST_PREVIEW_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0), hex_buf: Default::default(), rx: None, intro_on: false, intro_rx: None }
     }
     fn set(&mut self, key: &str, v: String) { if let Some(e) = self.vars.iter_mut().find(|(k, _)| k == key) { e.1 = v; } }
     fn get(&self, key: &str) -> &str { self.vars.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str()) }
@@ -93,11 +99,70 @@ impl Appearance {
         std::thread::spawn(move || {
             let p = match what {
                 "bg" => rfd::FileDialog::new().set_title("Choose a background picture").add_filter("Pictures", &["jpg", "jpeg", "png", "webp"]).pick_file(),
-                "import" => rfd::FileDialog::new().set_title("Choose a theme file").add_filter("JSON", &["json"]).pick_file(),
-                _ => rfd::FileDialog::new().set_title("Export theme").set_file_name(save_name.unwrap_or_else(|| "theme.json".into())).add_filter("JSON", &["json"]).save_file(),
+                "import" => rfd::FileDialog::new().set_title("Choose a theme file").add_filter("Themes", &["json", "zip"]).pick_file(),
+                _ => { let name = save_name.unwrap_or_else(|| "theme.json".into()); let kind = if name.ends_with(".zip") { ("Theme with its startup file", "zip") } else { ("JSON", "json") }; rfd::FileDialog::new().set_title("Export theme").add_filter(kind.0, &[kind.1]).set_file_name(name).save_file() }
             };
             let _ = tx.send((what, p));
         });
+    }
+
+    fn pick_intro(&mut self, video: bool) {
+        let (tx, rx) = channel(); self.intro_rx = Some(rx);
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let (title, name, types) = if video { ("Choose a startup video", "Videos", theme::VIDEO_TYPES) } else { ("Choose a startup picture", "Pictures", theme::PICTURE_TYPES) };
+            let picked = rfd::FileDialog::new().set_title(title).add_filter(name, types).pick_file();
+            let _ = tx.send(picked.map(|p| theme::import_media(&root, &p)));
+        });
+    }
+
+    fn prune(&self) { theme::prune_media(&self.root, &[self.get("--intro-file")]); }
+
+    /// What the startup intro plays with the theme in use.
+    pub fn playing(&self) -> String {
+        let name = |f: &std::path::Path| f.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_string());
+        match theme::intro_choice(&self.root, &theme::read_vars(&self.root)) {
+            crate::intro::Choice::Zest => "Plays the Zest intro.".into(),
+            crate::intro::Choice::Video(f) | crate::intro::Choice::Picture(f) => format!("Plays your theme's {}.", name(&f)),
+        }
+    }
+
+    /// The Theme Editor's startup intro choice.
+    fn intro_ui(&mut self, ui: &mut egui::Ui, r: f32, accent: egui::Color32, changed: &mut bool) -> AppearanceOut {
+        if let Some(got) = self.intro_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.intro_rx = None;
+            match got {
+                Some(Ok(name)) => { self.set("--intro-file", name); *changed = true; }
+                Some(Err(e)) => self.status = Some((e, false)),
+                None => {}
+            }
+        }
+        let mut out = AppearanceOut::None;
+        ui.label(egui::RichText::new("STARTUP INTRO").size(0.7 * r).color(ui_kit::MUTED()));
+        let kind = self.get("--intro-kind").to_string();
+        ui.horizontal(|ui| {
+            for (label, k) in [("ZEST", ""), ("VIDEO", "video"), ("PICTURE", "picture")] {
+                if ui_kit::pill(ui, label, kind == k, accent, 0.75 * r).clicked() && kind != k { self.set("--intro-kind", k.to_string()); self.set("--intro-file", String::new()); *changed = true; }
+            }
+        });
+        if !kind.is_empty() {
+            let file = self.get("--intro-file").to_string();
+            ui.horizontal(|ui| {
+                if ui_kit::button(ui, "CHOOSE FILE\u{2026}", Kind::Plain, accent, 0.8 * r).clicked() && self.intro_rx.is_none() { self.pick_intro(kind == "video"); }
+                let text = if self.intro_rx.is_some() { "Waiting for the file\u{2026}".to_string() } else if file.is_empty() { "No file yet".to_string() } else { file.clone() };
+                ui.add(egui::Label::new(ui_kit::muted(text, 0.8 * r)).truncate());
+            });
+        }
+        ui.horizontal(|ui| {
+            let choice = theme::intro_choice(&self.root, &self.vars);
+            if (kind.is_empty() || choice != crate::intro::Choice::Zest) && ui_kit::button(ui, "PREVIEW", Kind::Plain, accent, 0.8 * r).clicked() { out = AppearanceOut::PreviewIntro(choice); }
+            if !self.intro_on {
+                ui.label(ui_kit::muted("The startup intro is off.", 0.78 * r));
+                if ui_kit::pill(ui, "TURN ON", false, accent, 0.75 * r).clicked() { out = AppearanceOut::IntroOn; self.intro_on = true; }
+            }
+        });
+        if self.intro_rx.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
+        out
     }
 
     fn reload_saved(&mut self) { self.saved = theme::saved_names(&self.root); self.saved_cols = self.saved.iter().map(|n| theme::saved_vars(&self.root, n).and_then(|v| theme::swatch(&v))).collect(); }
@@ -108,6 +173,7 @@ impl Appearance {
     fn editor_ui(&mut self, ui: &mut egui::Ui, r: f32, accent: egui::Color32) -> AppearanceOut {
         let mut changed = false;
         let mut apply = false;
+        let mut intro = AppearanceOut::None;
         let mut tab = self.tab;
         ui.columns(2, |cols| {
             // ── left: the colors ──
@@ -163,7 +229,7 @@ impl Appearance {
                     if let Some(h) = new_hex { self.set(key, h); changed = true; }
                 }
             }
-            // ── right: preview, export / import, save as ──
+            // ── right: preview, startup intro, save, theme file ──
             {
                 let ui = &mut cols[1];
                 ui.label(egui::RichText::new("LIVE PREVIEW").size(0.7 * r).color(ui_kit::MUTED()));
@@ -171,11 +237,7 @@ impl Appearance {
                 ui.add_space(0.3 * r);
                 preview(ui, r, tab, &self.vars);
                 ui.add_space(0.6 * r);
-                ui.horizontal(|ui| {
-                    if ui_kit::button(ui, "EXPORT", Kind::Plain, accent, r).clicked() { self.pick("export", Some("zest-theme.json".into())); }
-                    if ui_kit::button(ui, "IMPORT", Kind::Plain, accent, r).clicked() { self.pick("import", None); }
-                    if let Some((m, ok)) = &self.status { ui.label(egui::RichText::new(m).size(0.78 * r).color(if *ok { ui_kit::positive() } else { ui_kit::text_danger() })); }
-                });
+                intro = self.intro_ui(ui, r, accent, &mut changed);
                 ui.add_space(0.5 * r);
                 ui.label(egui::RichText::new("SAVE THEME").size(0.7 * r).color(ui_kit::MUTED()));
                 ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Name this theme\u{2026}").desired_width(ui.available_width()).font(egui::FontId::proportional(0.9 * r)));
@@ -187,6 +249,13 @@ impl Appearance {
                     }
                     if ui_kit::button(ui, "SAVE & APPLY", Kind::Primary, accent, r).clicked() { apply = true; }
                 });
+                ui.add_space(0.6 * r);
+                ui.label(egui::RichText::new("THEME FILE").size(0.7 * r).color(ui_kit::MUTED()));
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, "EXPORT THEME", Kind::Plain, accent, r).clicked() { let name = if theme::intro_choice(&self.root, &self.vars) == crate::intro::Choice::Zest { "zest-theme.json" } else { "zest-theme.zip" }; self.pick("export", Some(name.into())); }
+                    if ui_kit::button(ui, "IMPORT THEME", Kind::Plain, accent, r).clicked() { self.pick("import", None); }
+                });
+                if let Some((m, ok)) = &self.status { ui.label(egui::RichText::new(m).size(0.78 * r).color(if *ok { ui_kit::positive() } else { ui_kit::text_danger() })); }
             }
         });
         self.tab = tab;
@@ -199,11 +268,13 @@ impl Appearance {
                 Err(e) => self.status = Some((e, false)),
             }
         }
+        if apply { self.prune(); }
+        if intro != AppearanceOut::None { return intro; }
         if changed { self.status = None; AppearanceOut::Live(self.vars.clone()) } else { AppearanceOut::None }
     }
 
     /// Closing the Theme Editor without saving: the draft goes back to the active theme.
-    pub fn discard(&mut self) { self.vars = theme::read_vars(&self.root); self.applied = self.vars.clone(); self.hex_buf.clear(); self.status = None; }
+    pub fn discard(&mut self) { self.vars = theme::read_vars(&self.root); self.applied = self.vars.clone(); self.hex_buf.clear(); self.status = None; self.intro_rx = None; self.prune(); }
 
     /// Draws the tab. Returns what the app has to reload.
     pub fn show(&mut self, ui: &mut egui::Ui, r: f32, accent: egui::Color32, part: Part) -> AppearanceOut {
@@ -213,13 +284,14 @@ impl Appearance {
             if let Some(p) = p {
                 let res: Result<AppearanceOut, String> = match what {
                     "bg" => theme::set_background(&self.root, &p).map(|_| { self.unclear(); AppearanceOut::Background }),
-                    "import" => std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|_| "That is not a theme file.".to_string())).and_then(|v| {
+                    "import" => theme::import(&self.root, &p).and_then(|v| {
+                        for k in ["--intro-kind", "--intro-file"] { self.set(k, String::new()); }   // a theme without a startup intro of its own has the Zest one
                         let src = v.get("playdate_theme").or_else(|| v.get("theme")).unwrap_or(&v);   // PlayDate's export wraps the variables in "playdate_theme"
                         let mut n = 0;
                         for (k, _) in theme::DEFAULTS { if let Some(x) = src.get(*k).and_then(|x| x.as_str()) { self.set(k, x.to_string()); n += 1; } }
                         if n == 0 { Err("That file has no theme colors.".into()) } else { Ok(AppearanceOut::None) }
                     }),
-                    _ => { let m: serde_json::Map<String, serde_json::Value> = self.vars.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect(); std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({ "playdate_theme": m })).unwrap_or_default()).map_err(|e| e.to_string()).map(|_| AppearanceOut::None) }
+                    _ => theme::export(&self.root, &self.vars, &p).map(|_| AppearanceOut::None),
                 };
                 match res { Ok(o) => { if o != AppearanceOut::None { out = o; } self.status = Some((match what { "bg" => "Background set.", "import" => "Imported. Press APPLY COLORS to use it.", _ => "Exported." }.to_string(), true)); } Err(e) => self.status = Some((e, false)) }
             }
@@ -273,7 +345,7 @@ impl Appearance {
             let res: Result<Option<AppearanceOut>, String> = match what {
                 "preset" => match theme::preset_vars(&n, &self.vars) { Some(v) => { self.vars = v; theme::save_active(&self.root, &self.vars).map(|_| Some(AppearanceOut::Theme)) } None => Err("That preset is gone.".into()) },
                 "apply" => match theme::saved_vars(&self.root, &n) { Some(v) => { self.vars = v; theme::save_active(&self.root, &self.vars).map(|_| Some(AppearanceOut::Theme)) } None => Err("That theme is gone.".into()) },
-                "delete" => theme::delete_named(&self.root, &n).map(|_| None),
+                "delete" => theme::delete_named(&self.root, &n).map(|_| { self.prune(); None }),
                 _ => theme::save_named(&self.root, &n, &self.vars).map(|_| { self.name.clear(); None }),
             };
             self.reload_saved();
