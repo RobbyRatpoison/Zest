@@ -4,8 +4,13 @@ resolver = "2"
 
 # A copy of egui with one change: double click selects a word on press, and dragging from there extends by words
 # (`Interaction::select_word_on_press`). The change is also kept as patches/egui-select-word-on-press.patch.
+# patches/egui-stale-focus.patch: the direction search forgets widgets that no longer take the focus.
+#
+# A copy of softbuffer with two changes for macOS (patches/softbuffer-macos-display.patch): the picture is given a color space that
+# does not make macOS convert it on the processor at every present, and a buffer smaller than the window is stretched to fill it.
 [patch.crates-io]
 egui = { path = "vendor/egui" }
+softbuffer = { path = "vendor/softbuffer" }
 
 [profile.release]
 opt-level = 3

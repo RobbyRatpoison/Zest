@@ -1,0 +1,55 @@
+--- a/src/backends/cg.rs	2026-12-04 17:47:20.500800164 -0500
++++ b/src/backends/cg.rs	2026-12-04 17:47:20.501595480 -0500
+@@ -15,7 +15,7 @@
+     NSKeyValueObservingOptions, NSNumber, NSObject, NSObjectNSKeyValueObserverRegistration,
+     NSString, NSValue,
+ };
+-use objc2_quartz_core::{kCAGravityTopLeft, CALayer, CATransaction};
++use objc2_quartz_core::{kCAGravityResize, CALayer, CATransaction};
+ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
+ 
+ use std::ffi::c_void;
+@@ -94,6 +94,27 @@
+     }
+ }
+ 
++#[link(name = "CoreGraphics", kind = "framework")]
++extern "C" {
++    fn CGMainDisplayID() -> u32;
++    fn CGDisplayCopyColorSpace(display: u32) -> *mut CGColorSpace;
++    fn CGColorSpaceIsWideGamutRGB(space: &CGColorSpace) -> bool;
++}
++
++/// Zest patch: the color space the buffer is tagged with. With "device RGB" macOS converts the whole picture to the screen's profile
++/// on the processor at every present (about 40 ms a frame for a full 2560x1600 window on a 2015 MacBook). Tagged with the screen's own
++/// profile nothing is converted. Only on screens of ordinary range: on a wide-color screen unconverted colors would look oversaturated.
++fn zest_color_space() -> CFRetained<CGColorSpace> {
++    // SAFETY: a "Copy" function hands over a retained object, or null.
++    let space = unsafe { CGDisplayCopyColorSpace(CGMainDisplayID()) };
++    let screen = std::ptr::NonNull::new(space).map(|p| unsafe { CFRetained::from_raw(p) });
++    match screen {
++        // SAFETY: a live color space.
++        Some(space) if !unsafe { CGColorSpaceIsWideGamutRGB(&space) } => space,
++        _ => CGColorSpace::new_device_rgb().unwrap(),
++    }
++}
++
+ #[derive(Debug)]
+ pub struct CGImpl<D, W> {
+     /// Our layer.
+@@ -221,12 +242,11 @@
+         // Set the content so that it is placed in the top-left corner if it does not have the same
+         // size as the surface itself.
+         //
+-        // TODO(madsmtm): Consider changing this to `kCAGravityResize` to stretch the content if
+-        // resized to something that doesn't fit, see #177.
+-        layer.setContentsGravity(unsafe { kCAGravityTopLeft });
++        // Zest patch: a buffer smaller than the window (the startup intro, video) is stretched to fill it, which macOS does at no cost to the program.
++        layer.setContentsGravity(unsafe { kCAGravityResize });
+ 
+         // Initialize color space here, to reduce work later on.
+-        let color_space = CGColorSpace::new_device_rgb().unwrap();
++        let color_space = zest_color_space();
+ 
+         // Grab initial width and height from the layer (whose properties have just been initialized
+         // by the observer using `NSKeyValueObservingOptionInitial`).
