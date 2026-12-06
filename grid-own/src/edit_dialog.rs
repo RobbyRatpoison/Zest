@@ -10,7 +10,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 #[derive(Clone, Copy, PartialEq)]
 enum Tab { Stats, Info }
 
-pub enum EditOut { None, Close, Save, Delete, OpenFolder, ChangeExecutable, Store, Toast(&'static str), Open(String), DupLink(i64), DupUnlink, DupApprove(i64), DupReject, SyncSteam, FillMissing, ProtondbRefresh, HltbRescrape, HltbNone, HltbApplied,
+pub enum EditOut { None, Close, Save, Delete, OpenFolder, ChangeExecutable, Store, Open(String), DupLink(i64), DupUnlink, DupApprove(i64), DupReject, SyncSteam, FillMissing, ProtondbRefresh, OpenArt, HltbRescrape, HltbNone, HltbApplied,
     /// Art tab actions; the number is the art type: 0 vertical, 1 horizontal, 2 icon.
     ArtRescrape(usize), ArtFromSteam(usize), ArtUrl(usize, String), ArtClear(usize), ArtCrop(usize), ArtBrowse(usize) }
 
@@ -88,6 +88,8 @@ impl EditDialog {
         });
     }
     pub fn has_cover(&self) -> bool { self.texture.is_some() }
+    /// Something typed, or a picture the art tabs staged, that SAVE has not kept yet.
+    pub fn unsaved(&self) -> bool { self.f != self.old || !self.staged.is_empty() }
     pub fn is_steam(&self) -> bool { self.info.platform == "steam" }
     /// The art tab shown: 0 vertical, 1 horizontal, 2 icon.
     pub fn art_kind(&self) -> usize { self.art_kind }
@@ -415,14 +417,14 @@ impl EditDialog {
             if resp.clicked() { out = EditOut::Save; }
             let unit = total / 6.0;
             if ui_kit::nav_button_sized_w(ui, "CANCEL", unit, 2.6 * r, r).clicked() { out = EditOut::Close; }
-            if ui_kit::nav_button_sized_w(ui, "SYNC", unit, 2.6 * r, r).clicked() { out = EditOut::Toast("Sync needs the sync backend, not built yet"); }
+            if ui_kit::nav_button_sized_w(ui, "SYNC", unit, 2.6 * r, r).clicked() { out = EditOut::SyncSteam; }
             let (dr, dresp) = ui.allocate_exact_size(Vec2::new(unit, 2.6 * r), Sense::click());
             let red = crate::ui_kit::DANGER();
             ui.painter().rect_filled(dr, (0.25 * r) as u8, if dresp.hovered() { red.gamma_multiply(1.2) } else { red });
             ui.painter().text(dr.center(), Align2::CENTER_CENTER, "DELETE", crate::theme::bold(0.8 * r), Color32::WHITE);
             if dresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if dresp.clicked() { out = EditOut::Delete; }
-            if ui_kit::nav_button_sized_w(ui, "ART", unit, 2.6 * r, r).clicked() { out = EditOut::Toast("The art editor is only in the Edit Game dialog for now"); }
+            if ui_kit::nav_button_sized_w(ui, "ART", unit, 2.6 * r, r).clicked() { out = EditOut::OpenArt; }   // the art tools live in the Edit Game dialog
         });
         if let Some(u) = self.pending_open.take() { out = EditOut::Open(u); }
         if let Some(a) = self.hltb_act.take() { out = a; }
