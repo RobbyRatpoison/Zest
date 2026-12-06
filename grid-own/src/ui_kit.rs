@@ -412,7 +412,7 @@ pub fn focus_mark(ui: &Ui, resp: &egui::Response, _rect: Rect) {
 /// A small toggle pill (Ascending / Descending, status filters): accent fill when on.
 /// Game Sources is one window with three tabs, each an existing dialog (Plugins, Emulators, Add Game). A tab press is left here for the app, which opens that dialog in place.
 static SOURCE_TAB: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
-pub const SOURCE_TABS: [(&str, &str); 3] = [("plugins", "STORES"), ("emulators", "EMULATORS"), ("add_game", "MANUAL")];
+pub const SOURCE_TABS: [(&str, &str); 3] = [("stores", "STORES"), ("emulators", "EMULATORS"), ("add_game", "MANUAL")];
 /// The tab row at the top of each Game Sources tab; `active` is that dialog's menu key.
 pub fn source_tabs(ui: &mut Ui, active: &str, r: f32) {
     ui.horizontal(|ui| {

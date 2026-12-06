@@ -22,6 +22,7 @@ mod install_watch;
 mod junk_dialog;
 mod settings_dialog;
 mod account_form;
+mod plugin_manager_dialog;
 mod plugins_dialog;
 mod artstore;
 mod crop_dialog;
@@ -1346,15 +1347,16 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
+enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
 /// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools and Community Tools lists, Settings).
 const MENU: [(&str, &str); 7] = [("game_sources", "Game Sources \u{203A}"), ("library_tools", "Library Tools \u{203A}"), ("community", "Community Tools \u{203A}"), ("data", "Backup & Data"),
     ("settings", "Settings \u{203A}"), ("tutorial", "Tutorial"), ("update", "Check for Updates")];
 /// Library Tools: (menu key, title, what it does).
-const LIBRARY_TOOLS: [(&str, &str, &str); 3] = [("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),
-    ("blacklist", "Blacklist & Junk Finder", "Remove soundtracks, demos and tools; bring back removed games"), ("hltb", "HowLongToBeat Matches", "Confirm or fix which HowLongToBeat page each game uses")];
+const LIBRARY_TOOLS: [(&str, &str, &str); 4] = [("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),
+    ("blacklist", "Blacklist & Junk Finder", "Remove soundtracks, demos and tools; bring back removed games"), ("hltb", "HowLongToBeat Matches", "Confirm or fix which HowLongToBeat page each game uses"),
+    ("plugins", "Plugins", "The plugins folder and the third-party plugins Zest found in it")];
 
 struct Auto { pass: usize, started: Instant, y: f32, last: Instant, fresh: bool, sharp: f64, any: f64, frames: u32 }
 
@@ -2935,7 +2937,21 @@ impl Own {
                 "duplicates" => self.modal = Some(Modal::Duplicates { items: hs.data.dup_suggestions().into_iter().map(|s| (s, false)).collect(), tab: 0, order: hs.data.priority_platforms(), hide: hs.data.state_bool("hide_duplicates", true), status: None }),
                 "populate" => { let ctx = ui.ctx().clone(); hs.start_sync(&ctx, sync::Kind::Populate, vec![0], "Adding new games", None); }
                 "settings" | "settings_account" => { self.modal = Some(Modal::Settings(Box::new(settings_dialog::SettingsDialog::open(hs.data.root_dir(), hs.data.state_json()).with_db(hs.data.db_path()).with_art_platforms(hs.data.priority_platforms().into_iter().map(|p| { let l = hs.sources.label(&p); let st = p != "steam" && hs.sources.caps(&p).art; (p, l, st) }).collect())))); if a == "settings_account" { if let Some(Modal::Settings(d)) = &mut self.modal { d.show_account(); } } }
-                "plugins" | "game_sources" => { let mut d0 = Box::new(plugins_dialog::PluginsDialog::open(&ui.ctx().clone(), hs.sources.all().iter().filter(|s| s.id() != "steam").map(|s| plugins_dialog::Entry { src: s.clone(), plugin: hs.plugins.iter().find(|p| p.manifest().platform == s.id()).cloned() }).collect(), hs.plugin_errors.clone(), pd_filter::plugin::manifest::discover_legacy(&hs.data.root_dir().join("plugins")), hs.data.root_dir().join("plugins").to_string_lossy().into_owned())); d0.startup = pd_filter::startup_sync::enabled(hs.data.state_json()); d0.steam = pd_filter::account::load_account(&hs.data.root_dir()).filter(|a| !a.steam_id.is_empty()).map(|a| if a.label.is_empty() { a.steam_id } else { a.label }); self.modal = Some(Modal::Plugins(d0)); }
+                "plugins" => {
+                    let root = hs.data.root_dir();
+                    let dir = root.join("plugins");
+                    let built_in = |p: &str| hs.sources.all().iter().any(|s| s.id() == p && !hs.plugins.iter().any(|x| x.manifest().platform == p));
+                    let legacy = pd_filter::plugin::manifest::discover_legacy(&dir).into_iter().map(|l| {
+                        let note = if built_in(&l.platform) { "built into Zest now, this plugin is not used" } else if pd_filter::sources::KNOWN_PLATFORMS.iter().any(|(id, _)| *id == l.platform) { "Zest will include this store built in" } else { "needs a Zest version from its author" };
+                        (l.name, l.version, note)
+                    }).collect();
+                    self.modal = Some(Modal::PluginManager(Box::new(plugin_manager_dialog::PluginManager {
+                        folder: dir.to_string_lossy().into_owned(),
+                        runner: pd_filter::wine::describe(&pd_filter::installdir::home(), pd_filter::wine::SYSTEM_COMPAT_DIRS, pd_filter::wine::WINE_DIRS, &std::env::var_os("PATH").unwrap_or_default()),
+                        installed: hs.plugins.iter().map(|p| { let m = p.manifest(); (m.name.clone(), m.version.clone(), m.platform.clone()) }).collect(),
+                        errors: hs.plugin_errors.clone(), legacy })));
+                }
+                "stores" | "game_sources" => { let mut d0 = Box::new(plugins_dialog::PluginsDialog::open(&ui.ctx().clone(), hs.sources.all().iter().filter(|s| s.id() != "steam").map(|s| plugins_dialog::Entry { src: s.clone(), plugin: hs.plugins.iter().find(|p| p.manifest().platform == s.id()).cloned() }).collect(), hs.data.root_dir().join("plugins").to_string_lossy().into_owned())); d0.startup = pd_filter::startup_sync::enabled(hs.data.state_json()); d0.steam = pd_filter::account::load_account(&hs.data.root_dir()).filter(|a| !a.steam_id.is_empty()).map(|a| if a.label.is_empty() { a.steam_id } else { a.label }); self.modal = Some(Modal::Plugins(d0)); }
                 key => { if let Some((_, label)) = MENU.iter().find(|m| m.0 == key) { self.modal = Some(Modal::Placeholder(label)); } }
             }
         }
@@ -3037,6 +3053,13 @@ impl Own {
                     }
                 }
             }
+            Modal::PluginManager(d) => {
+                match d.show(&ctx) {
+                    plugin_manager_dialog::PluginManagerOut::None => Some(Modal::PluginManager(d)),
+                    plugin_manager_dialog::PluginManagerOut::Close => None,
+                    plugin_manager_dialog::PluginManagerOut::OpenFolder => { let f = hs.data.root_dir().join("plugins"); let _ = std::fs::create_dir_all(&f); open_url(&f.to_string_lossy()); Some(Modal::PluginManager(d)) }
+                }
+            }
             Modal::Plugins(mut d) => {
                 match d.show(&ctx, &hs.sync_status, hs.sync.as_ref().map(|j| j.progress()), hs.companion_gen) {
                     plugins_dialog::PluginsOut::None => Some(Modal::Plugins(d)),
@@ -3088,7 +3111,6 @@ impl Own {
                         let _ = std::fs::remove_file(pd_filter::xbox_owned::pending_path(&hs.data.root_dir()));
                         Some(Modal::Plugins(d))
                     }
-                    plugins_dialog::PluginsOut::OpenFolder => { let f = hs.data.root_dir().join("plugins"); let _ = std::fs::create_dir_all(&f); open_url(&f.to_string_lossy()); Some(Modal::Plugins(d)) }
                     plugins_dialog::PluginsOut::InstallLauncher(platform) => { hs.start_sync_with(&self.ctx, sync::Kind::LauncherInstall, None, Some(platform.clone()), vec![0], &format!("Installing the {} launcher", hs.sources.label(&platform)), None); Some(Modal::Plugins(d)) }
                     plugins_dialog::PluginsOut::StartLauncher(platform) => {
                         match pd_filter::launcher_installer::start_launcher(&hs.data.root_dir(), &platform) { Ok(act) => hs.do_action(act), Err(e) => hs.toast(e) }
@@ -6016,7 +6038,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     if let Some(id) = arg("--card-menu").and_then(|v| v.parse::<i64>().ok()) { if let Some(h) = app.home.as_mut() { h.menu = Some((id, egui::pos2(300.0, 260.0))); } app.pad_show = true; }   // test hook: the card context menu, as if opened by the pad
     if let Some(id) = arg("--edit").and_then(|v| v.parse::<i64>().ok()) { app.edit_arg = Some((id, arg("--edit-tab").as_deref() == Some("info"))); }
     if arg("--modal").as_deref() == Some("pagywosg") { app.pag_open = true; }   // test hook: the PAGYWOSG builder has no menu entry of its own
-    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }
+    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app
 }

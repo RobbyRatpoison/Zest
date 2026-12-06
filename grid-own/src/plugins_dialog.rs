@@ -24,8 +24,6 @@ pub struct PluginsDialog {
     /// Steam, pinned first: the library's Steam account as shown (name or SteamID), None = no Steam account.
     pub steam: Option<String>,
     plugins: Vec<Entry>,
-    errors: Vec<(String, String)>,
-    legacy: Vec<pd_filter::plugin::manifest::Legacy>,
     folder: String,
     rows: Vec<Row>,
     /// The order the cards are listed in: by name, whatever order the sources were registered in.
@@ -35,8 +33,6 @@ pub struct PluginsDialog {
     pending_url: Option<String>,
     /// The app's count of browser results seen; when it moves, every source's sign-in status is asked again.
     seen_gen: u64,
-    /// What Windows games will run with, found once when the dialog opens.
-    runner: String,
     /// Stores that sync when Zest starts (`state.json`), set by the app after opening and after each change.
     pub startup: Vec<String>,
     /// Which build of a game to download, per store (`windows`, `linux`, `mac`, `auto`, `ask`), as saved.
@@ -44,7 +40,7 @@ pub struct PluginsDialog {
     pub xbox_cache: Option<(std::time::Instant, Vec<(String, i64)>)>,
 }
 
-pub enum PluginsOut { None, Close, OpenUrl(String), Sync(String), OpenFolder, Companion(String), SetGamesDir(String, String), /// Install this store's launcher into a Wine prefix.
+pub enum PluginsOut { None, Close, OpenUrl(String), Sync(String), Companion(String), SetGamesDir(String, String), /// Install this store's launcher into a Wine prefix.
     InstallLauncher(String), /// Start the installed launcher.
     StartLauncher(String), /// Remove the installed launcher (its prefix folder).
     UninstallLauncher(String), /// Xbox: ask Xodus Nexus which games the account owns.
@@ -58,12 +54,12 @@ pub enum PluginsOut { None, Close, OpenUrl(String), Sync(String), OpenFolder, Co
 
 
 impl PluginsDialog {
-    pub fn open(ctx: &egui::Context, plugins: Vec<Entry>, errors: Vec<(String, String)>, legacy: Vec<pd_filter::plugin::manifest::Legacy>, folder: String) -> Self {
+    pub fn open(ctx: &egui::Context, plugins: Vec<Entry>, folder: String) -> Self {
         let (tx, rx) = mpsc::channel();
         let rows = plugins.iter().map(|_| Row::default()).collect();
         let mut order: Vec<usize> = (0..plugins.len()).collect();
         order.sort_by_key(|&i| plugins[i].src.label().to_lowercase());
-        let d = PluginsDialog { steam: None, plugins, errors, legacy, folder, rows, order, tx, rx, ctx: ctx.clone(), xbox_cache: None, pending_url: None, seen_gen: 0, startup: Vec::new(), runner: pd_filter::wine::describe(&pd_filter::installdir::home(), pd_filter::wine::SYSTEM_COMPAT_DIRS, pd_filter::wine::WINE_DIRS, &std::env::var_os("PATH").unwrap_or_default()) };
+        let d = PluginsDialog { steam: None, plugins, folder, rows, order, tx, rx, ctx: ctx.clone(), xbox_cache: None, pending_url: None, seen_gen: 0, startup: Vec::new() };
         d   // nothing is asked yet: a row looks up its sign-in when it is opened
     }
     fn spawn(&self, f: impl FnOnce(&dyn LibrarySource, &mpsc::Sender<Msg>) + Send + 'static, i: usize) {
@@ -98,8 +94,8 @@ impl PluginsDialog {
         let mut out = PluginsOut::None;
         if let Some(u) = self.pending_url.take() { out = PluginsOut::OpenUrl(u); }
         let res = ui_kit::modal(ctx, "game_sources", ui_kit::SOURCES_TITLE, ui_kit::SOURCES_WIDTH, |ui, r| {
-            ui_kit::source_tabs(ui, "plugins", r);
-            ui.label(ui_kit::muted("Library sources: the stores built into Zest, and plugins that add more. A plugin is a folder with a plugin.json; put it in the folder below and restart Zest.", 0.85 * r));
+            ui_kit::source_tabs(ui, "stores", r);
+            ui.label(ui_kit::muted("Library sources: the stores built into Zest, and any plugins that add more (Library Tools > Plugins).", 0.85 * r));
             ui.add_space(0.3 * r);
             if let Some((label, total, done, wait)) = &working {
                 // a store's sync is one task of unknown size: it counts the games it brought in ("33 games", not "33 / 1"), as the status pill does
@@ -125,12 +121,7 @@ impl PluginsDialog {
                     });
                     ui.add_space(0.5 * r);
                 }
-                // the folder button scrolls with the list: above it, the pad's Up from the first visible plugin went to the button and skipped the plugins scrolled out of view
-                if ui_kit::button(ui, "OPEN PLUGIN FOLDER", Kind::Plain, accent, r).clicked() { out = PluginsOut::OpenFolder; }
-                ui.label(ui_kit::muted(self.folder.clone(), 0.7 * r));
-                if !cfg!(windows) { ui.label(ui_kit::muted(self.runner.clone(), 0.75 * r)); }
-                ui.add_space(0.6 * r);
-                if self.plugins.is_empty() && self.errors.is_empty() { ui.label(ui_kit::muted("No library sources yet.", 0.9 * r)); }
+                if self.plugins.is_empty() { ui.label(ui_kit::muted("No library sources yet.", 0.9 * r)); }
                 for i in self.order.clone() {
                     let p = self.plugins[i].src.clone(); let plugin = self.plugins[i].plugin.clone(); let caps: Caps = p.caps();
                     egui::Frame::new().fill(crate::ui_kit::INPUT()).stroke(egui::Stroke::new(1.0_f32, ui_kit::EDGE())).corner_radius(4).inner_margin(egui::Margin::same((0.8 * r) as i8)).show(ui, |ui| {
@@ -387,21 +378,6 @@ impl PluginsDialog {
                     });
                     ui.add_space(0.5 * r);
                 }
-                if !self.legacy.is_empty() {
-                    ui.add_space(0.4 * r);
-                    ui.label(egui::RichText::new("PlayDate plugins found in this folder").size(0.95 * r).strong().color(crate::ui_kit::heading()));
-                    ui.label(ui_kit::muted("These are written for PlayDate and cannot run in Zest. Your games from them are already in the library and stay as they are.", 0.78 * r));
-                    ui.add_space(0.3 * r);
-                    for l in &self.legacy {
-                        let built_in = self.plugins.iter().any(|e| e.src.id() == l.platform && e.plugin.is_none());
-                        let planned = pd_filter::sources::KNOWN_PLATFORMS.iter().any(|(id, _)| *id == l.platform);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&l.name).size(0.9 * r).color(crate::ui_kit::heading()));
-                            ui.label(ui_kit::muted(format!("v{}  \u{b7}  {}", l.version, if built_in { "built into Zest now, this plugin is not used" } else if planned { "Zest will include this store built in" } else { "needs a Zest version from its author" }), 0.75 * r));
-                        });
-                    }
-                }
-                for (name, e) in &self.errors { ui.label(egui::RichText::new(format!("{name}: {e}")).size(0.8 * r).color(crate::ui_kit::warning())); }
             });
         });
         if res.closed { return PluginsOut::Close; }
