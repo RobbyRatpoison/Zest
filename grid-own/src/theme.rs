@@ -439,12 +439,15 @@ fn load_rgb(path: &Path) -> Option<image::RgbImage> {
 
 /// The page background: `background.jpg` (else the shipped default) scaled "cover", centred, faded over the page color by the theme's opacity.
 pub struct Background { src: Option<image::RgbImage>, raw: Option<(usize, usize, Vec<u32>)>, tmp: Vec<u32>, pub buf: Vec<u32>, pub size: (usize, usize), page: u32, opacity: f32, want: (usize, usize), want_since: std::time::Instant,
+    /// The source (up to 2560 px, 11 MB) is only needed to scale the picture again: it is let go once the window has kept its size for `SRC_KEEP`
+    /// (`dropped`, read again from `root` when the size or the look changes). `src_used`: when it was last needed.
+    root: PathBuf, dropped: bool, src_used: std::time::Instant,
     /// the picture being read (and scaled for the size the window will probably open at) on a thread of its own, see `load_ahead`
     pending: Option<std::thread::JoinHandle<(Option<image::RgbImage>, Option<(usize, usize, Vec<u32>)>)>> }
 impl Background {
     pub fn load(root: &Path, t: &Theme) -> Background {
         let (page, opacity) = (pack(t.bg_page), t.bg_image_opacity);
-        Background { src: Self::read_source(root), raw: None, tmp: Vec::new(), buf: Vec::new(), size: (0, 0), page, opacity, want: (0, 0), want_since: std::time::Instant::now(), pending: None }
+        Background { src: Self::read_source(root), raw: None, tmp: Vec::new(), buf: Vec::new(), size: (0, 0), page, opacity, want: (0, 0), want_since: std::time::Instant::now(), pending: None, root: root.to_path_buf(), dropped: false, src_used: std::time::Instant::now() }
     }
     /// Like `load`, but the picture is read and scaled to `guess` (the window size of the last session) on another thread while the
     /// window opens and Home loads; the first frame waits for it, so it still shows the finished background, only sooner.
@@ -456,17 +459,37 @@ impl Background {
             let scaled = match &src { Some(src) if guess.0 > 0 && guess.1 > 0 => Some((guess.0, guess.1, faded(scale_cover(src, guess.0, guess.1), page, opacity))), _ => None };
             (src, scaled)
         }).ok();
-        let mut bg = Background { src: None, raw: None, tmp: Vec::new(), buf: Vec::new(), size: (0, 0), page, opacity, want: (0, 0), want_since: std::time::Instant::now(), pending };
+        let mut bg = Background { src: None, raw: None, tmp: Vec::new(), buf: Vec::new(), size: (0, 0), page, opacity, want: (0, 0), want_since: std::time::Instant::now(), pending, root: root.to_path_buf(), dropped: false, src_used: std::time::Instant::now() };
         if bg.pending.is_none() { bg.src = Self::read_source(&root); }
         bg
     }
-    /// Wait for `load_ahead`'s thread, if it is still out.
+    /// Wait for `load_ahead`'s thread, if it is still out, and read the source again if it was let go: for the callers that need it at once
+    /// (the Background dialog, the very first frame).
     fn ready(&mut self) {
+        self.join_pending();
+        if self.dropped { self.src = Self::read_source(&self.root); self.dropped = false; }
+        self.src_used = std::time::Instant::now();
+    }
+    fn join_pending(&mut self) {
         let Some(h) = self.pending.take() else { return };
         if let Ok((src, scaled)) = h.join() {
             self.src = src;
+            self.dropped = false;
             if let Some((w, h, buf)) = scaled { self.buf = buf; self.size = (w, h); }
         }
+    }
+    /// Like `ready`, without waiting: a source that was let go is read on a thread and false is returned until it is back.
+    fn ready_soon(&mut self) -> bool {
+        if self.pending.as_ref().map_or(false, |h| h.is_finished()) { self.join_pending(); }
+        if self.pending.is_some() { return false; }
+        if self.dropped {
+            let dir = self.root.clone();
+            self.pending = std::thread::Builder::new().name("background".into()).spawn(move || (Self::read_source(&dir), None)).ok();
+            if self.pending.is_none() { self.ready(); return true; }
+            return false;
+        }
+        self.src_used = std::time::Instant::now();
+        true
     }
     fn read_source(root: &Path) -> Option<image::RgbImage> {
         let dir = root.join("static/img/backgrounds");
@@ -510,9 +533,12 @@ impl Background {
     }
     /// Rebuild for a new window size once the size has been stable for a moment (scaling the image is not free, so not on every frame of a drag).
     pub fn update(&mut self, w: usize, h: usize) -> bool {
-        self.ready();
+        if self.buf.is_empty() { self.ready(); }   // the first frame shows the finished picture
         if (w, h) != self.want { self.want = (w, h); self.want_since = std::time::Instant::now(); }
-        if self.size != (w, h) && (self.buf.is_empty() || self.want_since.elapsed().as_millis() >= 100) { self.rebuild(w, h); return true; }
+        if self.size != (w, h) && self.ready_soon() && (self.buf.is_empty() || self.want_since.elapsed().as_millis() >= 100) { self.rebuild(w, h); return true; }   // ready_soon first: a source that was let go starts loading on the drag's first step
+        if self.size == (w, h) && self.src.is_some() && self.pending.is_none() && self.src_used.elapsed() >= SRC_KEEP {
+            self.src = None; self.raw = None; self.tmp = Vec::new(); self.dropped = true;
+        }
         false
     }
     fn rebuild(&mut self, w: usize, h: usize) {
@@ -525,8 +551,8 @@ impl Background {
     }
     /// The background at exactly window size (while a drag is in progress the scaled image may be for an older size).
     pub fn window_sized(&mut self, w: usize, h: usize) -> &[u32] {
-        self.ready();
-        if self.size == (w, h) { return &self.buf; }
+        if self.buf.is_empty() { self.ready(); }
+        if self.size == (w, h) { if !self.tmp.is_empty() { self.tmp = Vec::new(); } return &self.buf; }
         let mut tmp = std::mem::take(&mut self.tmp);
         tmp.resize(w * h, 0);
         self.paint_into(&mut tmp, w, h);
@@ -537,7 +563,7 @@ impl Background {
     /// the source directly with the same "cover, centred" geometry (nearest pixel: fast, and right at every size, not a stretched old image).
     pub fn paint_into(&self, buf: &mut [u32], w: usize, h: usize) {
         if self.size == (w, h) && self.buf.len() == buf.len() { buf.copy_from_slice(&self.buf); return; }
-        let Some(src) = &self.src else { buf.fill(self.page); return };
+        let Some(src) = &self.src else { self.stretch_into(buf, w, h); return };
         let (sw, sh) = (src.width() as usize, src.height() as usize);
         if w == 0 || h == 0 { buf.fill(self.page); return; }
         let scale = (w as f32 / sw as f32).max(h as f32 / sh as f32);
@@ -554,6 +580,25 @@ impl Background {
                 let p = &row[sx * 3..sx * 3 + 3];
                 *d = (((p[0] as u32 * o + pr * (256 - o)) >> 8) << 16) | (((p[1] as u32 * o + pg * (256 - o)) >> 8) << 8) | ((p[2] as u32 * o + pb * (256 - o)) >> 8);
             }
+        }
+    }
+}
+
+/// How long the window keeps its size before the background's source is let go (see `Background::dropped`).
+const SRC_KEEP: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Background {
+    /// The window changed size while the source is being read again (a few tens of ms): the picture at its old size, stretched to cover.
+    fn stretch_into(&self, buf: &mut [u32], w: usize, h: usize) {
+        let (sw, sh) = self.size;
+        if sw == 0 || sh == 0 || self.buf.len() != sw * sh || w == 0 || h == 0 { buf.fill(self.page); return; }
+        let scale = (w as f32 / sw as f32).max(h as f32 / sh as f32);
+        let (ox, oy) = ((sw as f32 - w as f32 / scale) / 2.0, (sh as f32 - h as f32 / scale) / 2.0);
+        let xs: Vec<usize> = (0..w).map(|x| (((x as f32 + 0.5) / scale + ox).max(0.0) as usize).min(sw - 1)).collect();
+        for y in 0..h {
+            let sy = (((y as f32 + 0.5) / scale + oy).max(0.0) as usize).min(sh - 1);
+            let row = &self.buf[sy * sw..(sy + 1) * sw];
+            for (d, &sx) in buf[y * w..(y + 1) * w].iter_mut().zip(&xs) { *d = row[sx]; }
         }
     }
 }
@@ -810,6 +855,28 @@ mod edit_tests {
         assert!(scale_cover(&flat, 120, 77).iter().all(|&p| p == (12 << 16 | 200 << 8 | 99)));
         assert!(scale_cover(&flat, 1200, 770).iter().all(|&p| p == (12 << 16 | 200 << 8 | 99)));
     }
+    #[test] fn the_background_source_is_let_go_and_read_again_for_a_new_size() {
+        let d = tmp();
+        let t = Theme::load(&d);
+        let mut bg = Background::load(&d, &t);
+        bg.update(320, 200);
+        let first = bg.buf.clone();
+        // the size stayed put long enough: the source goes, the picture stays
+        bg.src_used = std::time::Instant::now() - SRC_KEEP;
+        bg.update(320, 200);
+        assert!(bg.src.is_none() && bg.dropped && bg.buf == first);
+        // a new size: the old picture stretched until the source is back, then the exact one
+        let mut stretched = vec![0u32; 400 * 260];
+        bg.paint_into(&mut stretched, 400, 260);
+        assert!(stretched.iter().any(|&p| p != t_page(&bg)), "not a flat fill while the source loads");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while bg.size != (400, 260) { bg.want_since = std::time::Instant::now() - std::time::Duration::from_secs(1); bg.update(400, 260); assert!(std::time::Instant::now() < until); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert!(bg.src.is_some() && !bg.dropped);
+        // and back: the same picture as before it was let go
+        while bg.size != (320, 200) { bg.want_since = std::time::Instant::now() - std::time::Duration::from_secs(1); bg.update(320, 200); }
+        assert!(bg.buf == first);
+    }
+    fn t_page(bg: &Background) -> u32 { bg.page }
     #[test] fn a_themes_startup_file_is_copied_shared_and_dropped_with_it() {
         let d = std::env::temp_dir().join(format!("zest_theme_intro_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("a")).unwrap();
         let (a, b) = (d.join("a"), d.join("b"));
