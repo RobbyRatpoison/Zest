@@ -1284,7 +1284,7 @@ impl HomeState {
                         self.play_trailer = Some(trailer_view::Ask { title, playlist: t.playlist.clone(), quality }); }
                 }
             }
-            s if s.starts_with("status:") => match self.data.set_status(appid, &s["status:".len()..]) { Ok(()) => {}, Err(e) => self.toast(format!("Could not save: {e}")) },
+            s if s.starts_with("status:") => match self.data.set_status(appid, &s["status:".len()..]) { Ok(()) => self.data.library_changed(), Err(e) => self.toast(format!("Could not save: {e}")) },
             "edit" => self.open_edit = Some(appid),
             "tooltip" => { self.tip_pin = Some(appid); }
             _ => {}
@@ -2676,7 +2676,7 @@ impl Own {
             B::Apply { scope, column, mode, value } => {
                 let list = ids(self, scope);
                 match hs.data.bulk_edit(&column, &mode, &value, list.as_deref()) {
-                    Ok(n) => { hs.toast(format!("Updated {n} games")); hs.dirty = true; d.error = None; }
+                    Ok(n) => { hs.toast(format!("Updated {n} games")); hs.dirty = true; hs.data.library_changed(); d.error = None; }
                     Err(e) => { d.error = Some(e); }
                 }
                 self.bulk = Some(d);

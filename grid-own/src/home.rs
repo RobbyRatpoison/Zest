@@ -219,7 +219,27 @@ impl HomeData {
                 if rank.get(&s.id).map_or(false, |&sr| sr > r) { drops.push((i, ids.clone())); }
             }
         }
-        for (i, ids) in drops { self.shelves[i].games.retain(|(a, _)| !ids.contains(a)); }
+        let mut lost: HashMap<usize, usize> = HashMap::new();
+        for (i, ids) in drops { let before = self.shelves[i].games.len(); self.shelves[i].games.retain(|(a, _)| !ids.contains(a)); *lost.entry(i).or_default() += before - self.shelves[i].games.len(); }
+        // A shelf that lost games to an install shelf takes the next ones in its own order, so it keeps its size (Recently Added stays full).
+        let mut order: Vec<usize> = lost.keys().copied().collect();
+        order.sort_by_key(|i| rank.get(&self.shelves[*i].id).copied().unwrap_or(usize::MAX));
+        for i in order {
+            let id = self.shelves[i].id.clone();
+            let Some(cfg) = self.state["shelves"].as_array().into_iter().flatten().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id.as_str())).cloned() else { continue };
+            let limit = cfg.get("limit").and_then(|v| v.as_i64()).unwrap_or(10);
+            if limit == 0 || lost[&i] == 0 { continue; }
+            let exclude: Vec<i64> = self.shelves.iter().filter(|s| s.widget.is_none() && dedups(&s.id)).flat_map(|s| s.games.iter().map(|(a, _)| *a)).collect();
+            let want = (limit - self.shelves[i].games.len() as i64).max(0);
+            if want == 0 { continue; }
+            let Some(q) = pd_filter::home::refill_query(&cfg, &self.state, &HashMap::new(), None, &exclude, Some(want)) else { continue };
+            let Ok(mut st) = self.conn.prepare(&q.sql) else { continue };
+            let Ok(rows) = st.query_map(rusqlite::params_from_iter(q.params.iter().map(to_sql).collect::<Vec<rusqlite::types::Value>>()), |r| Ok(GameInfo { appid: r.get(0)?, name: shown_name(r.get::<_, Option<String>>(1)?, r.get(0)?), installed: r.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
+                status: r.get::<_, Option<String>>(3)?.unwrap_or_default(), platform: r.get::<_, Option<String>>(4)?.unwrap_or_default() })) else { continue };
+            let new: Vec<GameInfo> = rows.flatten().collect();
+            drop(st);
+            for g in new { self.shelves[i].games.push((g.appid, g.name.clone())); self.info.insert(g.appid, g); }
+        }
     }
     /// What a source's install scan found: sets the installed flag (and folder) of its games. Returns how many rows changed.
     pub fn apply_installed(&mut self, platform: &str, rows: &[pd_filter::sources::InstalledRow]) -> usize {
@@ -245,7 +265,9 @@ impl HomeData {
             let _ = self.recalculate_tag_similarity();
             self.compute_outlines();
         }
-        if wrote { self.refresh_shelves_where(|s| s.get("sort_col").and_then(|v| v.as_str()) == Some("last_played")); }
+        // A first launch also changes the status, which status-based shelves (Not Beaten, Never Played) follow: ask them all again.
+        if wrote && was_never { self.library_changed(); }
+        else if wrote { self.refresh_shelves_where(|s| s.get("sort_col").and_then(|v| v.as_str()) == Some("last_played")); }
         wrote
     }
 
@@ -752,6 +774,21 @@ impl HomeData {
         for g in &got {
             let Some(i) = self.shelves.iter().position(|s| s.id == g.id) else { continue };
             if !self.shelves[i].shuffle { self.shelves[i].games = g.appids.iter().map(|a| (*a, name_of(&self.info, *a))).collect(); continue; }
+            // The kept games must still match the shelf's rule and must not now sit on a shelf that dedups ahead of it.
+            let cfg = self.state["shelves"].as_array().into_iter().flatten().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(g.id.as_str())).cloned();
+            let matching: Option<HashSet<i64>> = cfg.as_ref().and_then(|c| pd_filter::home::refill_query(c, &self.state, &HashMap::new(), None, &[], Some(0))).and_then(|q| {
+                let params: Vec<rusqlite::types::Value> = q.params.iter().map(to_sql).collect();
+                let mut st = self.conn.prepare(&q.sql).ok()?;
+                let ids: HashSet<i64> = st.query_map(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0)).ok()?.flatten().collect();
+                Some(ids)
+            });
+            let ahead: HashSet<i64> = if cfg.as_ref().map_or(true, |c| c.get("dedup").map_or(true, json_truthy)) {
+                let rank_of = |c: &Value| -> i64 { if c.get("dedup").map_or(true, json_truthy) { c.get("dedup_priority").and_then(|v| v.as_i64()).unwrap_or(999) } else { 9999 } };
+                let mine = cfg.as_ref().map_or(9999, |c| rank_of(c));
+                got.iter().filter(|o| o.id != g.id).filter(|o| self.state["shelves"].as_array().into_iter().flatten().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(o.id.as_str()))
+                    .map_or(false, |c| c.get("dedup").map_or(true, json_truthy) && rank_of(c) < mine)).flat_map(|o| o.appids.iter().copied()).collect()
+            } else { HashSet::new() };
+            self.shelves[i].games.retain(|(a, _)| matching.as_ref().map_or(true, |m| m.contains(a)) && !ahead.contains(a));
             let shown: HashSet<i64> = self.shelves.iter().flat_map(|s| s.games.iter().map(|(a, _)| *a)).collect();
             let mut keep = self.shelves[i].games.clone();
             for a in g.appids.iter().filter(|a| !shown.contains(a)) { if keep.len() >= g.appids.len() { break; } keep.push((*a, name_of(&self.info, *a))); }
