@@ -1,6 +1,6 @@
 //! The PAGYWOSG filter builder (Community Tools -> PAGYWOSG Filter Builder). Fetches an event from pagywosg.xyz in a thread, turns it into criteria with the
 //! tested `pd_filter::pagywosg_*` code, lets the user adjust them and saves a named filter. The web builder is a long modal with an SQL box; this one
-//! shows how many library games the filter lists instead, and keeps the SQL one click away.
+//! shows how many library games the filter lists instead.
 use crate::filter_dialog::FilterDialog;
 use crate::ui_kit::{self, Kind, MUTED, TEXT};
 use egui::{Color32, RichText, Ui};
@@ -52,7 +52,16 @@ pub struct PagEnv {
 
 /// What the dialog asks the app to do.
 #[derive(Default)]
-pub struct PagOut { pub close: bool, pub saved: Option<Map<String, Value>>, pub prefs: Vec<(&'static str, Value)>, pub toast: Option<String> }
+pub struct PagOut { pub close: bool, pub saved: Option<Map<String, Value>>, pub prefs: Vec<(&'static str, Value)>, pub toast: Option<String>, pub sync: Option<WinsSync> }
+
+/// A way to get the wins, picked in the prompt shown while no game is marked as won.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum WinsSync { Blaeo, SteamGifts, Userscript }
+
+/// Is there no list of wins to build from? Not when the user chose to build without a wins group.
+fn lacks_wins(groups: &[String], sg_group: &Option<String>, none_chosen: bool) -> bool {
+    !none_chosen && !groups.iter().any(|g| g.eq_ignore_ascii_case("won on steamgifts") || sg_group.as_deref() == Some(g.as_str()))
+}
 
 #[derive(Clone, PartialEq)]
 struct Row { col: String, op: String, val: String }
@@ -67,9 +76,12 @@ pub struct PagDialog {
     personal: BTreeSet<String>, personal_known: Vec<String>,
     santa_on: bool, gifts: Vec<Gift>, sg_group: Option<String>, statuses: BTreeSet<String>,
     name: String, status: Option<(String, bool)>, confirm_replace: bool, refresh_pick: String,
-    preview: Option<Result<i64, String>>, dirty: bool, show_sql: bool, old_filters: Vec<String>,
+    preview: Option<Result<i64, String>>, dirty: bool, old_filters: Vec<String>,
     /// The saved filter being refreshed: its criteria are put back over the fresh event data.
     pending_refresh: Option<Spec>,
+    /// The user chose to build without a wins group (so no note about missing wins).
+    none_chosen: bool,
+    groups_checked: std::time::Instant,
 }
 
 impl PagDialog {
@@ -78,15 +90,17 @@ impl PagDialog {
         let default_group = env.groups.iter().find(|g| g.eq_ignore_ascii_case("won on steamgifts")).cloned();
         let sg_group = match &env.sg_group { Some(g) => g.clone(), None => default_group };
         let statuses: BTreeSet<String> = if env.comp_defaults.is_empty() { ["Never Played", "Unfinished"].iter().map(|s| s.to_string()).collect() } else { env.comp_defaults.iter().cloned().collect() };
+        let none_chosen = matches!(env.sg_group, Some(None));
         let mut d = Self::blank(env, gifts, sg_group, statuses);
+        d.none_chosen = none_chosen;
         d.load(ctx, Target::Current);
         d
     }
 
     fn blank(env: PagEnv, gifts: Vec<Gift>, sg_group: Option<String>, statuses: BTreeSet<String>) -> PagDialog {
         PagDialog { redraws: 0, env, phase: Phase::Idle, rx: None, auto: None, tags: Default::default(), search: Default::default(), rows: Default::default(), personal: BTreeSet::new(), personal_known: vec![],
-            santa_on: false, gifts, sg_group, statuses, name: String::new(), status: None, confirm_replace: false, refresh_pick: String::new(), preview: None, dirty: false, show_sql: false,
-            old_filters: vec![], pending_refresh: None }
+            santa_on: false, gifts, sg_group, statuses, name: String::new(), status: None, confirm_replace: false, refresh_pick: String::new(), preview: None, dirty: false,
+            old_filters: vec![], pending_refresh: None, none_chosen: false, groups_checked: std::time::Instant::now() }
     }
 
     fn load(&mut self, ctx: &egui::Context, target: Target) {
@@ -118,6 +132,19 @@ impl PagDialog {
     }
 
     pub fn is_ready(&self) -> bool { self.auto.is_some() }
+    /// While the note about missing wins shows: true about every 3 seconds, when the app should pass the library's groups again (a sync may have added them).
+    pub fn wants_groups(&mut self) -> bool {
+        if self.auto.is_none() || !lacks_wins(&self.env.groups, &self.sg_group, self.none_chosen) || self.groups_checked.elapsed() < std::time::Duration::from_secs(3) { return false; }
+        self.groups_checked = std::time::Instant::now(); true
+    }
+    /// The library's groups now. A wins group that has appeared since the builder opened becomes the choice, as it would have at the start.
+    pub fn set_groups(&mut self, groups: Vec<String>) {
+        if groups == self.env.groups { return; }
+        self.env.groups = groups;
+        if self.sg_group.is_none() && !self.none_chosen {
+            if let Some(g) = self.env.groups.iter().find(|g| g.eq_ignore_ascii_case("won on steamgifts")).cloned() { self.sg_group = Some(g); self.dirty = true; }
+        }
+    }
     /// Save under the current name without asking (the headless check).
     pub fn save_now(&mut self, out: &mut PagOut) { self.confirm_replace = true; self.save(out); }
     pub fn saved_name(&self) -> Option<String> { self.status.as_ref().filter(|s| s.1).and_then(|_| Some(self.name.trim().to_string())).filter(|n| self.env.saved.contains_key(n)) }
@@ -229,7 +256,7 @@ impl PagDialog {
 
     fn pag_filters(&self) -> Vec<String> { self.env.saved.iter().filter(|(_, e)| pd_filter::pagywosg_filter::spec_of(e.get("tree").unwrap_or(e)).is_some()).map(|(n, _)| n.clone()).collect() }
 
-    pub fn show(&mut self, ctx: &egui::Context, sql_preview: &dyn Fn(&Value) -> String) -> PagOut {
+    pub fn show(&mut self, ctx: &egui::Context) -> PagOut {
         let was_loading = self.rx.is_some();
         self.poll();
         // the answer changes the dialog's size: draw again at once (and once more for egui's sizing pass) rather than wait for the mouse to move
@@ -242,9 +269,12 @@ impl PagDialog {
         let mut name = std::mem::take(&mut self.name);
         let (status, old) = (self.status.clone(), self.old_filters.clone());
         let ready = self.auto.is_some();
+        let no_wins = ready && lacks_wins(&self.env.groups, &self.sg_group, self.none_chosen);
+        let mut sync = None;
         let (mut save, mut close, mut del_old, mut keep_old) = (false, false, false, false);
-        let screen_h = ctx.content_rect().height();
-        let o = ui_kit::modal_full(ctx, "pagywosg", "PAGYWOSG Filter Builder", 50.0, |_, _| {}, |ui, r| self.body(ui, r, accent, &mut out, sql_preview, screen_h), |ui, r| {
+        // the note about missing wins makes the footer taller, so the criteria get that much less room
+        let screen_h = ctx.content_rect().height() - if no_wins { 11.0 * ui_kit::rem(ctx) } else { 0.0 };
+        let o = ui_kit::modal_full(ctx, "pagywosg", "PAGYWOSG Filter Builder", 50.0, |_, _| {}, |ui, r| self.body(ui, r, accent, &mut out, screen_h), |ui, r| {
             if ready {
                 ui.horizontal(|ui| {
                     FilterDialog::input(ui, &mut name, 22.0 * r, r, "Filter name...");
@@ -253,6 +283,14 @@ impl PagDialog {
                 });
             } else if ui_kit::button(ui, "Close", Kind::Plain, accent, r).clicked() { close = true; }
             if let Some((t, good)) = &status { ui.label(RichText::new(t).size(0.85 * r).color(if *good { GOOD } else { BAD })); }
+            if no_wins {
+                ui.label(ui_kit::muted("No games are marked as won on SteamGifts, so the wins-only criteria match nothing. Sync them:", 0.8 * r));
+                ui.horizontal_wrapped(|ui| {
+                    if ui_kit::button(ui, "Sync BLAEO (recommended)", Kind::Plain, accent, r).clicked() { sync = Some(WinsSync::Blaeo); }
+                    if ui_kit::button(ui, "Sync SteamGifts Wins", Kind::Plain, accent, r).on_hover_text("Needs the Zest Companion userscript in Tampermonkey").clicked() { sync = Some(WinsSync::SteamGifts); }
+                    if ui_kit::button(ui, "Get the userscript", Kind::Plain, accent, r).clicked() { sync = Some(WinsSync::Userscript); }
+                });
+            }
             if !old.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(ui_kit::muted(format!("{} saved filter{} from earlier events: {}", old.len(), if old.len() == 1 { "" } else { "s" }, old.join(", ")), 0.82 * r));
@@ -262,6 +300,7 @@ impl PagDialog {
             }
         });
         self.name = name;
+        out.sync = sync;
         if o.closed || close { out.close = true; }
         if save { self.save(&mut out); }
         if keep_old { self.old_filters.clear(); }
@@ -274,7 +313,7 @@ impl PagDialog {
         out
     }
 
-    fn body(&mut self, ui: &mut Ui, r: f32, accent: Color32, out: &mut PagOut, sql_preview: &dyn Fn(&Value) -> String, screen_h: f32) {
+    fn body(&mut self, ui: &mut Ui, r: f32, accent: Color32, out: &mut PagOut, screen_h: f32) {
         let ctx = ui.ctx().clone();
         // event bar
         ui.horizontal_wrapped(|ui| {
@@ -325,14 +364,7 @@ impl PagDialog {
                 Some(Err(e)) => { ui.label(RichText::new(format!("Could not count: {e}")).color(BAD).size(0.85 * r)); }
                 None => {}
             }
-            if ui_kit::button(ui, if self.show_sql { "Hide SQL" } else { "Show SQL" }, Kind::Plain, accent, r).clicked() { self.show_sql = !self.show_sql; }
         });
-        if self.show_sql {
-            if let Some(spec) = self.spec() {
-                let text = sql_preview(&spec.to_tree());
-                egui::ScrollArea::vertical().max_height(8.0 * r).id_salt("pag_sql").show(ui, |ui| { ui.add(egui::Label::new(RichText::new(text).monospace().size(0.78 * r).color(accent)).wrap()); });
-            }
-        }
     }
 
     /// One pool: wins-only (0) or all games (1).
@@ -414,6 +446,7 @@ impl PagDialog {
             opts.extend(self.env.groups.iter().map(|g| (g.clone(), g.clone())));
             let text = self.sg_group.clone().unwrap_or(none);
             if let Some(p) = FilterDialog::combo(ui, egui::Id::new("pag_group"), &text, &opts, 18.0 * r, r) {
+                self.none_chosen = p.is_empty();
                 self.sg_group = if p.is_empty() { None } else { Some(p) };
                 out.prefs.push(("pagywosg_sg_group", self.sg_group.as_ref().map_or(Value::Null, |g| json!(g))));
                 self.dirty = true;
@@ -488,6 +521,15 @@ fn ymd_to_ts(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_wins_note_is_for_a_library_without_a_wins_list() {
+        let g = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(lacks_wins(&g(&["Favorites"]), &None, false));
+        assert!(!lacks_wins(&g(&["Won on SteamGifts"]), &None, false));
+        assert!(!lacks_wins(&g(&["My wins"]), &Some("My wins".into()), false));
+        assert!(lacks_wins(&g(&[]), &Some("My wins".into()), false));
+        assert!(!lacks_wins(&g(&[]), &None, true), "chose to build without wins");
+    }
     #[test] fn dates_become_unix_times() { assert_eq!(ymd_to_ts("1970-01-01"), Some(0)); assert_eq!(ymd_to_ts("2019-01-01"), Some(1546300800)); assert_eq!(ymd_to_ts("2024-02-29"), Some(1709164800)); assert_eq!(ymd_to_ts("nope"), None); }
     #[test] fn values_are_checked_by_operator() {
         assert!(value_ok("digit_count_gte", "7:3") && !value_ok("digit_count_gte", "73"));
