@@ -6,7 +6,7 @@ use crate::ui_kit::{self, Kind, MUTED, TEXT};
 use egui::{Color32, RichText, Ui};
 use pd_filter::pagywosg::op;
 use pd_filter::pagywosg_filter::civil;
-use pd_filter::pagywosg_event::{build_auto, current_event, fetch_event, load_gifts, load_personal_defaults, Auto, Gift, Supplements};
+use pd_filter::pagywosg_event::{build_auto, current_event, load_gifts, load_personal_defaults, Auto, Gift, Supplements};
 use pd_filter::pagywosg_filter::{count_matches, needs_dlc_note, spec_from_auto, Qual, Selection, Spec};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -69,19 +69,19 @@ struct Row { col: String, op: String, val: String }
 
 enum Phase { Idle, Loading(&'static str), Failed(String), Ready }
 #[derive(Clone, Copy)]
-enum Target { Current, Upcoming, Event(i64) }
+enum Target { Current, Upcoming }
 
 pub struct PagDialog {
     redraws: u8, env: PagEnv, phase: Phase, rx: Option<mpsc::Receiver<Result<Auto, String>>>, auto: Option<Auto>,
     tags: [BTreeSet<String>; 2], search: [String; 2], rows: [Vec<Row>; 2],
     personal: BTreeSet<String>, personal_known: Vec<String>,
     santa_on: bool, gifts: Vec<Gift>, sg_group: Option<String>, statuses: BTreeSet<String>,
-    name: String, status: Option<(String, bool)>, confirm_replace: bool, refresh_pick: String,
+    name: String, status: Option<(String, bool)>, confirm_replace: bool,
     preview: Option<Result<i64, String>>, dirty: bool, old_filters: Vec<String>,
-    /// The saved filter being refreshed: its criteria are put back over the fresh event data.
-    pending_refresh: Option<Spec>,
     /// The user chose to build without a wins group (so no note about missing wins).
     none_chosen: bool,
+    /// The footer's height as last drawn (0 = not drawn yet).
+    footer_h: f32,
     groups_checked: std::time::Instant,
 }
 
@@ -100,15 +100,15 @@ impl PagDialog {
 
     fn blank(env: PagEnv, gifts: Vec<Gift>, sg_group: Option<String>, statuses: BTreeSet<String>) -> PagDialog {
         PagDialog { redraws: 0, env, phase: Phase::Idle, rx: None, auto: None, tags: Default::default(), search: Default::default(), rows: Default::default(), personal: BTreeSet::new(), personal_known: vec![],
-            santa_on: false, gifts, sg_group, statuses, name: String::new(), status: None, confirm_replace: false, refresh_pick: String::new(), preview: None, dirty: false,
-            old_filters: vec![], pending_refresh: None, none_chosen: false, groups_checked: std::time::Instant::now() }
+            santa_on: false, gifts, sg_group, statuses, name: String::new(), status: None, confirm_replace: false, preview: None, dirty: false,
+            old_filters: vec![], none_chosen: false, footer_h: 0.0, groups_checked: std::time::Instant::now() }
     }
 
     fn load(&mut self, ctx: &egui::Context, target: Target) {
         let (db, root, user) = (self.env.db.clone(), self.env.root.clone(), self.env.sg_user.clone());
         let (tx, rx) = mpsc::channel();
         let ctx2 = ctx.clone();
-        self.phase = Phase::Loading(match target { Target::Current => "Loading the current event...", Target::Upcoming => "Loading the upcoming event...", Target::Event(_) => "Loading the event..." });
+        self.phase = Phase::Loading(match target { Target::Current => "Loading the current event...", Target::Upcoming => "Loading the upcoming event..." });
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let res = (|| -> Result<Auto, String> {
@@ -119,7 +119,6 @@ impl PagDialog {
                 let ev = match target {
                     Target::Current => current_event(&http, y as i32, m as i32, &today, false)?,
                     Target::Upcoming => current_event(&http, y as i32, m as i32, &today, true)?,
-                    Target::Event(id) => fetch_event(&http, id)?,
                 };
                 let supp = Supplements::load(&root, BUNDLED_SUPPLEMENT);
                 let personal = load_personal_defaults(&root, BUNDLED_PERSONAL, ev.id);
@@ -168,22 +167,7 @@ impl PagDialog {
         let month_year = auto.event_name.split(" - ").next().unwrap_or("").trim().to_string();
         self.name = format!("PAGYWOSG {month_year}");
         self.status = None; self.confirm_replace = false; self.old_filters.clear();
-        // a saved filter being refreshed puts its own criteria and choices back over the new event data
-        if let Some(spec) = self.pending_refresh.take() {
-            self.tags = [spec.wins.tags.iter().cloned().collect(), spec.all.tags.iter().cloned().collect()];
-            let to_rows = |c: &[(String, String, String)]| c.iter().map(|(col, o, v)| Row { col: col.clone(), op: o.clone(), val: v.clone() }).collect::<Vec<_>>();
-            let fresh = (auto.conds_wins.len() + auto.conds_all.len() + auto.tags_wins.len() + auto.tags_all.len()) as i64;
-            let kept = (spec.wins.conds.len() + spec.all.conds.len() + spec.wins.tags.len() + spec.all.tags.len()) as i64;
-            self.rows = [to_rows(&spec.wins.conds), to_rows(&spec.all.conds)];
-            self.personal = spec.personal.iter().cloned().collect();
-            self.statuses = if spec.statuses.is_empty() { STATUSES.iter().map(|s| s.to_string()).collect() } else { spec.statuses.iter().cloned().collect() };
-            self.sg_group = spec.sg_group.clone();
-            self.santa_on = spec.lists.iter().any(|l| l.santa);
-            self.refresh_pick.clear();
-            self.status = Some((if fresh != kept { format!("Refreshed from live data. The event now has {fresh} automatic criteria, this filter kept {kept}: Auto-fill again to start over.") } else { "Refreshed from live data. Review below, then Save.".into() }, true));
-        } else {
-            self.status = Some(("Auto-filled from the event.".into(), true));
-        }
+        self.status = Some(("Auto-filled from the event.".into(), true));
         self.auto = Some(auto);
         self.phase = Phase::Ready;
         self.dirty = true;
@@ -193,7 +177,7 @@ impl PagDialog {
         let Some(rx) = &self.rx else { return };
         match rx.try_recv() {
             Ok(Ok(a)) => { self.rx = None; self.apply_auto(a); }
-            Ok(Err(e)) => { self.rx = None; self.pending_refresh = None; self.phase = Phase::Failed(e); }
+            Ok(Err(e)) => { self.rx = None; self.phase = Phase::Failed(e); }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => { self.rx = None; self.phase = Phase::Failed("the loader stopped unexpectedly".into()); }
         }
@@ -255,7 +239,6 @@ impl PagDialog {
         self.status = Some((format!("Saved as \"{name}\"."), true));
     }
 
-    fn pag_filters(&self) -> Vec<String> { self.env.saved.iter().filter(|(_, e)| pd_filter::pagywosg_filter::spec_of(e.get("tree").unwrap_or(e)).is_some()).map(|(n, _)| n.clone()).collect() }
 
     pub fn show(&mut self, ctx: &egui::Context) -> PagOut {
         let was_loading = self.rx.is_some();
@@ -270,12 +253,9 @@ impl PagDialog {
         let mut name = std::mem::take(&mut self.name);
         let (status, old) = (self.status.clone(), self.old_filters.clone());
         let ready = self.auto.is_some();
-        let no_wins = ready && lacks_wins(&self.sg_group, self.santa_on);
-        let group_exists = has_default_group(&self.env.groups);
-        let mut sync = None;
         let (mut save, mut close, mut del_old, mut keep_old) = (false, false, false, false);
-        // the note about missing wins makes the footer taller, so the criteria get that much less room
-        let screen_h = ctx.content_rect().height() - if no_wins { 11.0 * ui_kit::rem(ctx) } else { 0.0 };
+        let screen_h = ctx.content_rect().height();
+        let mut footer_h = 0.0_f32;
         let o = ui_kit::modal_full(ctx, "pagywosg", "PAGYWOSG Filter Builder", 50.0, |_, _| {}, |ui, r| self.body(ui, r, accent, &mut out, screen_h), |ui, r| {
             if ready {
                 ui.horizontal(|ui| {
@@ -285,14 +265,6 @@ impl PagDialog {
                 });
             } else if ui_kit::button(ui, "Close", Kind::Plain, accent, r).clicked() { close = true; }
             if let Some((t, good)) = &status { ui.label(RichText::new(t).size(0.85 * r).color(if *good { GOOD } else { BAD })); }
-            if no_wins {
-                ui.label(ui_kit::muted(if group_exists { "No wins group is chosen, so the wins-only criteria match nothing. Choose one above, or sync your wins:" } else { "No games are marked as won on SteamGifts, so the wins-only criteria match nothing. Sync them:" }, 0.8 * r));
-                ui.horizontal_wrapped(|ui| {
-                    if ui_kit::button(ui, "Sync BLAEO (recommended)", Kind::Plain, accent, r).clicked() { sync = Some(WinsSync::Blaeo); }
-                    if ui_kit::button(ui, "Sync SteamGifts Wins", Kind::Plain, accent, r).on_hover_text("Needs the Zest Companion userscript in Tampermonkey").clicked() { sync = Some(WinsSync::SteamGifts); }
-                    if ui_kit::button(ui, "Get the userscript", Kind::Plain, accent, r).clicked() { sync = Some(WinsSync::Userscript); }
-                });
-            }
             if !old.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(ui_kit::muted(format!("{} saved filter{} from earlier events: {}", old.len(), if old.len() == 1 { "" } else { "s" }, old.join(", ")), 0.82 * r));
@@ -300,9 +272,11 @@ impl PagDialog {
                     if ui_kit::button(ui, "Keep", Kind::Plain, accent, r).clicked() { keep_old = true; }
                 });
             }
+            footer_h = ui.min_rect().height();
         });
+        // the criteria scroll in what the footer leaves: it grows with a status line or the question about older filters, so its height is measured, not guessed
+        if (footer_h - self.footer_h).abs() > 0.5 { self.footer_h = footer_h; ctx.request_repaint(); }
         self.name = name;
-        out.sync = sync;
         if o.closed || close { out.close = true; }
         if save { self.save(&mut out); }
         if keep_old { self.old_filters.clear(); }
@@ -320,30 +294,13 @@ impl PagDialog {
         // event bar
         ui.horizontal_wrapped(|ui| {
             let busy = matches!(self.phase, Phase::Loading(_));
-            if ui_kit::button(ui, "Current event", Kind::Primary, accent, r).clicked() && !busy { self.pending_refresh = None; self.load(&ctx, Target::Current); }
-            if ui_kit::button(ui, "Upcoming event", Kind::Plain, accent, r).clicked() && !busy { self.pending_refresh = None; self.load(&ctx, Target::Upcoming); }
-            if let Some(a) = &self.auto { ui.label(RichText::new(&a.event_name).italics().size(0.85 * r).color(MUTED())); }
+            if ui_kit::button(ui, "Current event", Kind::Primary, accent, r).clicked() && !busy { self.load(&ctx, Target::Current); }
+            if ui_kit::button(ui, "Upcoming event", Kind::Plain, accent, r).clicked() && !busy { self.load(&ctx, Target::Upcoming); }
+            if let Some(a) = &self.auto {
+                let link = ui.add(egui::Label::new(RichText::new(&a.event_name).italics().underline().size(0.85 * r).color(accent)).sense(egui::Sense::click()));
+                if link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open the event's page").clicked() { crate::open_url(&format!("https://pagywosg.xyz/events/{}", a.event_id)); }
+            }
         });
-        // refresh a saved filter
-        let saved = self.pag_filters();
-        if !saved.is_empty() {
-            ui.horizontal(|ui| {
-                let opts: Vec<(String, String)> = saved.iter().map(|n| (n.clone(), n.clone())).collect();
-                let shown = if self.refresh_pick.is_empty() { "Refresh a saved filter..." } else { self.refresh_pick.as_str() }.to_string();
-                if let Some(p) = FilterDialog::combo(ui, egui::Id::new("pag_refresh"), &shown, &opts, 17.0 * r, r) { self.refresh_pick = p; }
-                if ui_kit::button_h(ui, "Refresh", Kind::Plain, accent, r, 2.6).clicked() && !self.refresh_pick.is_empty() && !matches!(self.phase, Phase::Loading(_)) {
-                    let name = self.refresh_pick.clone();
-                    let spec = self.env.saved.get(&name).and_then(|e| pd_filter::pagywosg_filter::spec_of(e.get("tree").unwrap_or(e)));
-                    match spec {
-                        Some(s) => match s.event_id {
-                            Some(id) => { self.pending_refresh = Some(s); self.load(&ctx, Target::Event(id)); self.name = name; }
-                            None => self.status = Some(("That filter does not say which event it was built for; rebuild it with Auto-fill.".into(), false)),
-                        },
-                        None => {}
-                    }
-                }
-            });
-        }
         match &self.phase {
             Phase::Idle => {}
             Phase::Loading(t) => { ui.label(ui_kit::muted(*t, 0.9 * r)); }
@@ -352,7 +309,7 @@ impl PagDialog {
         }
         if !matches!(self.phase, Phase::Ready) && self.auto.is_none() { return; }
         ui.add_space(0.3 * r);
-        egui::ScrollArea::vertical().max_height((screen_h - 24.0 * r).max(14.0 * r)).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height((screen_h - (19.5 * r + if self.footer_h > 0.0 { self.footer_h } else { 4.8 * r })).max(14.0 * r)).auto_shrink([false, true]).show(ui, |ui| {
             for pool in 0..2 { self.criteria(ui, r, accent, pool, out); ui.add_space(0.6 * r); ui.separator(); ui.add_space(0.4 * r); }
             self.personal_ui(ui, r);
             self.group_and_status_ui(ui, r, accent, out);
@@ -382,6 +339,14 @@ impl PagDialog {
                 if n == 0 { ui.label(ui_kit::muted("add gifts under Community Tools > Secret Santa / Snowballs", 0.78 * r)); }
                 if was != self.santa_on { self.dirty = true; }
             });
+            if lacks_wins(&self.sg_group, self.santa_on) {
+                ui.label(ui_kit::muted(if has_default_group(&self.env.groups) { "Choose the group above, or sync your wins:" } else { "No games are marked as won on SteamGifts yet. Sync your wins:" }, 0.8 * r));
+                ui.horizontal_wrapped(|ui| {
+                    if ui_kit::button(ui, "Sync BLAEO (recommended)", Kind::Plain, accent, r).clicked() { out.sync = Some(WinsSync::Blaeo); }
+                    if ui_kit::button(ui, "Sync SteamGifts Wins", Kind::Plain, accent, r).on_hover_text("Needs the Zest Companion userscript in Tampermonkey").clicked() { out.sync = Some(WinsSync::SteamGifts); }
+                    if ui_kit::button(ui, "Get the userscript", Kind::Plain, accent, r).clicked() { out.sync = Some(WinsSync::Userscript); }
+                });
+            }
         }
         let sel: Vec<String> = self.tags[pool].iter().cloned().collect();
         ui.label(ui_kit::muted(if sel.is_empty() { "No tags selected".to_string() } else { format!("Tags: {}", sel.join(", ")) }, 0.8 * r));
@@ -405,7 +370,6 @@ impl PagDialog {
             if changed { self.rows[pool][i] = row; self.dirty = true; }
         }
         if let Some(i) = remove { self.rows[pool].remove(i); self.dirty = true; }
-        if ui_kit::button(ui, "+ Add condition", Kind::Plain, accent, r).clicked() { self.rows[pool].push(Row { col: "name".into(), op: "contains".into(), val: String::new() }); }
         // appids named by the event
         if let Some(a) = &self.auto {
             let p = if pool == 0 { &a.wins } else { &a.all };
@@ -431,13 +395,15 @@ impl PagDialog {
 
     fn personal_ui(&mut self, ui: &mut Ui, r: f32) {
         if self.personal_known.is_empty() { return; }
-        ui.label(RichText::new("PERSONAL CATEGORIES").strong().size(0.78 * r).color(MUTED()));
-        ui.label(ui_kit::muted("Categories where eligibility depends on your own history. Checking one keeps only the entries verified for your own SteamGifts name (Settings); an entry verified for someone else does not apply to you.", 0.78 * r));
-        let known = self.personal_known.clone();
-        for c in known {
-            let mut on = self.personal.contains(&c);
-            if ui.checkbox(&mut on, RichText::new(&c).size(0.85 * r).color(TEXT())).changed() { if on { self.personal.insert(c.clone()); } else { self.personal.remove(&c); } self.dirty = true; }
-        }
+        let title = format!("PERSONAL CATEGORIES  ({} of {} checked)", self.personal.len(), self.personal_known.len());
+        egui::CollapsingHeader::new(RichText::new(title).strong().size(0.78 * r).color(MUTED())).id_salt("pag_personal").default_open(false).show(ui, |ui| {
+            ui.label(ui_kit::muted("Categories where eligibility depends on your own history. Checking one keeps only the entries verified for your own SteamGifts name (Settings); an entry verified for someone else does not apply to you.", 0.8 * r));
+            let known = self.personal_known.clone();
+            for c in known {
+                let mut on = self.personal.contains(&c);
+                if ui.checkbox(&mut on, RichText::new(&c).size(0.85 * r).color(TEXT())).changed() { if on { self.personal.insert(c.clone()); } else { self.personal.remove(&c); } self.dirty = true; }
+            }
+        });
         ui.add_space(0.4 * r);
     }
 
@@ -650,22 +616,6 @@ mod flow_tests {
         let mut out3 = PagOut::default();
         d3.save(&mut out3);
         assert!(out3.saved.is_none() && d3.status.as_ref().map_or(false, |s| !s.1));
-    }
-
-    #[test]
-    fn refreshing_puts_the_saved_choices_back_over_new_event_data() {
-        let mut d = dialog(Map::new(), auto(91));
-        d.tags[1].insert("Roguelike".into());
-        let mut out = PagOut::default();
-        d.save(&mut out);
-        let saved_spec = Spec::from_tree(&out.saved.unwrap()["PAGYWOSG May 2027"]["tree"]).unwrap();
-        let mut d2 = dialog(Map::new(), auto(91));
-        d2.pending_refresh = Some(saved_spec);
-        let mut fresh = auto(91);
-        fresh.tags_all = vec!["RPG".into(), "RPG".into()];
-        d2.apply_auto(fresh);
-        assert!(d2.tags[1].contains("Roguelike") && d2.tags[1].contains("RPG"), "the saved tags win over the automatic ones");
-        assert!(d2.status.as_ref().map_or(false, |s| s.0.starts_with("Refreshed")));
     }
 }
 
