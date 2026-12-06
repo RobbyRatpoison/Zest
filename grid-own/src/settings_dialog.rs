@@ -389,7 +389,7 @@ impl SettingsDialog {
                     });
                     small(ui, "CORNER ROUNDING");
                     let resp = ui.horizontal(|ui| {
-                        let resp = ui_kit::add_slider(ui, egui::Slider::new(&mut self.card_radius, 0.0..=crate::MAX_CARD_RADIUS as f32).step_by(1.0));
+                        let resp = ui_kit::add_slider(ui, &mut self.card_radius, 0.0..=crate::MAX_CARD_RADIUS as f32, |s| s.step_by(1.0));
                         ui_kit::slider_value(ui, if self.card_radius < 0.5 { "Square".to_string() } else { format!("{}", self.card_radius as i64) }, 0.88 * r);
                         resp
                     }).inner;
@@ -442,7 +442,7 @@ impl SettingsDialog {
                     small(ui, "VOLUME");
                     let live = self.sfx;
                     let resp = ui.add_enabled_ui(live, |ui| ui.horizontal(|ui| {
-                        let resp = ui_kit::add_slider(ui, egui::Slider::new(&mut self.sfx_volume, 0.0..=100.0).step_by(5.0));
+                        let resp = ui_kit::add_slider(ui, &mut self.sfx_volume, 0.0..=100.0, |s| s.step_by(5.0));
                         ui_kit::slider_value(ui, format!("{}%", self.sfx_volume as i64), 0.88 * r);
                         resp
                     }).inner).inner;
@@ -621,7 +621,7 @@ impl SettingsDialog {
                                     let step = if k.log { 1.0 } else { k.step };
                                     let key = k.key;
                                     let show = move |x: f64| fmt_value(key, if k.log { 10f64.powf(x / 100.0).round() } else { x }, k.unit);
-                                    let changed = ui_kit::add_slider(ui, egui::Slider::new(&mut v, lo..=hi).step_by(step).custom_formatter(move |x, _| show(x)).custom_parser(|t| t.trim().trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.').parse::<f64>().ok())).changed();
+                                    let changed = ui_kit::add_slider(ui, &mut v, lo..=hi, |s| s.step_by(step).custom_formatter(move |x, _| show(x)).custom_parser(|t| t.trim().trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.').parse::<f64>().ok())).changed();
                                     ui_kit::slider_value(ui, show(v), 0.88 * r);
                                     if changed { self.vals.insert(k.key, if k.log { 10f64.powf(v / 100.0).round().clamp(k.min, k.max) } else { v }); }
                                 });
@@ -780,7 +780,7 @@ impl SettingsDialog {
                 ui.label(ui_kit::muted("from", 0.8 * r));
                 // a slider (Left / Right on a pad) and preset swatches (a pad cannot drive a color picker); the picker stays for the mouse
                 ui.spacing_mut().slider_width = 7.0 * r;
-                let resp = ui_kit::add_slider(ui, egui::Slider::new(min, 0.0..=100.0).step_by(1.0).custom_formatter(|x, _| format!("{}%", x as i64)));
+                let resp = ui_kit::add_slider(ui, min, 0.0..=100.0, |s| s.step_by(1.0).custom_formatter(|x, _| format!("{}%", x as i64)));
                 ui_kit::slider_value(ui, format!("{}%", *min as i64), 0.88 * r);
                 if resp.drag_stopped() || (resp.changed() && !resp.dragged()) { changed = true; }
                 for p in BAND_COLORS {
@@ -840,7 +840,7 @@ impl SettingsDialog {
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(8.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(8.0 * r); ui.label(egui::RichText::new("Size").size(0.88 * r).color(ui_kit::TEXT())); });
                 ui.spacing_mut().slider_width = 16.0 * r;
-                let resp = ui_kit::add_slider(ui, egui::Slider::new(&mut scale, 0.6..=1.8).step_by(0.05).custom_formatter(|x, _| format!("{x:.2}x")));
+                let resp = ui_kit::add_slider(ui, &mut scale, 0.6..=1.8, |s| s.step_by(0.05).custom_formatter(|x, _| format!("{x:.2}x")));
                 ui_kit::slider_value(ui, format!("{scale:.2}x"), 0.88 * r);
                 // saved when the drag ends (or for a key / pad step), not on every pixel of the drag
                 if resp.drag_stopped() || (resp.changed() && !resp.dragged()) { self.badges["scale"] = json!((scale * 100.0).round() / 100.0); changed = true; }
@@ -1034,7 +1034,7 @@ impl SettingsDialog {
                 ui.label(ui_kit::muted(hint, 0.75 * r));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = 20.0 * r;
-                    let resp = ui_kit::add_slider(ui, egui::Slider::new(&mut self.pad_nums[i], lo..=hi).step_by(step).show_value(false));
+                    let resp = ui_kit::add_slider(ui, &mut self.pad_nums[i], lo..=hi, |s| s.step_by(step));
                     ui_kit::slider_value(ui, format!("{}{unit}", self.pad_nums[i].round() as i64), 0.88 * r);
                     if resp.drag_stopped() || (resp.changed() && !resp.dragged()) { changed = true; }
                 });

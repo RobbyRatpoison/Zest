@@ -583,17 +583,27 @@ pub fn nav_button_sized_w(ui: &mut Ui, text: &str, w: f32, h: f32, r: f32) -> eg
 pub static SLIDER_FOCUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The value written after a slider (plain text, not focusable).
 pub fn slider_value(ui: &mut Ui, text: String, size: f32) { ui.label(egui::RichText::new(text).size(size).color(crate::ui_kit::bright())); }
-pub fn add_slider(ui: &mut Ui, slider: egui::Slider) -> egui::Response {
+pub fn add_slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::ops::RangeInclusive<N>, setup: impl FnOnce(egui::Slider<'_>) -> egui::Slider<'_>) -> egui::Response {
     // no built-in value box: it is a second focusable control on the row, and its arrow keys would change the number as the cursor passed over it; callers draw the value with `slider_value`
-    // the pad resting on a slider (the ring outlines the whole control) and the pad adjusting it (the handle lights up) must look different: egui draws a focused handle like a dragged
-    // one, so while the pad is only resting there the "active" look is the plain one; a mouse drag or the pad's adjust mode gets the accent
+    // the pad resting on a slider (the ring outlines the whole control) and the pad adjusting it (the handle grows, with a white edge) must look different
     let adjusting = SLIDER_ADJUSTING.load(std::sync::atomic::Ordering::Relaxed) || ui.input(|i| i.pointer.any_down());
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    // the look of the View dialog's and the trailer player's sliders: a round accent handle, the track filled in accent up to it. egui paints the empty track and a resting
+    // handle in one color, so it gets the track's and the handle is painted over it here
+    let a = accent();
     let resp = ui.scope(|ui| {
+        ui.visuals_mut().selection.bg_fill = a;
         let w = &mut ui.visuals_mut().widgets;
-        if adjusting { w.active.bg_fill = accent(); w.active.weak_bg_fill = accent(); w.active.fg_stroke = Stroke::new(2.0_f32, accent()); w.active.expansion = 2.0; }
-        else { w.active = w.inactive.clone(); }
-        ui.add(slider.show_value(false))
+        for st in [&mut w.inactive, &mut w.hovered, &mut w.active] { st.bg_fill = RULE(); st.weak_bg_fill = RULE(); st.fg_stroke = Stroke::NONE; st.bg_stroke = Stroke::NONE; st.expansion = 0.0; }
+        ui.add(setup(egui::Slider::new(value, range)).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(true))
     }).inner;
+    let t = if hi > lo { ((value.to_f64() - lo) / (hi - lo)).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let rad = resp.rect.height() / 2.5;   // egui's handle radius for a round handle
+    let x = egui::lerp((resp.rect.left() + rad)..=(resp.rect.right() - rad), t);
+    let c = Pos2::new(x, resp.rect.center().y);
+    if adjusting && (resp.has_focus() || resp.dragged()) { ui.painter().circle(c, rad + 2.0, a, Stroke::new(2.0_f32, Color32::WHITE)); }
+    else { ui.painter().circle_filled(c, if resp.hovered() { rad + 1.0 } else { rad }, a); }
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     if resp.has_focus() { SLIDER_FOCUS.store(true, std::sync::atomic::Ordering::Relaxed); }
     resp
 }

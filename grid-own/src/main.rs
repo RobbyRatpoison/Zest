@@ -2470,8 +2470,12 @@ impl Own {
             });
             if let Some((_, to)) = &self.shape_job { ui.horizontal(|ui| { ui.spinner(); ui.label(ui_kit::muted(format!("Preparing the covers for the {to} view\u{2026}"), 0.8 * r)); }); }
             ui.add_space(0.5 * r);
-            let full_w = edge.get() - ui.cursor().min.x;
-            ui.add_enabled_ui(!auto, |ui| { ui_kit::slider(ui, &mut cw, 120.0, 400.0, 10.0, full_w, accent); });
+            // labeled like the rows above, and as wide as they are
+            ui.horizontal(|ui| {
+                label(ui, "Card size");
+                let w = (edge.get() - ui.cursor().min.x).max(8.0 * r);
+                ui.add_enabled_ui(!auto, |ui| { ui_kit::slider(ui, &mut cw, 120.0, 400.0, 10.0, w, accent); });
+            });
         }, |ui, r| {
             ui.horizontal(|ui| {
                 let gap = ui.spacing().item_spacing.x;

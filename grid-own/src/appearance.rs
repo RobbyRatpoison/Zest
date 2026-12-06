@@ -377,7 +377,7 @@ impl Appearance {
         let mut o = self.get("--bg-image-opacity").parse::<f64>().unwrap_or(1.0).clamp(0.0, 1.0);
         ui.horizontal(|ui| {
             ui.label(ui_kit::muted("Opacity", 0.85 * r));
-            let resp = ui_kit::add_slider(ui, egui::Slider::new(&mut o, 0.0..=1.0).step_by(0.05).show_value(false));
+            let resp = ui_kit::add_slider(ui, &mut o, 0.0..=1.0, |s| s.step_by(0.05));
             ui_kit::slider_value(ui, format!("{}%", (o * 100.0).round() as i64), 0.88 * r);
             if resp.changed() {
                 self.set("--bg-image-opacity", format!("{:.2}", o).trim_end_matches('0').trim_end_matches('.').to_string());
@@ -402,7 +402,7 @@ impl Appearance {
         }
         if part == Part::Scale {
         ui.horizontal(|ui| {
-            let resp = ui_kit::add_slider(ui, egui::Slider::new(&mut self.scale, 75.0..=150.0).step_by(5.0).show_value(false));
+            let resp = ui_kit::add_slider(ui, &mut self.scale, 75.0..=150.0, |s| s.step_by(5.0));
             ui_kit::slider_value(ui, format!("{}%", self.scale.round() as i64), 0.88 * r);
             if resp.changed() && !resp.dragged() || resp.drag_stopped() { out = AppearanceOut::Scale(self.scale.round() as u32); }
             if ui_kit::pill(ui, "RESET", false, accent, 0.75 * r).clicked() { self.scale = 100.0; out = AppearanceOut::Scale(100); }   // the size of the Home / Library / Pick 6 buttons above it

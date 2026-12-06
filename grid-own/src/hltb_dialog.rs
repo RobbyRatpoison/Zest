@@ -105,7 +105,7 @@ impl HltbDialog {
             ui.horizontal(|ui| {
                 ui.label(ui_kit::muted("Confirm matches scoring at least", 0.82 * r));
                 let mut t = self.threshold as f64;
-                if crate::ui_kit::add_slider(ui, egui::Slider::new(&mut t, 0.0..=100.0).integer()).changed() { self.threshold = t as i64; }
+                if crate::ui_kit::add_slider(ui, &mut t, 0.0..=100.0, |s| s.integer()).changed() { self.threshold = t as i64; }
                 crate::ui_kit::slider_value(ui, format!("{}", t as i64), 0.9 * r);
             });
             let above: Vec<i64> = review.iter().map(|&i| &self.ov.matches[i]).filter(|m| m.score.unwrap_or(0) >= self.threshold).map(|m| m.appid).collect();
