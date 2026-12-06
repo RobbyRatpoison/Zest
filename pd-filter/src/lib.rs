@@ -417,5 +417,63 @@ fn build_tree_sql_inner(node: &Value, params: &mut Vec<Value>, ctx: &Ctx, stack:
     }
 }
 
+/// The platforms a filter tree can match: `None` = any platform (a branch without a platform condition, `!=`, custom SQL), `Some(set)` = only those.
+/// AND takes the overlap of its parts, OR the union (any open part opens the whole). Used to see whether the platform toggles leave a filter nothing to show.
+pub fn filter_platforms(node: &Value, ctx: &Ctx) -> Option<std::collections::BTreeSet<String>> { filter_platforms_inner(node, ctx, 0) }
+
+fn filter_platforms_inner(node: &Value, ctx: &Ctx, depth: usize) -> Option<std::collections::BTreeSet<String>> {
+    use std::collections::BTreeSet;
+    if depth > 8 { return None; }
+    if node.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.trim().is_empty()) { return None; }
+    match node.get("type").and_then(|v| v.as_str()).unwrap_or("condition") {
+        "condition" => {
+            if node.get("column").and_then(|v| v.as_str()) != Some("platform") || node.get("operator").and_then(|v| v.as_str()).unwrap_or("=") != "=" { return None; }
+            match node.get("value") {
+                Some(Value::String(v)) if !v.is_empty() => Some(BTreeSet::from([v.clone()])),
+                _ => None,
+            }
+        }
+        "pag_filter" => filter_platforms_inner(&pagywosg_filter::expand_tree(&pagywosg_filter::Spec::from_json(node.get("spec").unwrap_or(&Value::Null))), ctx, depth + 1),
+        "saved_filter_ref" => {
+            let (_, tree, _) = find_saved_filter(&ctx.saved_filters, node.get("id").and_then(|v| v.as_str()), node.get("name").and_then(|v| v.as_str()))?;
+            filter_platforms_inner(tree, ctx, depth + 1)
+        }
+        "group" => {
+            let or = node.get("logic").and_then(|v| v.as_str()).map_or(false, |l| l.eq_ignore_ascii_case("OR"));
+            let parts: Vec<Option<BTreeSet<String>>> = node.get("items").and_then(|v| v.as_array()).map(|a| a.iter().map(|i| filter_platforms_inner(i, ctx, depth + 1)).collect()).unwrap_or_default();
+            if or {
+                let mut out = BTreeSet::new();
+                for p in parts { match p { Some(set) => out.extend(set), None => return None } }
+                if out.is_empty() { None } else { Some(out) }
+            } else {
+                let mut out: Option<BTreeSet<String>> = None;
+                for p in parts.into_iter().flatten() { out = Some(match out { Some(o) => o.intersection(&p).cloned().collect(), None => p }); }
+                out
+            }
+        }
+        _ => None,
+    }
+}
+
 #[allow(dead_code)]
 fn _unused(_: HashSet<i64>) {}
+
+#[cfg(test)]
+mod filter_platform_tests {
+    use super::*;
+    use serde_json::json;
+    fn plat(p: &str) -> Value { json!({"type": "condition", "column": "platform", "operator": "=", "value": p}) }
+    fn tag(t: &str) -> Value { json!({"type": "condition", "column": "tags", "operator": "LIKE", "value": t}) }
+    fn group(logic: &str, items: Vec<Value>) -> Value { json!({"type": "group", "logic": logic, "items": items}) }
+    fn set(v: &[&str]) -> Option<std::collections::BTreeSet<String>> { Some(v.iter().map(|s| s.to_string()).collect()) }
+    #[test]
+    fn platform_sets_follow_and_or() {
+        let c = Ctx::default();
+        assert_eq!(filter_platforms(&tag("x"), &c), None);
+        assert_eq!(filter_platforms(&group("AND", vec![plat("steam"), tag("x")]), &c), set(&["steam"]));
+        assert_eq!(filter_platforms(&group("OR", vec![plat("gog"), plat("epic")]), &c), set(&["gog", "epic"]));
+        assert_eq!(filter_platforms(&group("OR", vec![plat("gog"), tag("x")]), &c), None);
+        assert_eq!(filter_platforms(&group("AND", vec![group("OR", vec![plat("gog"), plat("epic")]), plat("gog")]), &c), set(&["gog"]));
+        assert_eq!(filter_platforms(&json!({"type": "condition", "column": "platform", "operator": "!=", "value": "steam"}), &c), None);
+    }
+}

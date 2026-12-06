@@ -512,6 +512,25 @@ impl HomeData {
         if serde_json::to_string_pretty(&cur).ok().and_then(|t| std::fs::write(&tmp, t).ok()).is_some() { let _ = std::fs::rename(&tmp, &path); }
     }
 
+    /// A filter never shows an empty page because of the platform toggles: when every platform the active filter can match is switched off, those are switched on
+    /// (nothing else changes). Returns a notice for the toast, None when nothing had to change.
+    pub fn ensure_filter_platforms(&mut self) -> Option<String> {
+        let mut ctx = pd_filter::Ctx::default();
+        if let Some(sf) = self.state.get("saved_filters").and_then(|v| v.as_object()) { ctx.saved_filters = sf.clone(); }
+        let raw = self.state.get("filter_tree")?;
+        let tree = match raw.get("saved_filter").and_then(|v| v.as_str()) {
+            Some(name) => { let sf = ctx.saved_filters.get(name)?; sf.get("tree").cloned().unwrap_or_else(|| sf.clone()) }
+            None => raw.clone(),
+        };
+        let needed = pd_filter::filter_platforms(&tree, &ctx).filter(|n| !n.is_empty())?;
+        let hidden: Vec<String> = self.state.get("hidden_platforms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        if needed.iter().any(|p| !hidden.contains(p)) { return None; }
+        let keep: Vec<String> = hidden.into_iter().filter(|p| !needed.contains(p)).collect();
+        self.save_pref("hidden_platforms", serde_json::json!(keep));
+        let names: Vec<String> = needed.iter().map(|p| plat_label(p)).collect();
+        Some(format!("Switched on {} so this filter has games to show", names.join(", ")))
+    }
+
     /// The Library's game list and its header line: the saved filter, hidden platforms, hide-duplicates and sort, exactly as the page applies them.
     pub fn library_games(&mut self) -> (Vec<grid_core::Game>, LibHead, Vec<GroupInfo>) {
         use pd_filter::query::library_query;

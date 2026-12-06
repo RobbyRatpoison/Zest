@@ -2631,7 +2631,7 @@ impl Own {
         if self.blaeo.is_some() || self.blaeo_open { self.pag_hidden = true; self.pag = Some(d); return; }
         if std::mem::take(&mut self.pag_hidden) || d.wants_groups() { d.set_groups(hs.data.unique_csv("groups")); }
         let mut out = d.show(ui.ctx());
-        if self.pag_autosave && d.settled() && d.is_ready() { self.pag_autosave = false; d.save_now(&mut out); if let Some(n) = d.saved_name() { hs.data.save_pref("filter_tree", serde_json::json!({"saved_filter": n})); hs.dirty = true; } out.close = true; }
+        if self.pag_autosave && d.settled() && d.is_ready() { self.pag_autosave = false; d.save_now(&mut out); if let Some(n) = d.saved_name() { hs.data.save_pref("filter_tree", serde_json::json!({"saved_filter": n})); if let Some(note) = hs.data.ensure_filter_platforms() { hs.toast(note); } hs.dirty = true; } out.close = true; }
         for (k, v) in out.prefs { hs.data.save_pref(k, v); }
         if let Some(map) = out.saved { hs.data.save_pref("saved_filters", serde_json::Value::Object(map)); }
         if let Some(t) = out.toast { hs.toast(t); }
@@ -2746,6 +2746,7 @@ impl Own {
         let saved_tree = tree.is_some();
         if let Some(t) = tree { hs.data.save_pref("filter_tree", t); }
         hs.data.save_pref("hidden_platforms", serde_json::json!(hidden));
+        if let Some(note) = hs.data.ensure_filter_platforms() { hs.toast(note); }
         // the search is a row of the saved tree (the dialog showed it as "Game Title contains"): what remains of it stays in the box, and a tree
         // that has none (a preset, CLEAR ALL) empties it
         if saved_tree {
