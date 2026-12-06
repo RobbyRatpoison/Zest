@@ -453,7 +453,7 @@ impl SettingsDialog {
                 Tab::Accounts => {
                     {   // the dialog itself scrolls when the window is too short (ui_kit::fit_scroll)
                     if self.accts.len() > 1 || self.accts.iter().any(|(a, _)| a.steam_id != self.form.steam_id) {
-                        ui.label(egui::RichText::new("Accounts").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+                        section_head(ui, "Accounts", r);
                         let mut act: Option<(&'static str, String)> = None;
                         for (a, active) in &self.accts {
                             ui.horizontal(|ui| {
@@ -509,7 +509,7 @@ impl SettingsDialog {
                     if pd_filter::secrets::no_keyring() {
                         ui.add_space(0.35 * r);
                         ui.separator();
-                        ui.label(egui::RichText::new("Sign-ins without a keyring").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+                        section_head(ui, "Sign-ins without a keyring", r);
                         ui.label(ui_kit::muted("No keyring is available right now (for example Steam Deck Game Mode), so your sign-ins go where you choose.", 0.8 * r));
                         ui.horizontal_wrapped(|ui| {
                             for (key, name) in [("file", "SAVE IN A FILE"), ("session", "FORGET WHEN ZEST CLOSES")] {
@@ -527,7 +527,7 @@ impl SettingsDialog {
                 }
                 Tab::Library => {
                     for (title, switches) in SWITCHES {
-                        ui.label(egui::RichText::new(*title).size(1.0 * r).strong().color(crate::ui_kit::heading()));
+                        section_head(ui, *title, r);
                         for s in *switches {
                             let mut on = self.flags[s.key];
                             if ui.checkbox(&mut on, egui::RichText::new(s.label).size(0.9 * r)).changed() { self.flags.insert(s.key, on); out = SettingsOut::Apply { updates: vec![(s.key.to_string(), json!(on))], tags: false, reviews: false, section: None }; }
@@ -552,7 +552,7 @@ impl SettingsDialog {
                     if let Some(u) = upd { out = SettingsOut::Apply { updates: u, tags: false, reviews: false, section: None }; }
                 }
                 Tab::Mouse => ui_kit::maybe_scroll(ui, !self.flat, f32::INFINITY, "mouse_tab", |ui| {
-                    ui.label(egui::RichText::new("Mouse Actions").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+                    section_head(ui, "Mouse Actions", r);
                     ui.label(ui_kit::muted("What each mouse button does on a game cover, on every page. A button with a double click rule holds its single click back for a moment to see whether a second one follows. Delete and uninstall are deliberately not actions, so a stray click cannot remove anything.", 0.8 * r));
                     ui.add_space(0.4 * r);
                     let mut changed = false;
@@ -573,7 +573,7 @@ impl SettingsDialog {
                     ui.add_space(0.4 * r);
                     ui.label(ui_kit::muted("The side buttons are the thumb buttons some mice have. Changes apply at once.", 0.78 * r));
                     ui.add_space(0.8 * r);
-                    ui.label(egui::RichText::new("Card Tooltip").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+                    section_head(ui, "Card Tooltip", r);
                     ui.label(ui_kit::muted("Show an info tooltip when hovering a game cover. Off by default. Choose the pages it appears on, and the details to include. A mouse action above that shows the tooltip works on any page whatever is chosen here.", 0.8 * r));
                     let click_tip = self.mouse.iter().any(|(_, _, a)| a.as_deref() == Some("tooltip"));
                     if click_tip { ui.label(ui_kit::muted("Hover is off while a mouse action shows the tooltip.", 0.8 * r)); }
@@ -833,6 +833,7 @@ impl SettingsDialog {
                 } else { changed |= self.badge_choice(ui, r, accent, name, &format!("slots.{k}"), &BADGE_FIELDS); }
             }
             ui.add_space(0.3 * r);
+            section_head(ui, "Edit button", r);
             changed |= self.edit_button_ui(ui, r, accent);
             ui.add_space(0.3 * r);
             let mut scale = self.badges.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0).clamp(0.6, 1.8);
@@ -850,7 +851,7 @@ impl SettingsDialog {
             changed |= self.badge_choice(ui, r, accent, "HLTB time", "hltb.mode", &[("main", "MAIN"), ("extras", "EXTRAS"), ("completionist", "COMPLETIONIST"), ("shortest", "SHORTEST"), ("longest", "LONGEST")]);
             ui.add_space(0.4 * r);
             for (key, title) in [("achievement_percent", "Achievement % colors"), ("review_score", "Review score colors")] {
-                ui.label(egui::RichText::new(title).size(0.9 * r).strong().color(crate::ui_kit::heading()));
+                section_head(ui, title, r);
                 ui.label(ui_kit::muted("A game gets the color of the highest band whose minimum it reaches; a game with no data shows no badge.", 0.75 * r));
                 changed |= self.bands_ui(ui, r, accent, key);
                 ui.add_space(0.3 * r);
@@ -870,7 +871,6 @@ impl SettingsDialog {
     /// The hover edit button: the pages that show it and its corner. Taking a corner clears the badge that was in it (PlayDate's `/api/edit-button`).
     fn edit_button_ui(&mut self, ui: &mut egui::Ui, r: f32, accent: egui::Color32) -> bool {
         let mut changed = false;
-        ui.label(egui::RichText::new("Edit button").size(0.9 * r).strong().color(crate::ui_kit::heading()));
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(8.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(8.0 * r); ui.label(egui::RichText::new("Shown on").size(0.88 * r).color(ui_kit::TEXT())); });
             for (k, name, def) in [("home", "HOME", false), ("library", "LIBRARY", true), ("pick6", "PICK 6", false)] {
@@ -912,7 +912,7 @@ impl SettingsDialog {
     fn outlines_ui(&mut self, ui: &mut egui::Ui, r: f32, accent: egui::Color32) -> bool {
         let mut changed = false;
         egui::ScrollArea::vertical().id_salt("outlines_tab").max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
-            ui.label(egui::RichText::new("Card outlines").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+            section_head(ui, "Card outlines", r);
             ui.label(ui_kit::muted("A card gets the color of the first rule in the list that matches it, as a ring around the cover. Click a color to change it.", 0.8 * r));
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(8.0 * r, 1.4 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(8.0 * r); ui.label(egui::RichText::new("Shown on").size(0.88 * r).color(ui_kit::TEXT())); });
@@ -954,7 +954,7 @@ impl SettingsDialog {
             match &mut self.co_form {
                 None => { if ui_kit::button(ui, "+ ADD RULE", Kind::Plain, accent, r).clicked() { self.co_form = Some(CoForm { label: String::new(), color: "#66C0F4".into(), saved: false, preset: 0, saved_pick: 0 }); } }
                 Some(f) => {
-                    ui.label(egui::RichText::new("New rule").size(0.9 * r).strong().color(crate::ui_kit::heading()));
+                    section_head(ui, "New rule", r);
                     ui.horizontal(|ui| {
                         ui.label(ui_kit::muted("Label", 0.85 * r));
                         ui.add(egui::TextEdit::singleline(&mut f.label).hint_text("e.g. Wishlist").desired_width(14.0 * r));
@@ -1056,7 +1056,7 @@ impl SettingsDialog {
         let mut labels_changed = false;
         if part == 2 {
             let live = crate::gamepad::live();
-            ui.label(egui::RichText::new("Button names").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+            section_head(ui, "Button names", r);
             match live.pads.first() {
                 None => { ui.label(ui_kit::muted("Connect a controller to choose how its buttons are named.", 0.78 * r)); }
                 Some(p) => {
@@ -1101,7 +1101,7 @@ impl SettingsDialog {
         }
         if labels_changed { crate::gamepad::set_labels(self.pad_labels.clone()); changed = true; }
         if part == 1 {
-        ui.label(egui::RichText::new("Buttons").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+        section_head(ui, "Buttons", r);
         ui.label(ui_kit::muted("What each button does. Choose a row, then press the button you want on the controller. Taking a button another action has swaps the two. The shortcuts act on the game under the cursor and start unset.", 0.78 * r));
         if let Some(i) = self.pad_capture {
             if let Some(b) = crate::gamepad::take_captured() {
@@ -1157,7 +1157,7 @@ impl SettingsDialog {
         let mut changed = false;
         crate::gamepad::watch(true);
         ui.add_space(0.8 * r);
-        ui.label(egui::RichText::new("Controller test").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+        section_head(ui, "Controller test", r);
         ui.horizontal(|ui| {
             let on = crate::gamepad::testing();
             if ui_kit::button(ui, if on { "STOP TEST" } else { "TEST BUTTONS" }, if on { Kind::Primary } else { Kind::Plain }, accent, r).clicked() { crate::gamepad::set_test(!on); if !on { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("pad_live_goto"), true)); } }   // starting the test brings the picture into view
@@ -1215,7 +1215,7 @@ impl SettingsDialog {
             for e in live.raw.iter().rev() { ui.label(egui::RichText::new(e).size(0.72 * r).monospace().color(ui_kit::MUTED())); }
         }
         ui.add_space(0.6 * r);
-        ui.label(egui::RichText::new("Custom mappings").size(0.9 * r).strong().color(crate::ui_kit::heading()));
+        section_head(ui, "Custom mappings", r);
         ui.label(ui_kit::muted("Paste SDL mapping lines, one per line (GUID, name, then a:b0,b:b1,... pairs; lines starting with # are ignored). Zest uses them for a pad the system does not know, and applies them as soon as you save. Zest already uses the bundled layout for a pad it knows, on its own.", 0.75 * r));
         ui.add(egui::TextEdit::multiline(&mut self.sdl_text).desired_rows(3).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
         ui.horizontal(|ui| {
@@ -1244,7 +1244,7 @@ impl SettingsDialog {
                 }
             } else { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
         }
-        ui.label(egui::RichText::new("Your own icons").size(0.9 * r).strong().color(crate::ui_kit::heading()));
+        section_head(ui, "Your own icons", r);
         ui.label(ui_kit::muted("PNG or JPEG, up to 5 MB, shrunk to fit 128 pixels. A store without one uses the setting above.", 0.75 * r));
         let mut slots: Vec<(String, String)> = vec![("installed".into(), "Installed".into())];
         slots.extend(self.art_plats.iter().map(|(id, label, _)| (id.clone(), label.clone())));
@@ -1757,4 +1757,11 @@ mod outline_tests {
 impl Drop for SettingsDialog {
     /// Closing the dialog while it waits for a button must not leave the pad thread swallowing the next press.
     fn drop(&mut self) { if self.pad_capture.is_some() { crate::gamepad::cancel_capture(); } crate::gamepad::set_test(false); crate::gamepad::watch(false); }
+}
+
+/// A heading inside a Settings page: small, uppercase and muted, the one style every page uses (CARD OUTLINES, BADGES).
+fn section_head(ui: &mut egui::Ui, text: &str, r: f32) {
+    ui.add_space(0.4 * r);
+    ui.label(egui::RichText::new(text.to_uppercase()).size(0.72 * r).color(ui_kit::MUTED()));
+    ui.add_space(0.2 * r);
 }
