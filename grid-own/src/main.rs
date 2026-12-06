@@ -5068,10 +5068,11 @@ impl Own {
     }
 
     /// Unfocused for `REST_AFTER` (a game started from Zest is likely running): what is on screen stays, so coming back looks the same; the Library's
-    /// other decoded covers go, and the memory freed is handed back now (the idle trimmer only runs after a frame).
+    /// other decoded covers and the background's source go, and the memory freed is handed back now (the idle trimmer only runs after a frame).
     fn rest(&mut self) {
         self.rested = true;
         if self.page == Page::Library { self.core.keep_visible_only(); }
+        self.bg.let_go();
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         unsafe { libc::malloc_trim(0); }
     }

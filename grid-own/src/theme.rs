@@ -541,6 +541,10 @@ impl Background {
         }
         false
     }
+    /// Let the source go now if the picture is finished at its size (the window has been unfocused a while; a page at rest draws no frame for `update` to do it).
+    pub fn let_go(&mut self) {
+        if self.pending.is_none() && self.src.is_some() && self.size == self.want && !self.buf.is_empty() { self.src = None; self.raw = None; self.tmp = Vec::new(); self.dropped = true; }
+    }
     fn rebuild(&mut self, w: usize, h: usize) {
         let page = self.page;
         self.buf = match &self.src {
