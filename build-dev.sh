@@ -7,6 +7,12 @@ if [ -z "${RUSTFLAGS:-}" ] && command -v mold >/dev/null 2>&1; then export RUSTF
 cd "$(dirname "$0")"
 PROFILE="${1:-fast}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/zest-target}"
+# Cargo never removes old build output, so start over once the folder passes the limit (a fresh app and test build is about 4 GB)
+LIMIT_GB=15
+if [ -d "$CARGO_TARGET_DIR" ]; then
+    USED_GB=$(($(du -sk "$CARGO_TARGET_DIR" | cut -f1) / 1048576))
+    if [ "$USED_GB" -ge "$LIMIT_GB" ]; then echo "build folder is ${USED_GB} GB (limit ${LIMIT_GB}), clearing it: this build starts from scratch"; cargo clean; fi
+fi
 cargo build --profile "$PROFILE" -p grid-own -p zest-login
 DIR="$CARGO_TARGET_DIR/$PROFILE"; [ "$PROFILE" = release ] && DIR="$CARGO_TARGET_DIR/release"
 cp "$DIR/grid-own" "$HOME/.local/share/zest-dev/zest.new" && mv "$HOME/.local/share/zest-dev/zest.new" "$HOME/.local/share/zest-dev/zest"
