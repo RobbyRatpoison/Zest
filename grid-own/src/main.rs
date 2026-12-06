@@ -3467,11 +3467,15 @@ impl Own {
                     egui::ScrollArea::vertical().max_height(f32::INFINITY).auto_shrink([false, true]).show(ui, |ui| {
                         for e in shown {
                             ui.horizontal(|ui| {
-                                let cell = |ui: &mut egui::Ui, w: f32, text: egui::RichText| { ui.allocate_ui_with_layout(egui::vec2(w, 1.6 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.add(egui::Label::new(text).truncate()); }); };
-                                cell(ui, 17.5 * r, egui::RichText::new(&e.name).color(ui_kit::TEXT()).size(0.88 * r));
+                                // fixed widths, as tall as the button, so the columns line up; the name gets what the other columns and REMOVE leave
+                                let cell = |ui: &mut egui::Ui, w: f32, text: egui::RichText| { ui.allocate_ui_with_layout(egui::vec2(w, 3.1 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(w); ui.add(egui::Label::new(text).truncate()); }); };
+                                let gap = ui.spacing().item_spacing.x;
+                                let name_w = (ui.available_width() - 7.5 * r - 5.5 * r - 6.0 * r - 3.0 * gap).max(6.0 * r);
+                                cell(ui, name_w, egui::RichText::new(&e.name).color(ui_kit::TEXT()).size(0.88 * r));
                                 cell(ui, 7.5 * r, ui_kit::muted(home::platform_label(&e.platform), 0.8 * r));
                                 cell(ui, 5.5 * r, ui_kit::muted(e.date.clone(), 0.78 * r));
-                                if ui_kit::button(ui, "Remove", ui_kit::Kind::Plain, accent, r).clicked() { remove = Some(e.appid); }
+                                // REMOVE at the row's right edge: one column for the whole list
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui_kit::button(ui, "Remove", ui_kit::Kind::Plain, accent, r).clicked() { remove = Some(e.appid); } });
                             });
                             ui.separator();
                         }
