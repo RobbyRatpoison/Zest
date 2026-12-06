@@ -58,10 +58,11 @@ pub struct PagOut { pub close: bool, pub saved: Option<Map<String, Value>>, pub 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum WinsSync { Blaeo, SteamGifts, Userscript }
 
-/// Is there no list of wins to build from? Not when the user chose to build without a wins group.
-fn lacks_wins(groups: &[String], sg_group: &Option<String>, none_chosen: bool) -> bool {
-    !none_chosen && !groups.iter().any(|g| g.eq_ignore_ascii_case("won on steamgifts") || sg_group.as_deref() == Some(g.as_str()))
-}
+/// Is there no list of wins to build from? The same case the red warning names: no wins group chosen and no Secret Santa gifts counted.
+fn lacks_wins(sg_group: &Option<String>, santa_on: bool) -> bool { sg_group.is_none() && !santa_on }
+
+/// Does the library have the group a SteamGifts sync fills?
+fn has_default_group(groups: &[String]) -> bool { groups.iter().any(|g| g.eq_ignore_ascii_case("won on steamgifts")) }
 
 #[derive(Clone, PartialEq)]
 struct Row { col: String, op: String, val: String }
@@ -134,7 +135,7 @@ impl PagDialog {
     pub fn is_ready(&self) -> bool { self.auto.is_some() }
     /// While the note about missing wins shows: true about every 3 seconds, when the app should pass the library's groups again (a sync may have added them).
     pub fn wants_groups(&mut self) -> bool {
-        if self.auto.is_none() || !lacks_wins(&self.env.groups, &self.sg_group, self.none_chosen) || self.groups_checked.elapsed() < std::time::Duration::from_secs(3) { return false; }
+        if self.auto.is_none() || !lacks_wins(&self.sg_group, self.santa_on) || self.none_chosen || self.groups_checked.elapsed() < std::time::Duration::from_secs(3) { return false; }
         self.groups_checked = std::time::Instant::now(); true
     }
     /// The library's groups now. A wins group that has appeared since the builder opened becomes the choice, as it would have at the start.
@@ -269,7 +270,8 @@ impl PagDialog {
         let mut name = std::mem::take(&mut self.name);
         let (status, old) = (self.status.clone(), self.old_filters.clone());
         let ready = self.auto.is_some();
-        let no_wins = ready && lacks_wins(&self.env.groups, &self.sg_group, self.none_chosen);
+        let no_wins = ready && lacks_wins(&self.sg_group, self.santa_on);
+        let group_exists = has_default_group(&self.env.groups);
         let mut sync = None;
         let (mut save, mut close, mut del_old, mut keep_old) = (false, false, false, false);
         // the note about missing wins makes the footer taller, so the criteria get that much less room
@@ -284,7 +286,7 @@ impl PagDialog {
             } else if ui_kit::button(ui, "Close", Kind::Plain, accent, r).clicked() { close = true; }
             if let Some((t, good)) = &status { ui.label(RichText::new(t).size(0.85 * r).color(if *good { GOOD } else { BAD })); }
             if no_wins {
-                ui.label(ui_kit::muted("No games are marked as won on SteamGifts, so the wins-only criteria match nothing. Sync them:", 0.8 * r));
+                ui.label(ui_kit::muted(if group_exists { "No wins group is chosen, so the wins-only criteria match nothing. Choose one above, or sync your wins:" } else { "No games are marked as won on SteamGifts, so the wins-only criteria match nothing. Sync them:" }, 0.8 * r));
                 ui.horizontal_wrapped(|ui| {
                     if ui_kit::button(ui, "Sync BLAEO (recommended)", Kind::Plain, accent, r).clicked() { sync = Some(WinsSync::Blaeo); }
                     if ui_kit::button(ui, "Sync SteamGifts Wins", Kind::Plain, accent, r).on_hover_text("Needs the Zest Companion userscript in Tampermonkey").clicked() { sync = Some(WinsSync::SteamGifts); }
@@ -522,13 +524,11 @@ fn ymd_to_ts(s: &str) -> Option<i64> {
 mod tests {
     use super::*;
     #[test]
-    fn the_wins_note_is_for_a_library_without_a_wins_list() {
-        let g = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(lacks_wins(&g(&["Favorites"]), &None, false));
-        assert!(!lacks_wins(&g(&["Won on SteamGifts"]), &None, false));
-        assert!(!lacks_wins(&g(&["My wins"]), &Some("My wins".into()), false));
-        assert!(lacks_wins(&g(&[]), &Some("My wins".into()), false));
-        assert!(!lacks_wins(&g(&[]), &None, true), "chose to build without wins");
+    fn the_wins_note_shows_while_no_wins_group_is_chosen() {
+        assert!(lacks_wins(&None, false));
+        assert!(!lacks_wins(&Some("My wins".into()), false));
+        assert!(!lacks_wins(&None, true), "Secret Santa gifts count as wins");
+        assert!(has_default_group(&["Favorites".to_string(), "won on steamgifts".to_string()]) && !has_default_group(&["Favorites".to_string()]));
     }
     #[test] fn dates_become_unix_times() { assert_eq!(ymd_to_ts("1970-01-01"), Some(0)); assert_eq!(ymd_to_ts("2019-01-01"), Some(1546300800)); assert_eq!(ymd_to_ts("2024-02-29"), Some(1709164800)); assert_eq!(ymd_to_ts("nope"), None); }
     #[test] fn values_are_checked_by_operator() {
