@@ -391,6 +391,8 @@ struct HomeState {
     /// A Fetch Dates run in progress: (games from other stores, Steam games), so the bar counts all of them from the start and keeps the finished store part in its total.
     dates_run: Option<(usize, usize)>,
     installed_scanned: bool,
+    /// the startup scan of what other stores' games are installed, running on its own thread: (store, rows) for each store that answered
+    installed_rx: Option<std::sync::mpsc::Receiver<Vec<(String, Vec<pd_filter::sources::InstalledRow>)>>>,
     custom_checked: Option<Instant>,   // when the manual games' programs were last looked for (Installed follows the file)
     /// The startup playtime and achievements sync: running (its answer arrives here as the line to log) or done.
     playtime_rx: Option<std::sync::mpsc::Receiver<(String, bool)>>,
@@ -867,11 +869,32 @@ impl HomeState {
             if let Ok(res) = rx.try_recv() { self.live_rx = None; match res { Ok(s) => { self.data.set_pag_live(Some(s)); self.live_arrived = true; } Err(e) => pd_filter::net::log(&format!("PAGYWOSG event for the Edit dialog: {e}")) } }
         }
         // once, early: ask every source that can tell which of its games are installed (a launcher's records, a games folder)
+        // (the scan reads launcher records and games folders, so it runs on a thread: on the UI thread it held up the first frame; the
+        // library's flags from the last run show until it answers)
         if !self.installed_scanned {
             self.installed_scanned = true;
-            let mut changed = 0;
-            for src in self.sources.all().to_vec() { if src.id() != "steam" && src.caps().installed_scan { if let Some(rows) = src.installed_scan() { changed += self.data.apply_installed(src.id(), &rows); } } }
-            if changed > 0 { self.dirty = true; }
+            let srcs: Vec<_> = self.sources.all().iter().filter(|s| s.id() != "steam" && s.caps().installed_scan).cloned().collect();
+            if !srcs.is_empty() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.installed_rx = Some(rx);
+                let wake = self.companion_ctx.clone();
+                let _ = std::thread::Builder::new().name("installed-scan".into()).spawn(move || {
+                    let found: Vec<_> = srcs.iter().filter_map(|s| s.installed_scan().map(|rows| (s.id().to_string(), rows))).collect();
+                    let _ = tx.send(found);
+                    if let Some(c) = &wake { c.request_repaint(); }
+                });
+            }
+        }
+        if let Some(rx) = &self.installed_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.installed_rx = None;
+                    let changed: usize = found.iter().map(|(id, rows)| self.data.apply_installed(id, rows)).sum();
+                    if changed > 0 { self.dirty = true; }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.installed_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         // a manual game's program can be renamed or deleted at any time and nothing watches for it: look every few seconds (a handful of files)
         if self.custom_checked.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
@@ -4920,7 +4943,7 @@ impl Own {
             intro::over(&mut self.intro, &window, buffer, w, h);
             if hs.play_trailer.is_some() { self.behind.see(buffer, w, h); window.request_redraw(); }
             if let Some((path, n)) = &mut self.shot {
-                if settled && hs.covers.pending() == 0 && !covers_changed && hs.live_rx.is_none() && self.pag.as_ref().map_or(true, |p| p.settled()) && self.miam.as_ref().map_or(true, |m| m.settled()) && self.blaeo.as_ref().map_or(true, |b| b.settled()) { *n += 1; }
+                if settled && hs.covers.pending() == 0 && !covers_changed && hs.live_rx.is_none() && hs.installed_rx.is_none() && self.pag.as_ref().map_or(true, |p| p.settled()) && self.miam.as_ref().map_or(true, |m| m.settled()) && self.blaeo.as_ref().map_or(true, |b| b.settled()) { *n += 1; }
                 if *n >= 8 + 2 * SHOT_PAD_N.load(std::sync::atomic::Ordering::Relaxed) as u32 && SHOT_PAD.lock().unwrap().is_empty() && SHOT_SCRIPT.lock().unwrap().is_empty() && !hs.trailers.values().any(|t| matches!(t, TrailerList::Asking(_))) {
                     let rgb: Vec<u8> = buffer.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
                     image::RgbImage::from_raw(w as u32, h as u32, rgb).unwrap().save(&path).unwrap();
@@ -5927,9 +5950,27 @@ pub fn default_data_dir() -> PathBuf {
     xdg().join("zest")
 }
 
+/// The size the window will probably open at: the screenshot size, else last session's (maximized or not), else `size`.
+fn startup_size_guess(state: Option<&serde_json::Value>, size: [f32; 2], screenshot: bool) -> (i32, i32) {
+    let saved = state.and_then(|st| st.get("zest_window"));
+    let num = |k: &str| saved.and_then(|v| v.get(k)).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    if screenshot { (size[0] as i32, size[1] as i32) }
+    else if saved.and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false) && num("mw") > 0 { (num("mw"), num("mh")) }
+    else if num("w") > 0 { (num("w"), num("h")) } else { (size[0] as i32, size[1] as i32) }
+}
+
 /// Everything the window needs once a library exists: the model, Home, theme, the page to open on. Used at start, and again when the first-run setup hands over its window.
 fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: egui::Context) -> Own {
     let root = root.clone();
+    // the page background is read and scaled on a thread from here on, while the library loads and the window opens (the first frame waits for it if it is not done)
+    let theme = theme::Theme::load(&root);
+    let bg = {
+        let a = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+        let size: [f32; 2] = a("--size").and_then(|v| { let (w, h) = v.split_once('x')?; Some([w.parse().ok()?, h.parse().ok()?]) }).unwrap_or([1300.0, 900.0]);
+        let st = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let (gw, gh) = startup_size_guess(st.as_ref(), size, a("--screenshot").is_some());
+        theme::Background::load_ahead(&root, &theme, (gw.max(0) as usize, gh.max(0) as usize))
+    };
     // the Library's cover shape (Display: Vertical / Horizontal) is read once at start; a change takes effect after a restart
     let mut fill_wanted = false;
     if let Ok(t) = std::fs::read_to_string(root.join("state.json")) {
@@ -5976,7 +6017,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
@@ -5991,13 +6032,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let start_page = match arg("--page").or(saved_page).as_deref() { Some("library") => Page::Library, Some("pick") => Page::Pick, _ => Page::Home };
     let mut home = home;
     // the size the window will probably open at (last session's)
-    let (pw, ph) = {
-        let saved = home.as_ref().and_then(|hs| hs.data.state_json().get("zest_window").cloned());
-        let num = |k: &str| saved.as_ref().and_then(|v| v.get(k)).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        if arg("--screenshot").is_some() { (size[0] as i32, size[1] as i32) }
-        else if saved.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false) && num("mw") > 0 { (num("mw"), num("mh")) }
-        else if num("w") > 0 { (num("w"), num("h")) } else { (size[0] as i32, size[1] as i32) }
-    };
+    let (pw, ph) = startup_size_guess(home.as_ref().map(|hs| hs.data.state_json()), size, arg("--screenshot").is_some());
     // Prepare Home's covers before the window exists, at that size, so the page is ready when it appears.
     if let Some(hs) = &mut home {
         for c in home::layout(&hs.data, pw, ph, &Default::default()).iter().flat_map(|b| b.cards.iter()) { hs.covers.request(c.appid, (c.w as f32 * 0.95).round() as u32); }
@@ -6013,12 +6048,9 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     }
     if args.iter().any(|a| a == "--auto-pick") { if let Some(hs) = &mut home { hs.pick.pick(&mut hs.data); } }
     let cw = if args.iter().any(|a| a == "--cw") { cw } else { home.as_ref().and_then(|h| h.data.state_json().get("card_height").or_else(|| h.data.state_json().get("zest_card_size"))).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(cw) };
-    let theme = theme::Theme::load(&root);
     if let Some(h) = &home { ui_kit::set_scale(h.data.state_json().get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32); }
     ui_kit::set_from_theme(&theme);
     if let Some(h) = &mut home { h.accent = egui::Color32::from_rgb(theme.accent.0, theme.accent.1, theme.accent.2); }
-    // read and scaled while the window opens (the first frame waits for it if it is not done)
-    let bg = theme::Background::load_ahead(&root, &theme, (pw.max(0) as usize, ph.max(0) as usize));
     // egui paints an orange "Unaligned" over widgets that are not pixel aligned in debug builds; Zest lays out in fractions of a pixel on purpose
     #[cfg(debug_assertions)]   // the field only exists in debug builds, which are also the only ones that draw the overlay
     ctx.all_styles_mut(|s| s.debug.show_unaligned = false);

@@ -681,6 +681,46 @@ fn fc_match_all(pats: &[&str]) -> Vec<Option<String>> {
     children.into_iter().map(|c| c?.wait_with_output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string())).collect()
 }
 
+/// Where the last start's fontconfig answers are kept (Linux and the other fontconfig systems; elsewhere there is no fc-match to ask).
+fn font_cache_file() -> Option<std::path::PathBuf> {
+    if cfg!(any(windows, target_os = "macos")) { return None; }
+    let base = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+    Some(base.join("zest").join("font-matches.json"))
+}
+
+/// `fc_match_all`, answered from the last start's answers when every file they name is still there (fifteen fc-match processes cost
+/// about 40 ms at every start, more on a Steam Deck). The answers are asked again a few seconds later in the background and saved for
+/// the next start, so a newly installed font is picked up one start late.
+fn fc_match_cached(pats: &[&str]) -> Vec<Option<String>> {
+    let Some(file) = font_cache_file() else { return fc_match_all(pats) };
+    let mut saved: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let usable = |a: &String| a.is_empty() || a.split_once('|').map_or(false, |(_, f)| std::path::Path::new(f.trim()).is_file());
+    if pats.iter().all(|p| saved.get(*p).map_or(false, usable)) {
+        static REFRESH: std::sync::Once = std::sync::Once::new();
+        let answers = pats.iter().map(|p| Some(saved[*p].clone()).filter(|a| !a.is_empty())).collect();
+        REFRESH.call_once(|| {
+            let _ = std::thread::Builder::new().name("font-matches".into()).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                let keys: Vec<String> = saved.keys().cloned().collect();
+                let fresh = fc_match_all(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+                let new: std::collections::BTreeMap<String, String> = keys.into_iter().zip(fresh).map(|(k, a)| (k, a.unwrap_or_default())).collect();
+                if new != saved { save_font_matches(&file, &new); }
+            });
+        });
+        return answers;
+    }
+    let answers = fc_match_all(pats);
+    for (p, a) in pats.iter().zip(&answers) { saved.insert(p.to_string(), a.clone().unwrap_or_default()); }
+    save_font_matches(&file, &saved);
+    answers
+}
+fn save_font_matches(file: &std::path::Path, m: &std::collections::BTreeMap<String, String>) {
+    if let Some(d) = file.parent() { let _ = std::fs::create_dir_all(d); }
+    let tmp = file.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_string_pretty(m).unwrap_or_default()).is_ok() { let _ = std::fs::rename(&tmp, file); }
+}
+
 pub fn install_fonts(ctx: &egui::Context, cjk: bool) {
     // The web UI's stack is "Segoe UI, Tahoma, Geneva, Verdana, sans-serif". What it shows depends on the machine: the Flatpak builds
     // end up on DejaVu Sans (the freedesktop runtime's default), a bare host on its own default sans. Prefer DejaVu Sans where it is
@@ -690,7 +730,7 @@ pub fn install_fonts(ctx: &egui::Context, cjk: bool) {
     const STACK: &str = "Segoe UI,Tahoma,Geneva,Verdana,sans-serif";
     let mut pats: Vec<&str> = vec!["DejaVu Sans", "DejaVu Sans:bold", STACK, "Segoe UI,Tahoma,Geneva,Verdana,sans-serif:bold"];
     if cjk { pats.extend(CJK_PATTERNS); }
-    let answers = fc_match_all(&pats);
+    let answers = fc_match_cached(&pats);
     let ask = |i: usize| -> Option<Vec<u8>> {
         let (family, file) = answers.get(i)?.as_ref()?.split_once('|')?;
         if pats[i].starts_with("DejaVu") && !family.contains("DejaVu") { return None; }   // fontconfig substituted something else
