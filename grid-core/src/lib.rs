@@ -643,6 +643,7 @@ pub struct Core<T: Clone> {
     speed: f32,                    // scroll speed in px/s, smoothed
     keep: Keep,
     vis_cards: usize,              // cards on one screen, for `keep.screens`
+    view_h: f32,                   // the viewport height `update_view` was last given
 }
 
 impl<T: Clone + Send + 'static> Core<T> {
@@ -666,7 +667,7 @@ impl<T: Clone + Send + 'static> Core<T> {
         spawn_workers(shared.clone(), covers_dir(root), tx, make.clone());
         let index_of = games.iter().enumerate().map(|(i, g)| (g.appid, i)).collect();
         let mut core = Core { games, index_of, cols: 6, card_w: 200, sections: Vec::new(), rows: Vec::new(), idx_row: Vec::new(), shared, rx, make, cache: HashMap::new(), bytes: 0,
-               tiny: HashMap::new(), tiny_bytes: 0, tick: 0, quick: HashMap::new(), last_view: None, instant_left: 0, speed: 0.0, keep: Keep::ROOMY, vis_cards: 0 };
+               tiny: HashMap::new(), tiny_bytes: 0, tick: 0, quick: HashMap::new(), last_view: None, instant_left: 0, speed: 0.0, keep: Keep::ROOMY, vis_cards: 0, view_h: 0.0 };
         core.rebuild_rows();
         core
     }
@@ -862,6 +863,7 @@ impl<T: Clone + Send + 'static> Core<T> {
             if dt > 0.0005 { let v = (y - py).abs() / dt; self.speed = if v > self.speed { v } else { self.speed * 0.9 + v * 0.1 }; }
         }
         self.last_view = Some((y, now));
+        self.view_h = view_h;
         // look further ahead the faster the scroll (about 0.35 s of travel), within a memory cap
         // (none once the view rests: the smoothed speed only decays as frames come, and a resting page draws few)
         let extra = if moved { ((self.speed * 0.35 / row_height(self.card_w)).ceil() as usize).min(MAX_EXTRA_AHEAD_ROWS) } else { 0 };
@@ -870,6 +872,21 @@ impl<T: Clone + Send + 'static> Core<T> {
         self.want_rows(y, view_h, back, ahead, true);
         // the covers a fast scroll fetched far ahead are let go once it stops, not only when the next cover arrives
         if !moved { self.evict(); }
+    }
+
+    /// The window lost focus a while ago (a game may be running): keep only the sharp covers on screen, so coming back looks the same,
+    /// and let the rest go. The prefetch window fills again with the next `update_view`.
+    pub fn keep_visible_only(&mut self) {
+        let Some((y, _)) = self.last_view else { return };
+        if self.rows.is_empty() { return; }
+        let vis = self.rows_in(y, y + self.view_h);
+        let rows = vis.start.saturating_sub(1)..(vis.end + 1).min(self.rows.len());   // and a row each way: a partly shown edge row counts as on screen
+        let keep: HashSet<i64> = self.rows[rows].iter().flat_map(|r| r.first..r.first + r.count).map(|i| self.games[i].appid).collect();
+        self.cache.retain(|id, _| keep.contains(id));
+        self.bytes = self.cache.values().map(|e| e.bytes).sum();
+        self.tiny = HashMap::new(); self.tiny_bytes = 0;
+        self.quick = HashMap::new();
+        self.last_view = None; self.speed = 0.0;
     }
 
     /// Bring both caches down to their budgets (see `poll`), keeping the window.

@@ -1569,6 +1569,8 @@ struct Own {
     rs_db: Option<PathBuf>, rs_sort: String, rs_preview: (Instant, i64, String),   // the Library's sorted-position preview while the right stick scrolls fast
     rs_px: f32, rs_mult: f32,   // pixels to scroll this frame (down positive) and the ramp multiplier, for the position preview
     pad_queue: gamepad::Queue,   // presses from the gamepad thread, turned into egui key events each frame
+    /// When the window lost focus (None while it has it), and whether `rest` has run since: see `REST_AFTER`.
+    unfocused_since: Option<Instant>, rested: bool,
     // timing (ms): [egui run, grid update, compose, overlay, present, whole frame] and frame intervals
     parts: Vec<[f32; 6]>,
     intervals: Vec<f32>,
@@ -5065,6 +5067,23 @@ impl Own {
         self.parts.clear();
     }
 
+    /// Unfocused for `REST_AFTER` (a game started from Zest is likely running): what is on screen stays, so coming back looks the same; the Library's
+    /// other decoded covers go, and the memory freed is handed back now (the idle trimmer only runs after a frame).
+    fn rest(&mut self) {
+        self.rested = true;
+        if self.page == Page::Library { self.core.keep_visible_only(); }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe { libc::malloc_trim(0); }
+    }
+    /// `about_to_wait`'s wake-up, also at `at` (the rest) if that comes first.
+    fn next_wake_rest(&mut self, el: &ActiveEventLoop, at: Instant) {
+        match self.next_wake {
+            Some(t) if Instant::now() >= t => { self.next_wake = None; if let Some(w) = &self.window { w.request_redraw(); } el.set_control_flow(ControlFlow::WaitUntil(at)); }
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t.min(at))),
+            None => el.set_control_flow(ControlFlow::WaitUntil(at)),
+        }
+    }
+
     /// Leaves for good. Closing the window the normal way ends in a SIGSEGV (it has on every close since Zest first ran under Wayland): the clipboard helper thread
     /// (`smithay-clipboard`, via egui-winit) destroys its Wayland objects while the main thread tears the connection down. Everything worth keeping is already written
     /// (window size, settings, the library), so the process ends here instead of running the destructors; the lock and the sockets close with it.
@@ -5862,6 +5881,7 @@ impl ApplicationHandler for Own {
             WindowEvent::CloseRequested => { self.leave(el) }
             WindowEvent::RedrawRequested => { LAST_FRAME_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed); let t0 = Instant::now(); self.frame(el); self.sound_tick(); if std::env::var_os("ZEST_FRAME_MS").is_some() { eprintln!("frame {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); } }
             other => {
+                if let winit::event::WindowEvent::Focused(f) = &other { self.unfocused_since = (!*f).then(Instant::now); self.rested = false; }
                 if let winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } = &other { self.ctx.set_zoom_factor(1.0 / *scale_factor as f32); }   // moved to another screen: still one point per physical pixel
                 if let (Some(w), Some(st)) = (self.window.clone(), self.egui_winit.as_mut()) {
                     let r = st.on_window_event(&w, &other);
@@ -5891,6 +5911,10 @@ impl ApplicationHandler for Own {
             if !WINDOW_SHOWN.load(std::sync::atomic::Ordering::Relaxed) && up > Duration::from_secs(3) { if let Some(w) = &self.window { WINDOW_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed); reveal_window(w); } }
             if UNCLOAK.load(std::sync::atomic::Ordering::Relaxed) && up > Duration::from_secs(5) { if let Some(w) = &self.window { finish_reveal(w); } }
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500)));
+        }
+        if let Some(t) = self.unfocused_since.filter(|_| !self.rested) {
+            if t.elapsed() >= REST_AFTER { self.rest(); }
+            else { let at = t + REST_AFTER; self.next_wake_rest(el, at); return; }
         }
         match self.next_wake {
             Some(t) if Instant::now() >= t => { self.next_wake = None; if let Some(w) = &self.window { w.request_redraw(); } el.set_control_flow(ControlFlow::Wait); }
@@ -5967,6 +5991,8 @@ static WANT_MAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static WANT_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);   // the last session ended full screen
 static WINDOW_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long the window is unfocused before Zest lets go of what it is not showing (`Own::rest`).
+const REST_AFTER: Duration = Duration::from_secs(60);
 fn now_ms() -> u64 { static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new(); T0.get_or_init(Instant::now).elapsed().as_millis() as u64 }
 
 /// glibc keeps freed memory in its heap (50 to 80 MB after a Library scroll). Hand it back whenever the window has been idle for a moment,
@@ -6108,7 +6134,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
-        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
+        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
     };
     if open_view { app.view_open = true; }
     if args.iter().any(|a| a == "--menu-open") { app.menu_open = true; app.pad_menu = true; app.pad_show = true; }   // test hook: as if opened with the pad
