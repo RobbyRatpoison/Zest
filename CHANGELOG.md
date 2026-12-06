@@ -3,7 +3,7 @@
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
 ## v2026.12.5
-Home shelves stay full, and filters no longer come up empty.
+Faster starts, fuller Home shelves, and filters that never come up empty.
 
 ### Home Shelves
 - Shelves refill after an install, status change or launch.
@@ -12,8 +12,13 @@ Home shelves stay full, and filters no longer come up empty.
 ### Filters
 - Filters switch on a platform they need when it was hidden.
 
-### Startup
-- Zest opens about 0.2 seconds sooner.
+### Speed and Memory
+- Zest opens much faster, its first screen complete.
+- The Library opens faster.
+- Hovering Home's cards is smoother.
+- Home uses less power while idle.
+- Uses less memory, most of all with 16 GB or less.
+- Frees memory while Zest sits in the background.
 
 ## v2026.12.4
 Game trailers, sound effects, console themes and many fixes.
