@@ -40,7 +40,8 @@ pub struct PluginsDialog {
     pub xbox_cache: Option<(std::time::Instant, Vec<(String, i64)>)>,
 }
 
-pub enum PluginsOut { None, Close, OpenUrl(String), Sync(String), Companion(String), SetGamesDir(String, String), /// Install this store's launcher into a Wine prefix.
+pub enum PluginsOut { None, Close, OpenUrl(String), Sync(String), /// SYNC ALL: these stores, one after another.
+    SyncAll(Vec<String>), Companion(String), SetGamesDir(String, String), /// Install this store's launcher into a Wine prefix.
     InstallLauncher(String), /// Start the installed launcher.
     StartLauncher(String), /// Remove the installed launcher (its prefix folder).
     UninstallLauncher(String), /// Xbox: ask Xodus Nexus which games the account owns.
@@ -59,8 +60,10 @@ impl PluginsDialog {
         let rows = plugins.iter().map(|_| Row::default()).collect();
         let mut order: Vec<usize> = (0..plugins.len()).collect();
         order.sort_by_key(|&i| plugins[i].src.label().to_lowercase());
-        let d = PluginsDialog { steam: None, plugins, folder, rows, order, tx, rx, ctx: ctx.clone(), xbox_cache: None, pending_url: None, seen_gen: 0, startup: Vec::new() };
-        d   // nothing is asked yet: a row looks up its sign-in when it is opened
+        let mut d = PluginsDialog { steam: None, plugins, folder, rows, order, tx, rx, ctx: ctx.clone(), xbox_cache: None, pending_url: None, seen_gen: 0, startup: Vec::new() };
+        // every store's sign-in is looked up now, each on its own thread (some need a web request), so an opened row and SYNC ALL already know it. The rows do not show it collapsed
+        for i in 0..d.plugins.len() { if d.plugins[i].src.caps().auth { d.rows[i].busy = true; d.ask_status(i); } }
+        d
     }
     fn spawn(&self, f: impl FnOnce(&dyn LibrarySource, &mpsc::Sender<Msg>) + Send + 'static, i: usize) {
         let (p, tx, ctx) = (self.plugins[i].src.clone(), self.tx.clone(), self.ctx.clone());
@@ -68,7 +71,7 @@ impl PluginsDialog {
     }
     /// A row was opened: look up whether it is signed in (some stores need a web request for that, so it is not done for every row when the dialog opens).
     fn expanded(&mut self, i: usize) {
-        if self.plugins[i].src.caps().auth && !self.rows[i].busy { self.ask_status(i); }
+        if self.plugins[i].src.caps().auth && !self.rows[i].busy && self.rows[i].connected.is_none() { self.ask_status(i); }
         if self.plugins[i].src.account_login().is_some() { self.ask_account(i); }
     }
     fn ask_status(&self, i: usize) { self.spawn(move |p, tx| { let _ = tx.send(Msg::Status(i, p.auth_status().map(|v| (v.connected, v.username)))); }, i); }
@@ -95,7 +98,15 @@ impl PluginsDialog {
         if let Some(u) = self.pending_url.take() { out = PluginsOut::OpenUrl(u); }
         let res = ui_kit::modal(ctx, "game_sources", ui_kit::SOURCES_TITLE, ui_kit::SOURCES_WIDTH, |ui, r| {
             ui_kit::source_tabs(ui, "stores", r);
-            ui.label(ui_kit::muted("Library sources: the stores built into Zest, and any plugins that add more (Library Tools > Plugins).", 0.85 * r));
+            ui.horizontal(|ui| {
+                // SYNC ALL: every store that can sync and is signed in (or needs no sign-in), one after another, as the syncs at start do
+                let all: Vec<String> = self.order.iter().filter(|&&i| { let c = self.plugins[i].src.caps(); c.sync && (!c.auth || self.rows[i].connected == Some(true)) }).map(|&i| self.plugins[i].src.id().to_string()).collect();
+                let checking = self.rows.iter().enumerate().any(|(i, r)| self.plugins[i].src.caps().auth && r.connected.is_none() && r.busy);
+                let label = if checking { "CHECKING SIGN-INS..." } else { "SYNC ALL" };
+                let b = ui_kit::button(ui, label, Kind::Primary, accent, r).on_hover_text("Sync every signed-in store, one after another");
+                if b.clicked() && !checking { if all.is_empty() { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("psn_busy_note"), "No store is signed in yet.".to_string())); } else { out = PluginsOut::SyncAll(all); } }
+                ui.label(ui_kit::muted("Library sources: the stores built into Zest, and any plugins that add more (Library Tools > Plugins).", 0.85 * r));
+            });
             ui.add_space(0.3 * r);
             if let Some((label, total, done, wait)) = &working {
                 // a store's sync is one task of unknown size: it counts the games it brought in ("33 games", not "33 / 1"), as the status pill does
@@ -105,14 +116,16 @@ impl PluginsDialog {
               if working.is_none() { ui.ctx().data_mut(|d| d.remove::<String>(id)); }
               else if let Some(n) = ui.ctx().data(|d| d.get_temp::<String>(id)) { ui.label(egui::RichText::new(n).size(0.85 * r).color(egui::Color32::from_rgb(230, 170, 60))); ui.add_space(0.4 * r); } }
             let max_h = (ui.ctx().content_rect().height() - 16.0 * r).max(12.0 * r);
-            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            // the bar always shows (handle visible at rest, not only on hover): the list usually runs past the window and nothing else said it scrolls
+            { let s = &mut ui.spacing_mut().scroll; s.floating = false; s.dormant_handle_opacity = 0.6; s.dormant_background_opacity = 0.3; }   // its own lane, beside the cards
+            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(ui, |ui| {
                 // Steam first, always: it is the core library, not one of the stores below
                 if let Some(acct) = self.steam.clone() {
                     egui::Frame::new().fill(crate::ui_kit::INPUT()).stroke(egui::Stroke::new(1.0_f32, accent)).corner_radius(4).inner_margin(egui::Margin::same((0.8 * r) as i8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Steam").size(1.0 * r).strong().color(crate::ui_kit::heading()));
-                            ui.label(ui_kit::muted(format!("built in  \u{b7}  account {acct}"), 0.75 * r));
+                            ui.label(ui_kit::muted(format!("account {acct}"), 0.75 * r));
                         });
                         ui.horizontal(|ui| {
                             if ui_kit::button(ui, "POPULATE ZEST", Kind::Primary, accent, r).on_hover_text("Adds new Steam games and fills in their details, as the menu's POPULATE ZEST").clicked() { out = PluginsOut::Steam("populate"); }
@@ -133,15 +146,14 @@ impl PluginsDialog {
                             let name = ui.add(egui::Label::new(egui::RichText::new(p.label()).size(1.0 * r).strong().color(crate::ui_kit::heading())).selectable(false).sense(egui::Sense::click()));
                             if name.clicked() { self.rows[i].open = !open; if open { self.rows[i].pasting = None; } else { self.expanded(i); } }
                             if name.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                            let kind = match &plugin { Some(pl) => format!("plugin v{}  \u{b7}  {}", pl.manifest().version, if pl.running() { "running" } else { "idle" }), None => "built in".to_string() };
-                            ui.label(ui_kit::muted(kind, 0.75 * r));
+                            let kind = match &plugin { Some(pl) => format!("plugin v{}  \u{b7}  {}", pl.manifest().version, if pl.running() { "running" } else { "idle" }), None => String::new() };   // every store but a plugin's is built in: only a plugin says what it is
+                            if !kind.is_empty() { ui.label(ui_kit::muted(kind, 0.75 * r)); }
                         });
                         if !open {
-                            // collapsed: whether it is signed in and when it last synced, in one line
+                            // collapsed: when it last synced (the sign-in shows once the row is opened)
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
                             let row = &self.rows[i];
                             let mut bits: Vec<String> = vec![];
-                            if caps.auth { bits.push(match (&row.connected, &row.user) { (Some(true), Some(u)) => format!("Signed in as {u}"), (Some(true), None) => "Signed in".into(), (Some(false), _) => "Not signed in".into(), (None, _) => "Open to check".into() }); }
                             if caps.sync { bits.push(match statuses.get(p.id()) { Some(st) => pd_filter::status::describe_short(st, now), None => "Not synced yet".into() }); }
                             if !bits.is_empty() { ui.label(ui_kit::muted(bits.join("  \u{b7}  "), 0.78 * r)); }
                             return;

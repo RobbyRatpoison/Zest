@@ -3170,6 +3170,13 @@ impl Own {
                         });
                         Some(Modal::Plugins(d))
                     }
+                    plugins_dialog::PluginsOut::SyncAll(list) => {
+                        // the queue the syncs at start use: each runs when nothing else does (a store already waiting there is not added twice)
+                        let n = list.len();
+                        if let Ok(mut q) = hs.startup_ready.lock() { for p in list { if !q.contains(&p) { q.push(p); } } }
+                        hs.toast(format!("Syncing {n} store{}, one after another", if n == 1 { "" } else { "s" }));
+                        Some(Modal::Plugins(d))
+                    }
                     plugins_dialog::PluginsOut::Sync(platform) => { hs.start_sync_with(&self.ctx, sync::Kind::PluginSync, None, Some(platform.clone()), vec![0], &format!("Syncing {}", hs.sources.label(&platform)), None); Some(Modal::Plugins(d)) }
                 }
             }
