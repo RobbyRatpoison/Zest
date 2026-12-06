@@ -413,15 +413,27 @@ impl HomeData {
 
     /// `library._compute_outline_colors`: the color of the first matching card outline rule (by priority) for every game, when the Library has outlines on.
     pub fn compute_outlines(&mut self) {
-        self.outlines = Arc::new(self.outline_map("library"));
-        self.pick_outlines = Arc::new(self.outline_map("pick6"));
-        self.home_outlines = Arc::new(self.outline_map("home"));
+        // the rules are the same on every page (each page only switches them on or off), so the table is read once, not once per page
+        let mut shared: Option<Arc<HashMap<i64, (u8, u8, u8)>>> = None;
+        let mut map_for = |d: &Self, page: &str| -> Arc<HashMap<i64, (u8, u8, u8)>> {
+            if !d.outlines_on(page) { return Arc::new(HashMap::new()); }
+            shared.get_or_insert_with(|| Arc::new(d.outline_rules_map())).clone()
+        };
+        let (lib, pick, home) = (map_for(self, "library"), map_for(self, "pick6"), map_for(self, "home"));
+        self.outlines = lib; self.pick_outlines = pick; self.home_outlines = home;
     }
 
-    fn outline_map(&self, page: &str) -> HashMap<i64, (u8, u8, u8)> {
+    fn outlines_on(&self, page: &str) -> bool {
+        self.state.get("card_outlines").and_then(|c| c.get("enabled")).and_then(|e| e.get(page)).and_then(|v| v.as_bool()).unwrap_or(page != "home")
+    }
+
+    #[cfg(test)]
+    fn outline_map(&self, page: &str) -> HashMap<i64, (u8, u8, u8)> { if self.outlines_on(page) { self.outline_rules_map() } else { HashMap::new() } }
+
+    /// Every game's outline color by the rules, whichever page asks.
+    fn outline_rules_map(&self) -> HashMap<i64, (u8, u8, u8)> {
         let mut out: HashMap<i64, (u8, u8, u8)> = HashMap::new();
         let cfg = self.state.get("card_outlines");
-        if !cfg.and_then(|c| c.get("enabled")).and_then(|e| e.get(page)).and_then(|v| v.as_bool()).unwrap_or(page != "home") { return out; }
         let mut rules: Vec<&Value> = cfg.and_then(|c| c.get("rules")).and_then(|r| r.as_array()).map(|a| a.iter().collect()).unwrap_or_default();
         rules.retain(|r| r.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true));   // a built-in rule switched off
         rules.sort_by_key(|r| r.get("priority").and_then(|p| p.as_i64()).unwrap_or(999));
