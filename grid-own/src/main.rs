@@ -412,6 +412,8 @@ struct HomeState {
     lib_gen_seen: u64, lib_gen_at: Option<Instant>,   // a store sync's writes last shown (`sync::library_gen`), so its games appear while it still runs
     art_seen: usize, art_seen_at: Option<Instant>,   // an Art job's progress last acted on, so covers show up one by one as they are downloaded   // a job changed cover files: have the packs re-read them
     base: Option<((usize, usize, (usize, usize)), Vec<u32>)>,   // background + panels + charts, reused while only covers change
+    /// `base` with the covers drawn on it, reused while nothing on the page moves (see `home_frame`)
+    cards: Option<(((usize, usize, (usize, usize)), usize, usize, usize), Vec<u32>)>,
 }
 
 /// The built-in sources plus every Zest plugin in `<data>/plugins/` (PlayDate-only plugins there are skipped without a word; a plugin that cannot be read is listed
@@ -3027,7 +3029,7 @@ impl Own {
                                 ui_kit::set_from_theme(&self.theme);
                                 hs.accent = c(self.theme.accent);
                                 self.bg = theme::Background::load(&root, &self.theme);
-                                hs.base = None; self.layer = Layer::new();   // the pages keep a finished copy of the background and panels: drop it so the change shows at once
+                                hs.base = None; hs.cards = None; self.layer = Layer::new();   // the pages keep a finished copy of the background and panels: drop it so the change shows at once
                                 hs.dirty = true;
                             }
                             A::PreviewIntro(_) | A::IntroOn => {}   // the settings dialog turns these into its own
@@ -3038,7 +3040,7 @@ impl Own {
                                 hs.accent = egui::Color32::from_rgb(self.theme.accent.0, self.theme.accent.1, self.theme.accent.2);
                                 self.bg.restyle(theme::pack(self.theme.bg_page), self.theme.bg_image_opacity);   // the page color and the picture's opacity follow while a slider moves
                                 // not `hs.dirty`: that reloads the whole game list from the database, which a color or an opacity step does not need and made the slider crawl
-                                hs.base = None; self.layer = Layer::new();
+                                hs.base = None; hs.cards = None; self.layer = Layer::new();
                             }
                             A::Prewarm => { self.bg.prewarm(); }
                             A::Scale(p) => { ui_kit::set_scale(p); hs.data.save_pref("ui_scale", serde_json::json!(p)); }
@@ -3730,7 +3732,11 @@ impl Own {
                 let cx = b.x as f32 + b.w as f32 / 2.0;
                 painter.galley(Pos2::new(cx - tg.size().x / 2.0, top), tg.clone(), Color32::WHITE);
                 painter.galley(Pos2::new(cx - dg.size().x / 2.0, top + tg.size().y + 6.0), dg, Color32::WHITE);
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(if shelf.clock.seconds { 500 } else { 5000 }));
+                // wake just after the shown time changes (the next second or minute; time zones are whole minutes off UTC), not on a
+                // fixed beat: half the idle frames with seconds, and a minute clock is never up to 5 s late
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                let step = if shelf.clock.seconds { 1000 } else { 60_000 };
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(step - ms % step + 15));
             }
             if !shelf.label.is_empty() && (b.widget.is_none() || shelf.show_title) {
                 let size = (1.1 * vh).max(9.0);
@@ -4929,14 +4935,33 @@ impl Own {
             if on_pick { buffer.copy_from_slice(bg); pick_page::paint(buffer, bg, w, &mut hs.pick, &mut hs.covers, settled); }
             else if hold { buffer.copy_from_slice(bg); }
             else {
-                match &hs.base {
-                    Some((k, px)) if *k == key => buffer.copy_from_slice(px),
-                    _ => { buffer.copy_from_slice(bg); home::paint_base(buffer, bg, w, &boxes, &hs.data); hs.base = Some((key, buffer.to_vec())); }
+                // The finished page with its covers, kept while nothing on it moves: an idle frame (the clock ticking) is then one copy
+                // instead of drawing and scaling every cover again (about 4 ms at 1600 x 900). Which games sit where, their outlines and the
+                // corner rounding are part of the key; a cover arriving or changing drops it (`covers_changed`).
+                if covers_changed { hs.cards = None; }
+                let still = settled && !sliding && hs.hover.is_empty() && hs.covers.pending() == 0;
+                let cards_key = still.then(|| {
+                    let at = boxes.iter().flat_map(|b| b.cards.iter()).fold(0usize, |a, c| a.wrapping_mul(1_000_003).wrapping_add((c.appid as usize) ^ ((c.x as usize) << 20) ^ ((c.y as usize) << 34) ^ ((c.w as usize) << 48) ^ (c.h as usize).rotate_left(56)));
+                    (key, at, Arc::as_ptr(&hs.data.home_outlines) as usize, card_radius() as usize)
+                });
+                match (&hs.cards, cards_key) {
+                    (Some((k, px)), Some(ck)) if *k == ck && px.len() == buffer.len() => {
+                        buffer.copy_from_slice(px);
+                        home::prefetch_neighbours(&boxes, &hs.data, &hs.shelf_pos, &mut hs.covers);
+                    }
+                    _ => {
+                        match &hs.base {
+                            Some((k, px)) if *k == key => buffer.copy_from_slice(px),
+                            _ => { buffer.copy_from_slice(bg); home::paint_base(buffer, bg, w, &boxes, &hs.data); hs.base = Some((key, buffer.to_vec())); }
+                        }
+                        if sliding { self.ctx.request_repaint(); }
+                        let drawn = if sliding { Some(home::slide_boxes(&boxes, &hs.data, &hs.shelf_pos)) } else { None };
+                        home::prefetch_neighbours(&boxes, &hs.data, &hs.shelf_pos, &mut hs.covers);   // before the visible ones: the decode queue is last in, first out
+                        home::paint_cards(buffer, bg, w, drawn.as_deref().unwrap_or(&boxes), &mut hs.covers, settled, &hs.hover, &hs.data.home_outlines);
+                        // kept only when drawing it asked for no cover that is not there yet
+                        hs.cards = match cards_key { Some(ck) if hs.covers.pending() == 0 => { let mut v = hs.cards.take().map(|c| c.1).unwrap_or_default(); v.clear(); v.extend_from_slice(buffer); Some((ck, v)) } _ => None };
+                    }
                 }
-                if sliding { self.ctx.request_repaint(); }
-                let drawn = if sliding { Some(home::slide_boxes(&boxes, &hs.data, &hs.shelf_pos)) } else { None };
-                home::prefetch_neighbours(&boxes, &hs.data, &hs.shelf_pos, &mut hs.covers);   // before the visible ones: the decode queue is last in, first out
-                home::paint_cards(buffer, bg, w, drawn.as_deref().unwrap_or(&boxes), &mut hs.covers, settled, &hs.hover, &hs.data.home_outlines);
             }
             let mut bref = BufferMutRef::new(bytemuck::cast_slice_mut(buffer), w, h);
             self.renderer.render(&mut bref, &prims, &out.textures_delta, ppp);
@@ -4968,7 +4993,7 @@ impl Own {
         if self.settle_until.map_or(false, |t| Instant::now() < t) && !keep { let t = Instant::now() + Duration::from_millis(100); self.next_wake = Some(self.next_wake.map_or(t, |w| w.min(t))); }
         if keep { window.request_redraw(); }
         self.home = Some(hs);
-        if let Some(p) = self.want_page.take() { self.page = p; if let Some(hs) = &mut self.home { hs.hover.clear(); hs.base = None; hs.menu = None; if p == Page::Home { hs.entering = true; } } window.request_redraw(); }
+        if let Some(p) = self.want_page.take() { self.page = p; if let Some(hs) = &mut self.home { hs.hover.clear(); hs.base = None; hs.cards = None; hs.menu = None; if p == Page::Home { hs.entering = true; } } window.request_redraw(); }
     }
 
     fn auto_step(&mut self, view_h: f32) -> Option<f32> {
@@ -6017,7 +6042,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
