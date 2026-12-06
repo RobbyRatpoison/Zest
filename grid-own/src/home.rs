@@ -244,14 +244,37 @@ impl HomeData {
     /// What a source's install scan found: sets the installed flag (and folder) of its games. Returns how many rows changed.
     pub fn apply_installed(&mut self, platform: &str, rows: &[pd_filter::sources::InstalledRow]) -> usize {
         let Ok(c) = self.dup_conn() else { return 0 };
+        // One read of the store's games and one transaction of the changes: a statement per scanned game (each its own commit, and no index on platform_id to find the game by) took
+        // about 180 ms on the UI thread at every start.
+        type Cur = (i64, i64, String);
+        let mut by_key: HashMap<String, Vec<Cur>> = HashMap::new();
+        let read = c.prepare("SELECT appid, platform_id, COALESCE(installed, 0), COALESCE(install_path, '') FROM games WHERE platform = ?1").and_then(|mut st| {
+            let it = st.query_map([platform], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, rusqlite::types::Value>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?;
+            for (appid, key, inst, path) in it.flatten() {
+                let key = match key { rusqlite::types::Value::Text(t) => t, rusqlite::types::Value::Integer(i) => i.to_string(), _ => continue };
+                by_key.entry(key).or_default().push((appid, inst, path));
+            }
+            Ok(())
+        });
+        if read.is_err() { return 0; }
         let mut changed = 0;
-        for r in rows {
-            let n = match &r.install_path {
-                Some(p) => c.execute("UPDATE games SET installed = ?1, install_path = NULLIF(?2, '') WHERE platform = ?3 AND platform_id = ?4 AND (COALESCE(installed,0) != ?1 OR COALESCE(install_path,'') != ?2)", rusqlite::params![r.installed as i64, p, platform, r.platform_id]),
-                None => c.execute("UPDATE games SET installed = ?1 WHERE platform = ?2 AND platform_id = ?3 AND COALESCE(installed,0) != ?1", rusqlite::params![r.installed as i64, platform, r.platform_id]),
-            };
-            changed += n.unwrap_or(0);
+        let Ok(tx) = c.unchecked_transaction() else { return 0 };
+        {
+            let (Ok(mut both), Ok(mut flag)) = (tx.prepare("UPDATE games SET installed = ?1, install_path = NULLIF(?2, '') WHERE appid = ?3"), tx.prepare("UPDATE games SET installed = ?1 WHERE appid = ?2")) else { return 0 };
+            for r in rows {
+                let Some(list) = by_key.get_mut(&r.platform_id) else { continue };
+                let want = r.installed as i64;
+                for cur in list.iter_mut() {
+                    let n = match &r.install_path {
+                        Some(p) if cur.1 != want || cur.2 != *p => both.execute(rusqlite::params![want, p, cur.0]),
+                        None if cur.1 != want => flag.execute(rusqlite::params![want, cur.0]),
+                        _ => continue,
+                    };
+                    if n.is_ok() { changed += 1; cur.1 = want; if let Some(p) = &r.install_path { cur.2 = p.clone(); } }
+                }
+            }
         }
+        if tx.commit().is_err() { return 0; }
         if changed > 0 { self.refresh_info(); self.refresh_install_shelves(); }
         changed
     }
@@ -2100,5 +2123,32 @@ mod pie_tests {
                 assert_eq!(bad, 0, "case {ci} size {w}: {bad} pixels differ");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod apply_installed_tests {
+    use super::*;
+    use pd_filter::sources::InstalledRow;
+    /// An install scan sets the flag and folder of the games it names, touches nothing else, and counts only real changes.
+    #[test]
+    fn an_install_scan_changes_only_what_differs() {
+        let dir = std::env::temp_dir().join(format!("zest_apply_inst_{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let c = pd_filter::schema::init_db(&dir.join("games_1.db")).unwrap();
+        c.execute_batch("INSERT INTO games (appid, name, platform, platform_id, installed, install_path, completion_status) VALUES
+            (-1, 'A', 'gog', 'a', 0, NULL, 'Never Played'), (-2, 'B', 'gog', 'b', 1, '/old', 'Never Played'), (-3, 'C', 'gog', 'c', 1, '/same', 'Never Played'),
+            (-4, 'D', 'gog', 'd', 1, '/d', 'Never Played'), (-5, 'E', 'epic_games', 'a', 0, NULL, 'Never Played');").unwrap();
+        drop(c);
+        std::fs::write(dir.join("state.json"), r#"{"shelves":[{"id":"s","filter_key":"installed","limit":0}]}"#).unwrap();
+        let mut d = load(&dir).unwrap();
+        let row = |id: &str, installed: bool, path: Option<&str>| InstalledRow { platform_id: id.into(), installed, install_path: path.map(String::from) };
+        let n = d.apply_installed("gog", &[row("a", true, Some("/a")), row("b", true, Some("/new")), row("c", true, Some("/same")), row("d", false, None), row("zzz", true, None)]);
+        assert_eq!(n, 3, "A installs, B moves, D uninstalls; C is unchanged and zzz is unknown");
+        let c = rusqlite::Connection::open(dir.join("games_1.db")).unwrap();
+        let get = |id: i64| c.query_row("SELECT installed, COALESCE(install_path, '') FROM games WHERE appid = ?", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap();
+        assert_eq!(get(-1), (1, "/a".into())); assert_eq!(get(-2), (1, "/new".into())); assert_eq!(get(-3), (1, "/same".into())); assert_eq!(get(-4), (0, "/d".into()));
+        assert_eq!(get(-5), (0, String::new()), "another platform's game with the same id is not touched");
+        assert_eq!(d.apply_installed("gog", &[row("a", true, Some("/a"))]), 0, "a second scan finds nothing to change");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

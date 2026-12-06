@@ -12,6 +12,9 @@ Home shelves stay full, and filters no longer come up empty.
 ### Filters
 - Filters switch on a platform they need when it was hidden.
 
+### Startup
+- Zest opens about 0.2 seconds sooner.
+
 ## v2026.12.4
 Game trailers, sound effects, console themes and many fixes.
 
