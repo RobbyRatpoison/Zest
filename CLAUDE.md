@@ -4,7 +4,7 @@ Guidance for Claude Code when working in this repository.
 
 ## What this is
 
-Zest is a local game library manager: a native desktop app in Rust (egui drawn into a software buffer, no web view). It is the successor to PlayDate (`~/Projects/PlayDate`, Python/Flask + pywebview), rewritten from scratch. Zest is a **separate app**, not an in-place update: it installs beside PlayDate and, on first start, offers to import a *copy* of the PlayDate library (`pd-filter/src/import_playdate.rs`).
+Zest is a local game library manager: a native desktop app in Rust (egui drawn into a software buffer, no web view). It is the successor to PlayDate (`~/Projects/PlayDate`, Python/Flask + pywebview), rewritten from scratch. Zest is a **separate app**, not an in-place update: it has its own app id and data folder, so it never replaces PlayDate, and on first start it offers to import a *copy* of the PlayDate library. Do not describe it as "installing beside PlayDate": users are moving from PlayDate to Zest, not running both (`pd-filter/src/import_playdate.rs`).
 
 The design history, decisions and per-feature notes live in PlayDate's `NATIVE_UI_PLAN.md` (section 0 = current state, section 16 "CURRENT PLAN" = the move to this repo and the release plan). They are deliberately not in this repository.
 

@@ -1,4 +1,4 @@
-# Zest (the native build) under its own app id, so it installs beside PlayDate (Zest is a separate app; its first start can import a copy of PlayDate's library, see
+# Zest (the native build) under its own app id, so it never replaces PlayDate (Zest is a separate app; its first start can import a copy of PlayDate's library, see
 # pd-filter/src/import_playdate.rs). Its data is in ~/.var/app/io.github.robbyratpoison.Zest/data/zest.
 # Build from the package/flatpak folder:
 #   flatpak-builder --user --install-deps-from=flathub --force-clean build-dir io.github.robbyratpoison.Zest.yml

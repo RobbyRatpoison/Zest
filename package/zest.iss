@@ -2,8 +2,8 @@
 ;   iscc /DAppVersion=2026.11.1 /DDistDir=<folder with Zest.exe and zest-login.exe> package\zest.iss
 ; Output: package\dist\Zest-Setup.exe.
 ; Zest keeps its library next to Zest.exe (default_data_dir in grid-own/src/main.rs), so it installs per user into %USERPROFILE%\Zest, a folder the
-; user can write to, and needs no administrator rights. Zest is a separate app from PlayDate: its own AppId, so it installs beside PlayDate and
-; never over it.
+; user can write to, and needs no administrator rights. Zest is a separate app from PlayDate: its own AppId, so it never replaces
+; PlayDate.
 
 #ifndef AppVersion
 #error "AppVersion must be supplied: iscc /DAppVersion=X.Y.Z"
