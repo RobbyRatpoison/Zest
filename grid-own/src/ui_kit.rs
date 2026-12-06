@@ -497,6 +497,12 @@ pub fn dice_button(ui: &mut Ui, r: f32) -> egui::Response {
 /// The frame of a dialog with its own header: scrim, surface fill, accent border and glow, 1.875rem padding. Esc always closes it; a click on
 /// the scrim closes it only when `close_on_outside` (an edit form should not lose its changes to a stray click).
 pub fn dialog_shell<R>(ctx: &egui::Context, id: &str, width_rem: f32, close_on_outside: bool, body: impl FnOnce(&mut Ui, f32) -> R) -> ModalOut<R> {
+    dialog_shell_footer(ctx, id, width_rem, close_on_outside, body, |_, _| {})
+}
+
+/// `dialog_shell` with a footer that stays in view under the body: when the dialog is taller than the window only the body scrolls. The footer's height is measured each frame and
+/// kept back from the body's room on the next.
+pub fn dialog_shell_footer<R>(ctx: &egui::Context, id: &str, width_rem: f32, close_on_outside: bool, body: impl FnOnce(&mut Ui, f32) -> R, footer: impl FnOnce(&mut Ui, f32)) -> ModalOut<R> {
     let screen = ctx.content_rect();
     let r = rem(ctx);
     let accent = accent();
@@ -524,7 +530,13 @@ pub fn dialog_shell<R>(ctx: &egui::Context, id: &str, width_rem: f32, close_on_o
             .show(ui, |ui| {
                 ui.set_width(width - 3.75 * r);
                 ui.spacing_mut().item_spacing = Vec2::new(0.6 * r, 0.4 * r);
-                inner = Some(fit_scroll(ui, egui::Id::new((id, "fit")), (screen.height() - 8.0 * r).max(15.0 * r), |ui| body(ui, r)));
+                let foot_key = egui::Id::new((id, "foot_h"));
+                let foot_h: f32 = ctx.data(|d| d.get_temp(foot_key)).unwrap_or(0.0);
+                inner = Some(fit_scroll(ui, egui::Id::new((id, "fit")), (screen.height() - 8.0 * r - foot_h).max(15.0 * r), |ui| body(ui, r)));
+                let y0 = ui.cursor().min.y;
+                footer(ui, r);
+                let h = ui.cursor().min.y - y0;
+                if (h - foot_h).abs() > 0.5 { ctx.data_mut(|d| d.insert_temp(foot_key, h)); ctx.request_repaint(); }
             });
     });
     settle_update(ctx, id, area.response.rect.size());

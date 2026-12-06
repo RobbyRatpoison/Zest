@@ -277,7 +277,7 @@ impl BulkDialog {
                 let cur = self.status.clone();
                 if let Some(p) = EditDialog::dropdown(ui, "bulk_status", &cur, &STATUSES, w, r) { self.status = p; }
             } else if self.is_list() {
-                EditDialog::pills(ui, "bulk_pills", &mut self.items, &mut self.pill_in, w, 3.0 * r, r);
+                EditDialog::pills(ui, "bulk_pills", &mut self.items, &mut self.pill_in, w, 3.0 * r, f32::INFINITY, r);
                 let idx = match self.col() { "tags" => 0, "groups" => 1, "genres" => 2, _ => 3 };
                 let q = self.pill_in.trim().to_lowercase();
                 if !q.is_empty() {

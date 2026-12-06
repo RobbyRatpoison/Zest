@@ -151,13 +151,14 @@ impl EditDialog {
     }
 
     /// Tags, genres, categories or groups: chips with a cross, and a box to type the next one (Enter adds it).
-    pub(crate) fn pills(ui: &mut Ui, id: &str, items: &mut Vec<String>, input: &mut String, w: f32, min_h: f32, r: f32) {
+    /// A box of removable pills with a field to add one. Past `max_h` the box scrolls (a game with 30 categories pushed the rest of the form away).
+    pub(crate) fn pills(ui: &mut Ui, id: &str, items: &mut Vec<String>, input: &mut String, w: f32, min_h: f32, max_h: f32, r: f32) {
         let accent = ui_kit::accent();
         egui::Frame::new().fill(crate::ui_kit::INPUT()).stroke(Stroke::new(1.0_f32, crate::ui_kit::EDGE())).corner_radius((0.25 * r) as u8).inner_margin(egui::Margin::symmetric((0.6 * r) as i8, (0.5 * r) as i8)).show(ui, |ui| {
             ui.set_width(w - 1.2 * r - 2.0);
             ui.set_min_height(min_h - r);
             ui.spacing_mut().item_spacing = Vec2::new(0.4 * r, 0.3 * r);
-            ui.horizontal_wrapped(|ui| {
+            egui::ScrollArea::vertical().id_salt(("pills", id)).max_height((max_h - r).max(min_h - r)).auto_shrink([false, true]).show(ui, |ui| ui.horizontal_wrapped(|ui| {
                 let mut remove = None;
                 for (i, t) in items.iter().enumerate() {
                     let g = ui.painter().layout_no_wrap(t.clone(), FontId::proportional(0.8 * r), accent);
@@ -179,7 +180,8 @@ impl EditDialog {
                     input.clear();
                     resp.request_focus();
                 }
-            });
+                if resp.gained_focus() || resp.changed() { resp.scroll_to_me(None); }   // the field is last: typing in a full box brings it into view
+            }));
         });
         ui.label(ui_kit::muted("Type a value and press Enter to add", 0.75 * r));
     }
@@ -205,7 +207,9 @@ impl EditDialog {
                 self.texture = Some(ctx.load_texture("edit-cover", egui::ColorImage::from_rgba_unmultiplied([px.w, px.h], &rgba), egui::TextureOptions::LINEAR));
             } else { ctx.request_repaint_after(std::time::Duration::from_millis(30)); }
         }
-        let res = ui_kit::dialog_shell(ctx, "edit_game", 71.4, true, |ui, r| {
+        let status = self.status.clone();
+        let mut foot_out: Option<EditOut> = None;
+        let res = ui_kit::dialog_shell_footer(ctx, "edit_game", 71.4, true, |ui, r| {
             let w = ui.available_width();
             // ---- header, as PlayDate: the title, the action buttons and the close cross on one row. A non-Steam game that is installed has a fifth button
             // (CHANGE EXECUTABLE) and the five ran over the title, so that one keeps the buttons on a row of their own.
@@ -326,12 +330,14 @@ impl EditDialog {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("zest_pad_column"), (seen, layer, area)));
                 });
             });
+        }, |ui, r| {
+            // ---- footer: pinned under the body, which scrolls when the dialog is taller than the window
+            let w = ui.available_width();
             ui.add_space(0.8 * r);
             let (rule, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
             ui.painter().rect_filled(rule, 0.0, ui_kit::RULE());
             ui.add_space(0.5 * r);
-            // ---- footer
-            if let Some(s) = &self.status { ui.label(RichText::new(s).size(0.85 * r).color(crate::ui_kit::text_danger())); }
+            if let Some(s) = &status { ui.label(RichText::new(s).size(0.85 * r).color(crate::ui_kit::text_danger())); }
             ui.horizontal(|ui| {
                 let gap = ui.spacing().item_spacing.x;
                 let total = w - gap;
@@ -339,10 +345,11 @@ impl EditDialog {
                 ui.painter().rect_filled(rect, (0.25 * r) as u8, crate::ui_kit::primary_fill(resp.hovered()));
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, "SAVE CHANGES", crate::theme::bold(1.12 * r), crate::ui_kit::ON_ACCENT());
                 if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                if resp.clicked() { out = EditOut::Save; }
-                if ui_kit::nav_button_sized_w(ui, "CLOSE", total * 0.36, 3.35 * r, r).clicked() { out = EditOut::Close; }
+                if resp.clicked() { foot_out = Some(EditOut::Save); }
+                if ui_kit::nav_button_sized_w(ui, "CLOSE", total * 0.36, 3.35 * r, r).clicked() { foot_out = Some(EditOut::Close); }
             });
         });
+        if let Some(f) = foot_out { out = f; }
         if res.closed && matches!(out, EditOut::None) { out = EditOut::Close; }
         if let Some(u) = self.pending_open.take() { out = EditOut::Open(u); }
         if let Some(a) = self.hltb_act.take() { out = a; }
@@ -502,7 +509,7 @@ impl EditDialog {
         });
         ui.add_space(0.5 * r);
         Self::label(ui, "Groups", r);
-        Self::pills(ui, "groups", &mut self.f.groups, &mut self.pill_in[3], w, 3.2 * r, r);
+        Self::pills(ui, "groups", &mut self.f.groups, &mut self.pill_in[3], w, 3.2 * r, f32::INFINITY, r);
         ui.add_space(0.4 * r);
         // read-only: ProtonDB and HLTB (their refresh and match buttons need the backend)
         let _row = |ui: &mut Ui, text: String| { egui::Frame::new().fill(crate::ui_kit::INPUT()).stroke(Stroke::new(1.0_f32, crate::ui_kit::EDGE())).corner_radius((0.25 * r) as u8).inner_margin(egui::Margin::symmetric((0.8 * r) as i8, (0.6 * r) as i8)).show(ui, |ui| { ui.set_width(w - 1.6 * r - 2.0); ui.label(RichText::new(text).size(0.85 * r).color(Color32::from_rgb(0xc2, 0xc8, 0xcc))); }); };
@@ -631,9 +638,9 @@ impl EditDialog {
             });
             ui.vertical(|ui| {
                 ui.set_width(half);
-                Self::label(ui, "Tags", r); Self::pills(ui, "tags", &mut self.f.tags, &mut self.pill_in[0], half, 8.0 * r, r);
-                Self::label(ui, "Genres", r); Self::pills(ui, "genres", &mut self.f.genres, &mut self.pill_in[1], half, 3.3 * r, r);
-                Self::label(ui, "Categories", r); Self::pills(ui, "cats", &mut self.f.categories, &mut self.pill_in[2], half, 3.3 * r, r);
+                Self::label(ui, "Tags", r); Self::pills(ui, "tags", &mut self.f.tags, &mut self.pill_in[0], half, 8.0 * r, 10.0 * r, r);
+                Self::label(ui, "Genres", r); Self::pills(ui, "genres", &mut self.f.genres, &mut self.pill_in[1], half, 3.3 * r, 5.5 * r, r);
+                Self::label(ui, "Categories", r); Self::pills(ui, "cats", &mut self.f.categories, &mut self.pill_in[2], half, 3.3 * r, 8.0 * r, r);
             });
         });
         ui.add_space(0.4 * r);
