@@ -190,10 +190,13 @@ impl JunkDialog {
 
 fn toggle(set: &mut HashSet<i64>, id: i64, on: bool) { if on { set.insert(id); } else { set.remove(&id); } }
 
-/// A "Select all" box that is on when every row is.
+/// A "Select all" box that is on when every row is: the head of its list (small, uppercase, with the count, a line under it), not one more row.
 fn select_all(ui: &mut egui::Ui, ids: &[i64], on: &mut HashSet<i64>) -> bool {
+    let r = crate::ui_kit::rem(ui.ctx());
     let mut all = !ids.is_empty() && ids.iter().all(|i| on.contains(i));
-    let changed = ui.checkbox(&mut all, "Select all").changed();
+    let text = egui::RichText::new(format!("SELECT ALL ({})", ids.len())).size(0.72 * r).color(crate::ui_kit::MUTED());
+    let changed = ui.checkbox(&mut all, text).changed();
     if changed { for i in ids { toggle(on, *i, all); } }
+    ui.separator();
     changed
 }
