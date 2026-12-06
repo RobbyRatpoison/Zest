@@ -3923,6 +3923,16 @@ impl Own {
                     ui_kit::menu_frame(r).show(ui, |ui| {
                         ui.set_width(13.125 * r);
                         let red = crate::ui_kit::text_danger();
+                        // the game's name on top (the menu can cover the card, and with the pad nothing else says which game it is); "App 1234" while it has no name yet. Not a row: no focus, no click
+                        {
+                            let mut job = egui::text::LayoutJob::simple(g.name.clone(), theme::bold(0.8 * r), ui_kit::MUTED(), ui.available_width() - 2.0 * r);
+                            job.wrap.max_rows = 1; job.wrap.break_anywhere = true; job.wrap.overflow_character = Some('\u{2026}');
+                            let galley = ui.painter().layout_job(job);
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y + 0.9 * r), egui::Sense::hover());
+                            ui.painter().galley(egui::pos2(rect.min.x + 1.0 * r, rect.center().y - galley.size().y / 2.0), galley, ui_kit::MUTED());
+                            let (rule, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rule, 0.0, ui_kit::RULE());
+                        }
                         let first = if g.installed { ui_kit::menu_row(ui, "\u{25B6}", "Launch Game", ui_kit::TEXT(), false, r) } else { ui_kit::menu_row(ui, "\u{2193}", "Install Game", ui_kit::TEXT(), false, r) };
                         let mut main_ids: Vec<egui::Id> = vec![first.id];
                         if first.clicked() { chosen = Some("launch".into()); }
@@ -3930,14 +3940,17 @@ impl Own {
                         if ui.memory(|m| m.focused().is_none()) { first.request_focus(); }
                         // not for an emulated game or one added by hand
                         if page.is_some() { let rr = ui_kit::menu_row(ui, "\u{2197}", "Open Store Page", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("store".into()); } }
+                        // Edit right after the store page: it is used far more than Achievements or the Community Hub
+                        let rr = ui_kit::menu_row(ui, "\u{270E}", "Edit Game", ui_kit::TEXT(), false, r); main_ids.push(rr.id);
+                        if rr.clicked() { chosen = Some("edit".into()); }
                         if caps.achievements_page { let rr = ui_kit::menu_row(ui, "\u{2605}", "Achievements", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("achievements".into()); } }
                         if caps.community_page { let rr = ui_kit::menu_row(ui, "\u{2709}", "Community Hub", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("community_hub".into()); } }
                         let c = ui_kit::menu_row(ui, "\u{2714}", "Completion Status", ui_kit::TEXT(), true, r);
                         comp = Some(c.rect); main_ids.push(c.id);
                         let t = trailer_store.is_some().then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
                         if let Some(t) = &t { film = Some(t.rect); main_ids.push(t.id); }
-                        let rr = ui_kit::menu_row(ui, "\u{270E}", "Edit Game", ui_kit::TEXT(), false, r); main_ids.push(rr.id);
-                        if rr.clicked() { chosen = Some("edit".into()); }
+                        // a rule above the two red rows, so a pad press one row too far does not land on them unnoticed
+                        { ui.add_space(0.2 * r); let (rule, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover()); ui.painter().rect_filled(rule, 0.0, ui_kit::RULE()); ui.add_space(0.2 * r); }
                         if g.installed { let rr = ui_kit::menu_row(ui, "\u{232B}", "Uninstall Game", red, false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("uninstall".into()); } }
                         let rr = ui_kit::menu_row(ui, "\u{2715}", "Delete Game", red, false, r); main_ids.push(rr.id);
                         if rr.clicked() { chosen = Some("delete".into()); }
