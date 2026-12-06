@@ -7,6 +7,9 @@ use serde_json::Value;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Before an Epic trailer that its page names only by a media id: the store is asked for the address when the trailer is opened.
+const EPIC_MEDIA: &str = "epic-media:";
+const EPIC_MEDIA_QUERY: &str = "query($id: String!) { Media { getMediaRef(mediaRefId: $id) { outputs { url key } } } }";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trailer { pub name: String, pub playlist: String }
@@ -80,8 +83,7 @@ pub fn list_from(http: &dyn Http, store: &Store) -> Result<Vec<Trailer>, String>
     match store { Store::Steam(appid) => list(http, *appid), Store::Epic(slug) => list_epic(http, slug) }
 }
 
-/// The HLS trailers on an Epic product page, in the page's order, each once. Older pages name theirs only by a media id, which Epic's store
-/// refuses to look up for Zest (HTTP 403): those are left out.
+/// The HLS trailers on an Epic product page, in the page's order, each once. Many pages name theirs only by a media id (see `EPIC_MEDIA`).
 pub fn parse_epic_page(json: &str) -> Result<Vec<Trailer>, String> {
     let v: Value = serde_json::from_str(json).map_err(|_| "Epic's answer could not be read.".to_string())?;
     let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
@@ -92,7 +94,8 @@ pub fn parse_epic_page(json: &str) -> Result<Vec<Trailer>, String> {
         let Some(list) = recipes.get("en-US").or_else(|| recipes.as_object().and_then(|o| o.values().next())).and_then(|l| l.as_array()) else { continue };
         let Some(hls) = list.iter().find(|r| r["recipe"] == "video-hls") else { continue };
         let manifest = hls["outputs"].as_array().into_iter().flatten().find(|o| o["key"] == "manifest").and_then(|o| o["url"].as_str()).filter(|u| u.starts_with("https://"));
-        let Some(playlist) = manifest.map(str::to_string) else { continue };
+        let by_id = || hls["mediaRefId"].as_str().filter(|i| !i.is_empty() && i.bytes().all(|c| c.is_ascii_alphanumeric())).map(|i| format!("{EPIC_MEDIA}{i}"));
+        let Some(playlist) = manifest.map(str::to_string).or_else(by_id) else { continue };
         if !seen.insert(playlist.clone()) { continue; }
         let name = video["title"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("Trailer {}", out.len() + 1));
         out.push(Trailer { name, playlist });
@@ -103,6 +106,16 @@ pub fn parse_epic_page(json: &str) -> Result<Vec<Trailer>, String> {
 fn list_epic(http: &dyn Http, slug: &str) -> Result<Vec<Trailer>, String> {
     let r = http.get(&format!("https://store-content-ipv4.ak.epicgames.com/api/en-US/content/products/{slug}"), &[], TIMEOUT).map_err(|e| format!("Epic could not be reached: {e}"))?;
     match r.status { 200 => parse_epic_page(&r.body), 404 => Ok(Vec::new()), s => Err(format!("Epic answered HTTP {s}.")) }
+}
+
+/// The playlist address Epic's store gives for a media id.
+fn epic_media(http: &dyn Http, id: &str) -> Result<String, String> {
+    let body = serde_json::json!({"query": EPIC_MEDIA_QUERY, "variables": {"id": id}}).to_string();
+    let r = http.post(crate::sources::epic::GRAPHQL, crate::sources::epic::GQL_HEADERS, &body, TIMEOUT).map_err(|e| format!("Epic could not be reached: {e}"))?;
+    if r.status != 200 { return Err(format!("Epic's store did not hand out this trailer (HTTP {}). Try again later.", r.status)); }
+    let v: Value = serde_json::from_str(&r.body).map_err(|_| "Epic's answer could not be read.".to_string())?;
+    v.pointer("/data/Media/getMediaRef/outputs").and_then(|o| o.as_array()).into_iter().flatten().find(|o| o["key"] == "manifest")
+        .and_then(|o| o["url"].as_str()).filter(|u| u.starts_with("https://")).map(str::to_string).ok_or_else(|| "Epic's store has no video for this trailer.".to_string())
 }
 
 /// `reference` as seen from the playlist at `base`.
@@ -187,6 +200,8 @@ fn text(http: &dyn Http, url: &str) -> Result<String, String> {
 
 /// The pieces to play a trailer at `quality`.
 pub fn open(http: &dyn Http, playlist: &str, quality: Quality) -> Result<Streams, String> {
+    let found;
+    let playlist = match playlist.strip_prefix(EPIC_MEDIA) { Some(id) => { found = epic_media(http, id)?; found.as_str() } None => playlist };
     let (videos, audio) = parse_master(&text(http, playlist)?, playlist);
     let video = pick(&videos, quality).ok_or("This trailer has no video Zest can play.")?;
     let video = parse_media(&text(http, video)?, video)?;
@@ -240,7 +255,7 @@ mod tests {
         let by_id = serde_json::json!({"de-DE": [{"recipe": "video-hls", "mediaRefId": "b"}]}).to_string();
         let page = serde_json::json!({"pages": [{"data": {"carousel": {"items": [{"video": {"recipes": by_id, "title": " Launch "}}, {"image": {}}, {"video": {"recipes": direct}}]}}}, {"data": {"carousel": {"items": [{"video": {"recipes": direct}}]}}}]}).to_string();
         let l = parse_epic_page(&page).unwrap();
-        assert_eq!(l.iter().map(|t| (t.name.as_str(), t.playlist.as_str())).collect::<Vec<_>>(), [("Trailer 1", "https://m.example/a.m3u8")], "the one known only by id is left out");
+        assert_eq!(l.iter().map(|t| (t.name.as_str(), t.playlist.as_str())).collect::<Vec<_>>(), [("Launch", "epic-media:b"), ("Trailer 2", "https://m.example/a.m3u8")], "one known only by id is looked up when opened");
         assert_eq!(Store::of("epic_games", 1, "hades"), Some(Store::Epic("hades".into())));
         assert_eq!(Store::of("epic_games", 1, "../x"), None);
         assert_eq!(Store::of("gog", 1, "hades"), None);

@@ -21,11 +21,9 @@ const AUTH_URL: &str = "https://www.epicgames.com/id/login?redirectUrl=https%3A%
 const ASSETS_URL: &str = "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/Windows?label=Live";
 const CATALOG_URL: &str = "https://catalog-public-service-prod06.ol.epicgames.com/catalog/api/shared/namespace";
 const ENTITLEMENTS_URL: &str = "https://entitlement-public-service-prod08.ol.epicgames.com/entitlement/api/account";
-const GRAPHQL: &str = "https://store.epicgames.com/graphql";
-const GQL_HEADERS: &[(&str, &str)] = &[
-    ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
-    ("Content-Type", "application/json"), ("Referer", "https://store.epicgames.com/"), ("Origin", "https://store.epicgames.com"),
-];
+pub(crate) const GRAPHQL: &str = "https://store.epicgames.com/graphql";
+/// Zest says what it is: Epic's store refused these requests when they claimed to be a browser.
+pub(crate) const GQL_HEADERS: &[(&str, &str)] = &[("User-Agent", "Zest"), ("Content-Type", "application/json")];
 const EXPIRED: &str = "Epic Games session expired, please connect again.";
 /// Written into a game folder Zest downloaded (rather than Epic's launcher): what the game is and how it starts.
 pub const NATIVE_MARKER: &str = ".zest-epic.json";
