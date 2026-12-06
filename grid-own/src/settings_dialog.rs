@@ -506,21 +506,23 @@ impl SettingsDialog {
                         self.status = Some(match account::set_sg_username(&self.dir, &self.sg_name) { Ok(()) => ("SteamGifts name saved.".to_string(), true), Err(e) => (format!("Could not save: {e}. Save the Steam account first."), false) });
                     }
                     // where sign-ins go when there is no keyring (asked at the first sign-in; pd_filter::secrets::WithFallback)
-                    ui.add_space(0.35 * r);
-                    ui.separator();
-                    ui.label(egui::RichText::new("Sign-ins without a keyring").size(1.0 * r).strong().color(crate::ui_kit::heading()));
-                    ui.label(ui_kit::muted(if pd_filter::secrets::no_keyring() { "No keyring is available right now (for example Steam Deck Game Mode), so this applies." } else { "Your sign-ins are in the system keyring. This applies only when no keyring is available (for example Steam Deck Game Mode)." }, 0.8 * r));
-                    ui.horizontal_wrapped(|ui| {
-                        for (key, name) in [("file", "SAVE IN A FILE"), ("session", "FORGET WHEN ZEST CLOSES")] {
-                            if ui_kit::pill(ui, name, self.kr == key, accent, 0.8 * r).clicked() && self.kr != key {
-                                self.kr = key.to_string();
-                                pd_filter::secrets::set_fallback(pd_filter::secrets::Fallback::from_key(key));
-                                account::migrate_secrets(&self.dir);
-                                out = SettingsOut::Apply { updates: vec![("keyring_fallback".to_string(), Value::String(key.to_string()))], tags: false, reviews: false, section: None };
+                    if pd_filter::secrets::no_keyring() {
+                        ui.add_space(0.35 * r);
+                        ui.separator();
+                        ui.label(egui::RichText::new("Sign-ins without a keyring").size(1.0 * r).strong().color(crate::ui_kit::heading()));
+                        ui.label(ui_kit::muted("No keyring is available right now (for example Steam Deck Game Mode), so your sign-ins go where you choose.", 0.8 * r));
+                        ui.horizontal_wrapped(|ui| {
+                            for (key, name) in [("file", "SAVE IN A FILE"), ("session", "FORGET WHEN ZEST CLOSES")] {
+                                if ui_kit::pill(ui, name, self.kr == key, accent, 0.8 * r).clicked() && self.kr != key {
+                                    self.kr = key.to_string();
+                                    pd_filter::secrets::set_fallback(pd_filter::secrets::Fallback::from_key(key));
+                                    account::migrate_secrets(&self.dir);
+                                    out = SettingsOut::Apply { updates: vec![("keyring_fallback".to_string(), Value::String(key.to_string()))], tags: false, reviews: false, section: None };
+                                }
                             }
-                        }
-                    });
-                    ui.label(ui_kit::muted("A file is not encrypted: anyone who can read your files can use those sign-ins. Typed API keys are always kept.", 0.75 * r));
+                        });
+                        ui.label(ui_kit::muted("A file is not encrypted: anyone who can read your files can use those sign-ins. Typed API keys are always kept.", 0.75 * r));
+                    }
                                     }
                 }
                 Tab::Library => {
