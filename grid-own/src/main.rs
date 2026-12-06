@@ -2382,7 +2382,7 @@ impl Own {
         let lay = layout(w as f32 - bar, self.cw.round() as u32);
         self.lay = lay;
         self.core.set_layout(lay.cols, lay.cw);
-        self.core.update_view(self.y.max(0.0), (h as f32 - 44.0).max(100.0), 1);
+        self.core.warm_view(self.y.max(0.0), (h as f32 - 44.0).max(100.0));
         self.lib_warm = true;
     }
 
@@ -5779,7 +5779,7 @@ impl Own {
         if let Some(p) = self.want_page.take() {
             self.page = p;
             if p == Page::Library { self.lib_loaded = false; }
-            else { self.core.release_caches(); self.layer = Layer::new(); }   // leaving the Library: its decoded covers and scroll layer are not kept
+            else { self.core.release_caches(); self.layer = Layer::new(); self.lib_warm = false; }   // leaving the Library: its decoded covers and scroll layer are not kept (the page it goes to decodes its first screen again)
             window.request_redraw();
         }
         let _ = el;

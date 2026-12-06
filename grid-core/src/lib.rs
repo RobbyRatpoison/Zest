@@ -836,8 +836,7 @@ impl<T: Clone + Send + 'static> Core<T> {
     /// Call every few ms with the scroll offset (px from the top of the grid) and the grid's viewport
     /// height: protects visible covers from eviction and prefetches ahead in the scroll direction.
     pub fn update_view(&mut self, y: f32, view_h: f32, dir: i32) {
-        let (cols, n) = (self.cols, self.games.len());
-        if n == 0 || self.rows.is_empty() { return; }
+        if self.games.is_empty() || self.rows.is_empty() { return; }
         self.instant_left = INSTANT_PREVIEWS_PER_FRAME;
         let now = Instant::now();
         if let Some((py, pt)) = self.last_view {
@@ -845,12 +844,24 @@ impl<T: Clone + Send + 'static> Core<T> {
             if dt > 0.0005 { let v = (y - py).abs() / dt; self.speed = if v > self.speed { v } else { self.speed * 0.9 + v * 0.1 }; }
         }
         self.last_view = Some((y, now));
-        let vis = self.rows_in(y, y + view_h);
-        let (first, last) = (vis.start.min(self.rows.len() - 1), vis.end.saturating_sub(1).min(self.rows.len() - 1));
         // look further ahead the faster the scroll (about 0.35 s of travel), within a memory cap
         let extra = ((self.speed * 0.35 / row_height(self.card_w)).ceil() as usize).min(MAX_EXTRA_AHEAD_ROWS);
         let (ahead_rows, behind_rows) = (AHEAD_ROWS + extra, BEHIND_ROWS);
         let (back, ahead) = if dir >= 0 { (behind_rows, ahead_rows) } else { (ahead_rows, behind_rows) };
+        self.want_rows(y, view_h, back, ahead, true);
+    }
+
+    /// While the grid is not on screen: get only the covers it would show at `y` decoded, sharp (no placeholders, no rows ahead),
+    /// so opening it shows them at once without holding a scroll's worth of covers. `poll` applies them when the grid is shown.
+    pub fn warm_view(&mut self, y: f32, view_h: f32) {
+        if self.games.is_empty() || self.rows.is_empty() { return; }
+        self.want_rows(y, view_h, 0, 0, false);
+    }
+
+    fn want_rows(&mut self, y: f32, view_h: f32, back: usize, ahead: usize, blur: bool) {
+        let cols = self.cols;
+        let vis = self.rows_in(y, y + view_h);
+        let (first, last) = (vis.start.min(self.rows.len() - 1), vis.end.saturating_sub(1).min(self.rows.len() - 1));
         let span = first.saturating_sub(back)..=(last + ahead).min(self.rows.len() - 1);
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         for r in &self.rows[span] { if r.count > 0 { lo = lo.min(r.first); hi = hi.max(r.first + r.count - 1); } }
@@ -868,7 +879,7 @@ impl<T: Clone + Send + 'static> Core<T> {
             let ok = match self.cache.get_mut(&appid) { Some(e) => { e.tick = tick; e.width == want } None => false };
             if !ok {
                 self.request(idx, appid, want, false);
-                if !self.cache.contains_key(&appid) && !self.tiny.get(&appid).map_or(false, |v| v.width == want) { self.request(idx, appid, want, true); }
+                if blur && !self.cache.contains_key(&appid) && !self.tiny.get(&appid).map_or(false, |v| v.width == want) { self.request(idx, appid, want, true); }
                 any = true;
             }
         }
