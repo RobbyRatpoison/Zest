@@ -1,6 +1,16 @@
 # Changelog
 
-Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings such as `### New`, `### Improvements` or `### Fixes`.
+Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
+
+## v2026.12.5
+Home shelves stay full, and filters no longer come up empty.
+
+### Home Shelves
+- Shelves refill after an install, status change or launch.
+- Shuffled shelves drop games that moved to another shelf.
+
+### Filters
+- Filters switch on a platform they need when it was hidden.
 
 ## v2026.12.4
 Game trailers, sound effects, console themes and many fixes.

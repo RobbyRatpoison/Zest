@@ -1,6 +1,6 @@
 //! "What's new": the changelog sections newer than the last version the player has seen.
 //! `native/CHANGELOG.md` is embedded in the program (so it shows after any kind of update, a manual download included) in PlayDate's own format:
-//! `## v2026.11.1 - date`, an optional one-line headline (plain text before the first `###`; the release body carries it too, and Check for Updates shows only it), then `### New` / `### Improvements` / `### Fixes` with `- ` bullets. The app remembers the version it last showed in `state.json` (`whats_new_seen`);
+//! `## v2026.11.1 - date`, an optional one-line headline (plain text before the first `###`; the release body carries it too, and Check for Updates shows only it), then `###` groups (`### New`, then one per feature area, any name) with `- ` bullets. The app remembers the version it last showed in `state.json` (`whats_new_seen`);
 //! a first-ever start records the running version and shows nothing.
 
 #[derive(Debug, Clone, PartialEq)]
