@@ -22,11 +22,11 @@ pub struct SyncJob {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Kind { Rescrape, ProtonDb, Hltb, Backfill, Art, ArtEdit, PluginSync, PluginInstall, LauncherInstall, XboxOwned, Populate, HltbConfirm, PurchaseDates }
+pub enum Kind { Rescrape, ProtonDb, Hltb, Backfill, Art, ArtEdit, PluginSync, PluginInstall, LauncherInstall, XboxOwned, Populate, HltbConfirm, PurchaseDates, EpicDetails }
 
 /// The kinds that continue after a restart, by the name the pending-jobs file stores. Not continued: one-game art changes from the Edit dialog, downloads
 /// and launcher installs (large, and started by hand), the Xbox import and purchase dates (quick, account steps), and Populate (it runs at every start anyway).
-const RESUMABLE: [(Kind, &str); 7] = [(Kind::Rescrape, "rescrape"), (Kind::ProtonDb, "protondb"), (Kind::Hltb, "hltb"), (Kind::Backfill, "backfill"), (Kind::Art, "art"), (Kind::PluginSync, "plugin_sync"), (Kind::HltbConfirm, "hltb_confirm")];
+const RESUMABLE: [(Kind, &str); 8] = [(Kind::EpicDetails, "epic_details"), (Kind::Rescrape, "rescrape"), (Kind::ProtonDb, "protondb"), (Kind::Hltb, "hltb"), (Kind::Backfill, "backfill"), (Kind::Art, "art"), (Kind::PluginSync, "plugin_sync"), (Kind::HltbConfirm, "hltb_confirm")];
 impl Kind {
     pub fn resume_name(self) -> Option<&'static str> { RESUMABLE.iter().find(|(k, _)| *k == self).map(|(_, n)| *n) }
     pub fn from_resume_name(n: &str) -> Option<Kind> { RESUMABLE.iter().find(|(_, m)| *m == n).map(|(k, _)| *k) }
@@ -156,6 +156,11 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pend
             let ai = appinfo.clone();
             let lookup: Arc<dyn Fn(i64) -> AppinfoDates + Send + Sync> = Arc::new(move |id| ai.get(&id).map(|a| AppinfoDates { original: a.original_release_date, steam: a.steam_release_date }).unwrap_or_default());
             let counts = jobs::bulk_backfill(db.clone(), steam, http, sources.clone(), lookup, today, appids, std::time::Duration::from_secs(3), c2, cb);
+            let _ = tx2.send(Msg::End(counts)); ctx.request_repaint(); return;
+        }
+        if p_kind == Kind::EpicDetails {
+            let http: Arc<dyn pd_filter::net::Http> = Arc::new(UreqHttp::new());
+            let counts = pd_filter::sources::epic::catch_up(http, root.clone(), db.clone(), appids, std::time::Duration::from_secs(1), c2, cb);
             let _ = tx2.send(Msg::End(counts)); ctx.request_repaint(); return;
         }
         if p_kind == Kind::Hltb {

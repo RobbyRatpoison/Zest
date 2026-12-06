@@ -5934,6 +5934,8 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
         pd_filter::art_leftovers::repair_once(&root, &home.map(|h| pd_filter::import_playdate::find_near(&h, near.as_deref())).unwrap_or_default());
+        // once: details Epic games missed while Epic's store refused Zest
+        pd_filter::sources::epic::queue_catch_up_once(&root);
     }
     let core = Core::new(&root, |w, h, rgba: Vec<u8>| {
         let px: Vec<u32> = rgba.chunks_exact(4).map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect();

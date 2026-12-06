@@ -252,13 +252,15 @@ fn host_install_path(prefix: Option<&std::path::Path>, loc: &str) -> String {
 pub struct EpicSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, token: Mutex<Option<(String, Instant)>>, tags: Mutex<HashMap<String, String>>,
     /// The store's GraphQL refusing in a row (HTTP 403), and until when it is left alone after too many: a sync asks once per game, and 650 refused requests
     /// helped nobody (seen 2026-11-30 on Windows and macOS).
-    store_refused: Mutex<(u32, Option<Instant>)> }
+    store_refused: Mutex<(u32, Option<Instant>)>,
+    /// Set when a store request got no answer because the store refused it or could not be reached (the catch-up stops on it).
+    store_unanswered: std::sync::atomic::AtomicBool }
 /// Refusals in a row before the store is left alone, and for how long.
 const STORE_REFUSALS: u32 = 5;
 const STORE_PAUSE: Duration = Duration::from_secs(600);
 
 impl EpicSource {
-    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { EpicSource { http, config_dir, db, token: Mutex::new(None), tags: Mutex::new(HashMap::new()), store_refused: Mutex::new((0, None)) } }
+    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { EpicSource { http, config_dir, db, token: Mutex::new(None), tags: Mutex::new(HashMap::new()), store_refused: Mutex::new((0, None)), store_unanswered: Default::default() } }
 
     // ---- native install (epic_install.rs does the files; these are the signed-in calls it needs)
 
@@ -418,11 +420,13 @@ impl EpicSource {
         Ok(r)
     }
     fn gql(&self, query: &str, vars: Value, timeout: u64) -> Option<Value> {
-        if let Some(until) = self.store_refused.lock().unwrap().1 { if Instant::now() < until { return None; } }
+        let unanswered = || self.store_unanswered.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(until) = self.store_refused.lock().unwrap().1 { if Instant::now() < until { unanswered(); return None; } }
         let body = json!({"query": query, "variables": vars}).to_string();
         match self.http.post(GRAPHQL, GQL_HEADERS, &body, Duration::from_secs(timeout)) {
             Ok(r) if r.status == 200 => { *self.store_refused.lock().unwrap() = (0, None); serde_json::from_str(&r.body).ok() }
             Ok(r) if r.status == 403 || r.status == 429 => {
+                unanswered();
                 let mut g = self.store_refused.lock().unwrap();
                 g.0 += 1;
                 if g.0 >= STORE_REFUSALS {
@@ -432,7 +436,7 @@ impl EpicSource {
                 None
             }
             Ok(r) => { log(&format!("Epic store: HTTP {}", r.status)); None }
-            Err(e) => { log(&format!("Epic store: not reachable ({e})")); None }
+            Err(e) => { log(&format!("Epic store: not reachable ({e})")); unanswered(); None }
         }
     }
     fn tag_names(&self) -> HashMap<String, String> {
@@ -463,6 +467,28 @@ impl EpicSource {
     }
     fn ratings(&self, namespace: &str) -> Vec<(&'static str, Sql)> {
         self.gql(RATINGS_QUERY, json!({"sandboxId": namespace, "locale": "en-US"}), 10).and_then(|b| b.pointer("/data/RatingsPolls/getProductResult").cloned()).and_then(|r| ratings_columns(&r)).unwrap_or_default()
+    }
+    /// Fills what one game is missing from the store, writing only into blanks. `Ok(true)` = something was filled; `Err` = the store did not answer.
+    fn fill_blanks(&self, conn: &rusqlite::Connection, appid: i64) -> Result<bool, RateLimited> {
+        let blank = |c: &str| format!("COALESCE({c}, '') IN ('', 0, '0')");
+        let sql = format!("SELECT COALESCE(name, ''), COALESCE(platform_ns, ''), {}, {}, {}, {}, review_percentage IS NULL AND COALESCE(review_score, '') = '' FROM games WHERE appid = ? AND platform = 'epic_games'",
+            blank("tags"), blank("platform_slug"), blank("release_date"), blank("short_description"));
+        let Ok((name, ns, tags, slug, release, desc, rating)) = conn.query_row(&sql, [appid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, bool>(6)?))) else { return Ok(false) };
+        if ns.is_empty() { return Ok(false); }
+        self.store_unanswered.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut out: Update = vec![];
+        if tags || slug || release || desc {
+            let d = self.store_data(&ns, Some(&name));
+            if let Some(v) = d.tags.filter(|_| tags) { out.push(("tags", Sql::Text(v))); }
+            if let Some(v) = d.slug.filter(|_| slug) { out.push(("platform_slug", Sql::Text(v))); }
+            if let Some(v) = d.release.filter(|_| release) { out.push(("release_date", Sql::Integer(v))); }
+            if let Some(v) = d.description.filter(|_| desc).map(|v| crate::steamweb::clean_description(&v)).filter(|v| !v.is_empty()) { out.push(("short_description", Sql::Text(v))); }
+        }
+        if rating { out.extend(self.ratings(&ns)); }
+        // what did arrive is kept even when a later request went unanswered
+        if let Err(e) = crate::jobs::apply(conn, appid, &out) { log(&format!("Epic details: database update failed for {appid}: {e}")); }
+        if self.store_unanswered.load(std::sync::atomic::Ordering::Relaxed) { return Err(RateLimited(None)); }
+        Ok(!out.is_empty())
     }
     fn catalog_url(ns: &str, ids: &[&str], dlc: bool) -> String {
         let mut u = format!("{CATALOG_URL}/{}/bulk/items?", enc(ns));
@@ -785,6 +811,60 @@ impl LibrarySource for EpicSource {
     }
 }
 
+/// `state.json`: the one-time catch-up has been queued.
+const CAUGHT_UP_KEY: &str = "epic_details_checked";
+
+/// Epic games of a library that lack something the store would have filled in.
+fn lacking(db: &std::path::Path) -> Vec<i64> {
+    let Ok(c) = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return vec![] };
+    let blank = |c: &str| format!("COALESCE({c}, '') IN ('', 0, '0')");
+    let sql = format!("SELECT appid FROM games WHERE platform = 'epic_games' AND COALESCE(platform_ns, '') <> '' AND ({} OR {} OR {} OR {} OR (review_percentage IS NULL AND COALESCE(review_score, '') = '')) ORDER BY appid",
+        blank("tags"), blank("platform_slug"), blank("release_date"), blank("short_description"));
+    let Ok(mut q) = c.prepare(&sql) else { return vec![] };
+    let Ok(rows) = q.query_map([], |r| r.get::<_, i64>(0)) else { return vec![] };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+/// Once per data folder: Epic's store refused Zest for a while, so games synced then lack details. They get a queued job, which the start resumes.
+pub fn queue_catch_up_once(root: &std::path::Path) {
+    let state = root.join("state.json");
+    let Some(mut v) = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v.is_object()) else { return };
+    if v[CAUGHT_UP_KEY].as_bool() == Some(true) { return; }
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let db = e.path();
+        if !db.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("games_") && n.ends_with(".db")) { continue; }
+        let games = lacking(&db);
+        if games.is_empty() { continue; }
+        log(&format!("Epic details: {} game(s) lack something from the store, queued", games.len()));
+        crate::pending_jobs::add(&db, "epic_details", "Epic details", None, &games);
+    }
+    v[CAUGHT_UP_KEY] = Value::Bool(true);
+    let _ = crate::account::write_json(&state, &v);
+}
+
+/// The catch-up job: one game at a time with `gap` between them. A game the store has nothing for counts as done. The first request the store does
+/// not answer ends the job as aborted, so what is left is tried again at the next start.
+pub fn catch_up(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, appids: Vec<i64>, gap: Duration, cancel: Cancel, on_event: Arc<dyn Fn(crate::jobs::Event) + Send + Sync>) -> crate::jobs::Counts {
+    let source = EpicSource::new(http, config_dir, db.clone());
+    let total = appids.len();
+    let mut c = crate::jobs::Counts::default();
+    let mut filled = 0;
+    for appid in appids {
+        if cancel.is_set() { break; }
+        let Ok(conn) = rusqlite::Connection::open(&db) else { c.aborted = true; break };
+        let _ = conn.busy_timeout(Duration::from_secs(10));
+        match source.fill_blanks(&conn, appid) {
+            Ok(got) => { filled += got as usize; c.done += 1; on_event(crate::jobs::Event::Done { appid, total }); }
+            Err(_) => { c.aborted = true; break; }
+        }
+        let end = Instant::now() + gap;
+        while !cancel.is_set() && Instant::now() < end { std::thread::sleep(Duration::from_millis(50)); }
+    }
+    c.cancelled = cancel.is_set();
+    log(&format!("Epic details: looked at {} of {total}, filled something in {filled}{}", c.done, if c.aborted { "; the store did not answer, the rest waits for the next start" } else { "" }));
+    c
+}
+
 #[cfg(test)]
 mod behaviour {
     use super::*;
@@ -914,6 +994,29 @@ mod behaviour {
         assert!(!site.asked.lock().unwrap().iter().any(|u| u.contains("/bulk/items")));
         let (s, site, d) = setup("assets500", Site { assets_status: 500, ..self::site() }, true);
         assert!(s.sync(&cx(&d, site), &mut |_| {}, &Cancel::new()).unwrap_err().contains("HTTP 500"));
+    }
+    #[test] fn the_catch_up_fills_only_blanks_runs_once_and_waits_when_refused() {
+        let (_, site, d) = setup("catchup", self::site(), false);
+        let db = d.join("games_1.db");
+        let make = || { let c = rusqlite::Connection::open(&db).unwrap(); c.execute_batch("DROP TABLE IF EXISTS games; CREATE TABLE games (appid INTEGER PRIMARY KEY, name TEXT, platform TEXT, platform_ns TEXT, platform_slug TEXT, tags TEXT, release_date INTEGER, short_description TEXT, review_score TEXT, review_percentage INT, weighted_percentage INT, total_reviews INT);
+            INSERT INTO games (appid, name, platform, platform_ns, tags) VALUES (-1, 'Game One', 'epic_games', 'ns1', 'Mine'); INSERT INTO games (appid, name, platform) VALUES (5, 'Other', 'steam');").unwrap(); c };
+        let c = make();
+        std::fs::write(d.join("state.json"), "{}").unwrap();
+        queue_catch_up_once(&d);
+        let pending = crate::pending_jobs::path_for(&db);
+        assert!(std::fs::read_to_string(&pending).unwrap().contains("epic_details"));
+        let _ = std::fs::remove_file(&pending); queue_catch_up_once(&d); assert!(!pending.exists(), "runs once");
+        let run = |site: Arc<Site>| catch_up(site, d.clone(), db.clone(), vec![-1], Duration::ZERO, Cancel::new(), Arc::new(|_| {}));
+        let counts = run(site.clone());
+        assert_eq!((counts.done, counts.aborted), (1, false));
+        let r: (String, String, String) = c.query_row("SELECT tags, platform_slug, short_description FROM games WHERE appid = -1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((r.0.as_str(), r.2.as_str()), ("Mine", "Blurb"), "what was there stays");
+        assert!(r.1.starts_with("game-one"));
+        let c = make();
+        let (_, refusing, _) = setup("catchup_refused", Site { gql_status: 403, ..self::site() }, false);
+        let counts = run(refusing);
+        assert_eq!((counts.done, counts.aborted), (0, true));
+        assert_eq!(c.query_row("SELECT COALESCE(short_description, '') FROM games WHERE appid = -1", [], |r| r.get::<_, String>(0)).unwrap(), "");
     }
     #[test] fn rescrape_reads_catalog_store_and_ratings_and_keeps_an_earlier_release_date() {
         let (s, site, d) = setup("rescrape", site(), true);
