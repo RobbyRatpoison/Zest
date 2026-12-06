@@ -103,7 +103,12 @@ pub const ROW_TOP: f32 = 12.0;
 pub fn row_height(card_w: u32) -> f32 { card_h(card_w) as f32 + CARD_GAP }
 
 struct Job { idx: usize, appid: i64, width: u32, blur: bool, epoch: u64 }
-struct Done { appid: i64, width: u32, blur: bool, epoch: u64, w: u32, h: u32, rgba: Vec<u8> }
+/// A finished decode, already turned into the toolkit's image by the worker (that conversion is a pass over every pixel: on the UI thread it cost
+/// 1 to 2 ms of a scrolling frame when several covers arrived together). `bytes` is the RGBA size, what the cache budget counts.
+struct Done<T> { appid: i64, width: u32, blur: bool, epoch: u64, img: T, bytes: usize }
+
+/// Builds the toolkit's image from (width, height, RGBA8 bytes); called on the decode threads and the UI thread.
+type Make<T> = Arc<dyn Fn(u32, u32, Vec<u8>) -> T + Send + Sync>;
 
 // pending-set key: a blurry placeholder and the sharp cover of the same size are different jobs
 fn pkey(appid: i64, width: u32, blur: bool) -> (i64, u32) { (appid, if blur { width | 0x8000_0000 } else { width }) }
@@ -542,10 +547,10 @@ fn decode_blur(shared: &Shared, job: &Job) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, image::imageops::resize(&small, w, h, image::imageops::FilterType::Triangle).into_raw()))
 }
 
-fn spawn_workers(shared: Arc<Shared>, covers: PathBuf, tx: Sender<Done>) {
+fn spawn_workers<T: Send + 'static>(shared: Arc<Shared>, covers: PathBuf, tx: Sender<Done<T>>, make: Make<T>) {
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     for _ in 0..n {
-        let (shared, covers, tx) = (shared.clone(), covers.clone(), tx.clone());
+        let (shared, covers, tx, make) = (shared.clone(), covers.clone(), tx.clone(), make.clone());
         std::thread::spawn(move || loop {
             let job = {
                 let mut q = shared.queue.lock().unwrap();
@@ -573,7 +578,8 @@ fn spawn_workers(shared: Arc<Shared>, covers: PathBuf, tx: Sender<Done>) {
             if let Some((w, h, rgba)) = out {
                 shared.decode_us.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
                 shared.decodes.fetch_add(1, Relaxed);
-                let _ = tx.send(Done { appid: job.appid, width: job.width, blur: job.blur, epoch: job.epoch, w, h, rgba });
+                let bytes = rgba.len();
+                let _ = tx.send(Done { appid: job.appid, width: job.width, blur: job.blur, epoch: job.epoch, img: make(w, h, rgba), bytes });
             } else {
                 shared.failed.lock().unwrap().insert((job.appid, job.width, job.blur));
                 shared.pending.lock().unwrap().remove(&pkey(job.appid, job.width, job.blur));
@@ -612,8 +618,8 @@ pub struct Core<T: Clone> {
     pub rows: Vec<Row>,
     idx_row: Vec<u32>,   // game index -> row (u32::MAX: hidden in a collapsed group)
     shared: Arc<Shared>,
-    rx: Receiver<Done>,
-    make: Box<dyn Fn(u32, u32, Vec<u8>) -> T>,
+    rx: Receiver<Done<T>>,
+    make: Make<T>,
     cache: HashMap<i64, Entry<T>>,
     bytes: usize,
     tiny: HashMap<i64, Entry<T>>,
@@ -625,9 +631,10 @@ pub struct Core<T: Clone> {
     speed: f32,                    // scroll speed in px/s, smoothed
 }
 
-impl<T: Clone> Core<T> {
+impl<T: Clone + Send + 'static> Core<T> {
     /// `make` builds the toolkit's image from (width, height, RGBA8 bytes).
-    pub fn new(root: &PathBuf, make: impl Fn(u32, u32, Vec<u8>) -> T + 'static) -> Self {
+    pub fn new(root: &PathBuf, make: impl Fn(u32, u32, Vec<u8>) -> T + Send + Sync + 'static) -> Self {
+        let make: Make<T> = Arc::new(make);
         println!("{:<34} RSS {:4} MB", "start", rss_mb());
         ensure_packs(root);
         let games = load_games(root);
@@ -641,10 +648,10 @@ impl<T: Clone> Core<T> {
             cv: Condvar::new(), epoch: AtomicU64::new(0), keep_lo: AtomicUsize::new(0), keep_hi: AtomicUsize::new(60),
             center: AtomicUsize::new(0), decode_us: AtomicU64::new(0), decodes: AtomicU64::new(0),
             preview: RwLock::new(preview), tiers: RwLock::new(tiers), failed: Mutex::new(HashSet::new()) });
-        let (tx, rx) = channel::<Done>();
-        spawn_workers(shared.clone(), covers_dir(root), tx);
+        let (tx, rx) = channel::<Done<T>>();
+        spawn_workers(shared.clone(), covers_dir(root), tx, make.clone());
         let index_of = games.iter().enumerate().map(|(i, g)| (g.appid, i)).collect();
-        let mut core = Core { games, index_of, cols: 6, card_w: 200, sections: Vec::new(), rows: Vec::new(), idx_row: Vec::new(), shared, rx, make: Box::new(make), cache: HashMap::new(), bytes: 0,
+        let mut core = Core { games, index_of, cols: 6, card_w: 200, sections: Vec::new(), rows: Vec::new(), idx_row: Vec::new(), shared, rx, make, cache: HashMap::new(), bytes: 0,
                tiny: HashMap::new(), tiny_bytes: 0, tick: 0, quick: HashMap::new(), last_view: None, instant_left: 0, speed: 0.0 };
         core.rebuild_rows();
         core
@@ -876,8 +883,7 @@ impl<T: Clone> Core<T> {
         while let Ok(d) = self.rx.try_recv() {
             self.shared.pending.lock().unwrap().remove(&pkey(d.appid, d.width, d.blur));
             if d.epoch != epoch { continue; }
-            let bytes = d.rgba.len();
-            let img = (self.make)(d.w, d.h, d.rgba);
+            let (bytes, img) = (d.bytes, d.img);
             // the budget always fits the whole window, whatever the card size
             let window = (hi.saturating_sub(lo) + 1) * bytes * 3 / 2;
             let entry = Entry { width: d.width, img, bytes, tick: self.tick };
