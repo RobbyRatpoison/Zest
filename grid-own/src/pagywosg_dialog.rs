@@ -331,7 +331,7 @@ impl PagDialog {
                 let opts: Vec<(String, String)> = saved.iter().map(|n| (n.clone(), n.clone())).collect();
                 let shown = if self.refresh_pick.is_empty() { "Refresh a saved filter..." } else { self.refresh_pick.as_str() }.to_string();
                 if let Some(p) = FilterDialog::combo(ui, egui::Id::new("pag_refresh"), &shown, &opts, 17.0 * r, r) { self.refresh_pick = p; }
-                if ui_kit::button(ui, "Refresh", Kind::Plain, accent, r).clicked() && !self.refresh_pick.is_empty() && !matches!(self.phase, Phase::Loading(_)) {
+                if ui_kit::button_h(ui, "Refresh", Kind::Plain, accent, r, 2.6).clicked() && !self.refresh_pick.is_empty() && !matches!(self.phase, Phase::Loading(_)) {
                     let name = self.refresh_pick.clone();
                     let spec = self.env.saved.get(&name).and_then(|e| pd_filter::pagywosg_filter::spec_of(e.get("tree").unwrap_or(e)));
                     match spec {
@@ -353,7 +353,7 @@ impl PagDialog {
         if !matches!(self.phase, Phase::Ready) && self.auto.is_none() { return; }
         ui.add_space(0.3 * r);
         egui::ScrollArea::vertical().max_height((screen_h - 24.0 * r).max(14.0 * r)).auto_shrink([false, true]).show(ui, |ui| {
-            for pool in 0..2 { self.criteria(ui, r, accent, pool); ui.add_space(0.6 * r); ui.separator(); ui.add_space(0.4 * r); }
+            for pool in 0..2 { self.criteria(ui, r, accent, pool, out); ui.add_space(0.6 * r); ui.separator(); ui.add_space(0.4 * r); }
             self.personal_ui(ui, r);
             self.group_and_status_ui(ui, r, accent, out);
         });
@@ -370,10 +370,11 @@ impl PagDialog {
     }
 
     /// One pool: wins-only (0) or all games (1).
-    fn criteria(&mut self, ui: &mut Ui, r: f32, accent: Color32, pool: usize) {
+    fn criteria(&mut self, ui: &mut Ui, r: f32, accent: Color32, pool: usize, out: &mut PagOut) {
         let (title, sub) = if pool == 0 { ("CRITERIA: WINS ONLY", "only applies to games won on SteamGifts") } else { ("CRITERIA: ALL GAMES", "applies to your whole library") };
         ui.horizontal(|ui| { ui.label(RichText::new(title).strong().size(0.8 * r).color(if pool == 0 { accent } else { TEXT() })); ui.label(RichText::new(sub).italics().size(0.78 * r).color(MUTED())); });
         if pool == 0 {
+            self.sg_group_ui(ui, r, out);
             ui.horizontal_wrapped(|ui| {
                 let n = self.gifts.len();
                 let was = self.santa_on;
@@ -440,8 +441,10 @@ impl PagDialog {
         ui.add_space(0.4 * r);
     }
 
-    fn group_and_status_ui(&mut self, ui: &mut Ui, r: f32, accent: Color32, out: &mut PagOut) {
-        ui.horizontal_wrapped(|ui| {
+    /// Which group holds the SteamGifts wins, by the wins-only criteria it belongs to.
+    fn sg_group_ui(&mut self, ui: &mut Ui, r: f32, out: &mut PagOut) {
+        // one row, not a wrapping one: the label sits at the dropdown's vertical center
+        ui.horizontal(|ui| {
             ui.label(ui_kit::muted("SteamGifts wins group", 0.85 * r));
             let none = "(none: no SteamGifts wins)".to_string();
             let mut opts = vec![(String::new(), none.clone())];
@@ -455,6 +458,9 @@ impl PagDialog {
             }
         });
         if self.sg_group.is_none() && !self.santa_on { ui.label(RichText::new("Without a wins group, the wins-only criteria cannot match anything.").size(0.8 * r).color(BAD)); }
+    }
+
+    fn group_and_status_ui(&mut self, ui: &mut Ui, r: f32, accent: Color32, out: &mut PagOut) {
         ui.horizontal_wrapped(|ui| {
             ui.label(ui_kit::muted("Completion status", 0.85 * r));
             for s in STATUSES {
