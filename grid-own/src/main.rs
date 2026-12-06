@@ -4938,16 +4938,25 @@ impl Own {
                 // The finished page with its covers, kept while nothing on it moves: an idle frame (the clock ticking) is then one copy
                 // instead of drawing and scaling every cover again (about 4 ms at 1600 x 900). Which games sit where, their outlines and the
                 // corner rounding are part of the key; a cover arriving or changing drops it (`covers_changed`).
+                // A card zooming on hover starts from that copy too, and only the area it can reach is drawn again (`repaint_cards_in`).
                 if covers_changed { hs.cards = None; }
-                let still = settled && !sliding && hs.hover.is_empty() && hs.covers.pending() == 0;
-                let cards_key = still.then(|| {
+                let calm = settled && !sliding && hs.covers.pending() == 0;
+                let still = calm && hs.hover.is_empty();
+                let cards_key = calm.then(|| {
                     let at = boxes.iter().flat_map(|b| b.cards.iter()).fold(0usize, |a, c| a.wrapping_mul(1_000_003).wrapping_add((c.appid as usize) ^ ((c.x as usize) << 20) ^ ((c.y as usize) << 34) ^ ((c.w as usize) << 48) ^ (c.h as usize).rotate_left(56)));
                     (key, at, Arc::as_ptr(&hs.data.home_outlines) as usize, card_radius() as usize)
                 });
+                let base_ok = hs.base.as_ref().map_or(false, |(k, px)| *k == key && px.len() == buffer.len());
                 match (&hs.cards, cards_key) {
-                    (Some((k, px)), Some(ck)) if *k == ck && px.len() == buffer.len() => {
+                    (Some((k, px)), Some(ck)) if *k == ck && px.len() == buffer.len() && (still || base_ok) => {
                         buffer.copy_from_slice(px);
                         home::prefetch_neighbours(&boxes, &hs.data, &hs.shelf_pos, &mut hs.covers);
+                        if !still {
+                            let base = &hs.base.as_ref().unwrap().1;
+                            for c in boxes.iter().flat_map(|b| b.cards.iter()).filter(|c| hs.hover.contains_key(&c.appid)) {
+                                home::repaint_cards_in(buffer, base, bg, w, &boxes, &mut hs.covers, settled, &hs.hover, &hs.data.home_outlines, home::card_reach(c));
+                            }
+                        }
                     }
                     _ => {
                         match &hs.base {
@@ -4959,7 +4968,7 @@ impl Own {
                         home::prefetch_neighbours(&boxes, &hs.data, &hs.shelf_pos, &mut hs.covers);   // before the visible ones: the decode queue is last in, first out
                         home::paint_cards(buffer, bg, w, drawn.as_deref().unwrap_or(&boxes), &mut hs.covers, settled, &hs.hover, &hs.data.home_outlines);
                         // kept only when drawing it asked for no cover that is not there yet
-                        hs.cards = match cards_key { Some(ck) if hs.covers.pending() == 0 => { let mut v = hs.cards.take().map(|c| c.1).unwrap_or_default(); v.clear(); v.extend_from_slice(buffer); Some((ck, v)) } _ => None };
+                        hs.cards = match cards_key { Some(ck) if still && hs.covers.pending() == 0 => { let mut v = hs.cards.take().map(|c| c.1).unwrap_or_default(); v.clear(); v.extend_from_slice(buffer); Some((ck, v)) } _ => None };
                     }
                 }
             }

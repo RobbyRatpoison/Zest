@@ -1402,39 +1402,96 @@ pub fn prefetch_neighbours(boxes: &[ShelfBox], data: &HomeData, pos: &HashMap<us
 /// The covers, over a buffer that already holds the panels (cheap enough to redo every frame of the hover animation).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_cards(buf: &mut [u32], bg: &[u32], stride: usize, boxes: &[ShelfBox], covers: &mut Covers, settled: bool, hover: &HashMap<i64, f32>, outlined: &HashMap<i64, (u8, u8, u8)>) {
-    use crate::theme::shade;
-    for b in boxes {
-        for c in &b.cards {
-            // the cover sits at 95% inside its card box
-            let grow = hover.get(&c.appid).copied().unwrap_or(0.0);
-            let scale = 0.95 + 0.05 * (grow * (2.0 - grow));   // ease-out
-            let (iw, ih) = ((c.w as f32 * scale).round() as i32, (c.h as f32 * scale).round() as i32);
-            let (ix, iy) = (c.x + (c.w - iw) / 2, c.y + (c.h - ih) / 2);
-            // without a status outline the cover takes the outline's room too
-            let spill = if outlined.contains_key(&c.appid) { 0 } else { crate::OUTLINE_W as i32 };
-            let (ix, iy, iw, ih) = (ix - spill, iy - spill, iw + 2 * spill, ih + 2 * spill);
-            let w = (c.w as f32 * 0.95).round() as u32;   // covers are decoded at the resting size
-            if settled || b.clip.is_some() { covers.request(c.appid, w); }   // a sliding card needs its image now, not once the slide is over
-            let img = covers.get(c.appid, w);
-            // a sliding card is cut off at its shelf's content area: what it covered outside is put back
-            let saved: Option<(i32, i32, i32, Vec<u32>)> = b.clip.filter(|(c0, c1)| ix < *c0 || ix + iw > *c1).map(|_| {
-                let (x0, x1) = (ix.max(0), (ix + iw).min(stride as i32));
-                let mut v = Vec::new();
-                for row in iy.max(0)..(iy + ih).max(0) { let o = row as usize * stride; if o + x1.max(x0) as usize <= buf.len() { v.extend_from_slice(&buf[o + x0 as usize..o + x1.max(x0) as usize]); } }
-                (x0, x1.max(x0), iy.max(0), v)
-            });
-            if img.is_none() && b.clip.is_some() { covers.note_blank(c.appid, w); }
-            if img.is_none() { map_rect(buf, bg, stride, ix, iy, iw, ih, |p| (shade(p) & 0x00fe_fefe) / 2 + 0x0008_0a12); }
-            paint_op(buf, 0, stride, &Op { x: ix as i64, y: iy as i64, w: iw as i64, h: ih as i64, img });
-            round_corners(buf, stride, ix, iy, iw, ih, crate::spilled_radius(spill), &|i| shade(bg[i]));
-            if let (Some((c0, c1)), Some((x0, x1, y0, v))) = (b.clip, saved) {
-                let wd = (x1 - x0) as usize;
-                if wd > 0 { for (k, line) in v.chunks(wd).enumerate() { let o = (y0 as usize + k) * stride; for (j, px) in line.iter().enumerate() { let x = x0 + j as i32; if x < c0 || x >= c1 { buf[o + x as usize] = *px; } } } }
-            }
-        }
+    for b in boxes { for c in &b.cards { paint_card(buf, bg, stride, b, c, covers, settled, hover, outlined); } }
+}
+
+/// The most a card can cover: its whole box (fully grown on hover) plus the outline's room it takes when it has no outline.
+pub fn card_reach(c: &CardBox) -> (i32, i32, i32, i32) {
+    let s = crate::OUTLINE_W as i32;
+    (c.x - s, c.y - s, c.x + c.w + s, c.y + c.h + s)
+}
+
+/// Redraw only `clip` (x0, y0, x1, y1) of a page whose other pixels are already right: `base` (the page without covers) is put back
+/// there, then every card reaching into it is drawn again, in order, and whatever those cards drew outside `clip` is undone. Used for a
+/// card zooming on hover over the finished page kept by `home_frame`; the result is the same as drawing every card.
+pub fn repaint_cards_in(buf: &mut [u32], base: &[u32], bg: &[u32], stride: usize, boxes: &[ShelfBox], covers: &mut Covers, settled: bool, hover: &HashMap<i64, f32>, outlined: &HashMap<i64, (u8, u8, u8)>, clip: (i32, i32, i32, i32)) {
+    let rows = (buf.len() / stride.max(1)) as i32;
+    let (x0, y0, x1, y1) = (clip.0.max(0), clip.1.max(0), clip.2.min(stride as i32), clip.3.min(rows));
+    if x0 >= x1 || y0 >= y1 { return; }
+    let meets = |r: (i32, i32, i32, i32)| r.0 < x1 && r.2 > x0 && r.1 < y1 && r.3 > y0;
+    // the area the redrawn cards can touch, kept so what they draw outside `clip` can be put back
+    let (mut ox0, mut oy0, mut ox1, mut oy1) = (x0, y0, x1, y1);
+    for c in boxes.iter().flat_map(|b| b.cards.iter()) { let r = card_reach(c); if meets(r) { ox0 = ox0.min(r.0); oy0 = oy0.min(r.1); ox1 = ox1.max(r.2); oy1 = oy1.max(r.3); } }
+    let (ox0, oy0, ox1, oy1) = (ox0.max(0) as usize, oy0.max(0) as usize, (ox1.min(stride as i32)) as usize, (oy1.min(rows)) as usize);
+    let ow = ox1 - ox0;
+    let mut kept: Vec<u32> = Vec::with_capacity(ow * (oy1 - oy0));
+    for y in oy0..oy1 { kept.extend_from_slice(&buf[y * stride + ox0..y * stride + ox1]); }
+    for y in y0 as usize..y1 as usize { let o = y * stride; buf[o + x0 as usize..o + x1 as usize].copy_from_slice(&base[o + x0 as usize..o + x1 as usize]); }
+    for b in boxes { for c in &b.cards { if meets(card_reach(c)) { paint_card(buf, bg, stride, b, c, covers, settled, hover, outlined); } } }
+    for (k, y) in (oy0..oy1).enumerate() {
+        let (o, line) = (y * stride, &kept[k * ow..(k + 1) * ow]);
+        let inside = (y as i32) >= y0 && (y as i32) < y1;
+        for (j, px) in line.iter().enumerate() { let x = (ox0 + j) as i32; if !(inside && x >= x0 && x < x1) { buf[o + ox0 + j] = *px; } }
     }
 }
 
+fn paint_card(buf: &mut [u32], bg: &[u32], stride: usize, b: &ShelfBox, c: &CardBox, covers: &mut Covers, settled: bool, hover: &HashMap<i64, f32>, outlined: &HashMap<i64, (u8, u8, u8)>) {
+    use crate::theme::shade;
+    // the cover sits at 95% inside its card box
+    let grow = hover.get(&c.appid).copied().unwrap_or(0.0);
+    let scale = 0.95 + 0.05 * (grow * (2.0 - grow));   // ease-out
+    let (iw, ih) = ((c.w as f32 * scale).round() as i32, (c.h as f32 * scale).round() as i32);
+    let (ix, iy) = (c.x + (c.w - iw) / 2, c.y + (c.h - ih) / 2);
+    // without a status outline the cover takes the outline's room too
+    let spill = if outlined.contains_key(&c.appid) { 0 } else { crate::OUTLINE_W as i32 };
+    let (ix, iy, iw, ih) = (ix - spill, iy - spill, iw + 2 * spill, ih + 2 * spill);
+    let w = (c.w as f32 * 0.95).round() as u32;   // covers are decoded at the resting size
+    if settled || b.clip.is_some() { covers.request(c.appid, w); }   // a sliding card needs its image now, not once the slide is over
+    let img = covers.get(c.appid, w);
+    // a sliding card is cut off at its shelf's content area: what it covered outside is put back
+    let saved: Option<(i32, i32, i32, Vec<u32>)> = b.clip.filter(|(c0, c1)| ix < *c0 || ix + iw > *c1).map(|_| {
+        let (x0, x1) = (ix.max(0), (ix + iw).min(stride as i32));
+        let mut v = Vec::new();
+        for row in iy.max(0)..(iy + ih).max(0) { let o = row as usize * stride; if o + x1.max(x0) as usize <= buf.len() { v.extend_from_slice(&buf[o + x0 as usize..o + x1.max(x0) as usize]); } }
+        (x0, x1.max(x0), iy.max(0), v)
+    });
+    if img.is_none() && b.clip.is_some() { covers.note_blank(c.appid, w); }
+    if img.is_none() { map_rect(buf, bg, stride, ix, iy, iw, ih, |p| (shade(p) & 0x00fe_fefe) / 2 + 0x0008_0a12); }
+    paint_op(buf, 0, stride, &Op { x: ix as i64, y: iy as i64, w: iw as i64, h: ih as i64, img });
+    round_corners(buf, stride, ix, iy, iw, ih, crate::spilled_radius(spill), &|i| shade(bg[i]));
+    if let (Some((c0, c1)), Some((x0, x1, y0, v))) = (b.clip, saved) {
+        let wd = (x1 - x0) as usize;
+        if wd > 0 { for (k, line) in v.chunks(wd).enumerate() { let o = (y0 as usize + k) * stride; for (j, px) in line.iter().enumerate() { let x = x0 + j as i32; if x < c0 || x >= c1 { buf[o + x as usize] = *px; } } } }
+    }
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+    #[test] fn a_zooming_card_redrawn_in_place_matches_a_full_redraw() {
+        let (w, h) = (420usize, 200usize);
+        let bg: Vec<u32> = (0..w * h).map(|i| ((i * 2654435761) as u32) & 0x00ff_ffff).collect();
+        let base: Vec<u32> = bg.iter().map(|p| crate::theme::shade(*p)).collect();
+        // two shelves of cards side by side, boxes touching (as on Home), some with an outline (no spill) and some without
+        let card = |appid: i64, x: i32, y: i32| CardBox { appid, name: String::new(), x, y, w: 60, h: 84 };
+        let shelf = |idx: usize, y: i32, first: i64| ShelfBox { idx, x: 0, y, w: w as i32, h: 90, label_y: y, cards: (0..6).map(|k| card(first + k, 5 + 60 * k as i32, y + 3)).collect(), widget: None, pie: None, off: 0, fit: 6, total: 6, clip: None };
+        let boxes = vec![shelf(0, 5, 1), shelf(1, 92, 11)];
+        let outlined: HashMap<i64, (u8, u8, u8)> = [(2, (1, 2, 3)), (12, (1, 2, 3)), (14, (1, 2, 3))].into_iter().collect();
+        let mut covers = Covers::new(std::env::temp_dir().join("zest-no-covers-here"));
+        let mut still = base.clone();
+        paint_cards(&mut still, &bg, w, &boxes, &mut covers, false, &HashMap::new(), &outlined);
+        for hover in [vec![(3, 1.0)], vec![(1, 0.4), (2, 1.0)], vec![(13, 0.7), (12, 0.2), (6, 1.0)], vec![(11, 1.0), (16, 0.5), (3, 0.9)]] {
+            let hover: HashMap<i64, f32> = hover.into_iter().collect();
+            let mut full = base.clone();
+            paint_cards(&mut full, &bg, w, &boxes, &mut covers, false, &hover, &outlined);
+            let mut part = still.clone();
+            for c in boxes.iter().flat_map(|b| b.cards.iter()).filter(|c| hover.contains_key(&c.appid)) {
+                repaint_cards_in(&mut part, &base, &bg, w, &boxes, &mut covers, false, &hover, &outlined, card_reach(c));
+            }
+            assert!(part == full, "hover {hover:?}: {} pixels differ", part.iter().zip(&full).filter(|(a, b)| a != b).count());
+        }
+    }
+}
 
 #[cfg(test)]
 mod write_tests {
