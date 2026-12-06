@@ -303,7 +303,7 @@ pub fn chevron(ui: &mut Ui, open: bool, r: f32) -> egui::Response {
 /// `button` with the height (in rem) the caller wants: a row of buttons of different kinds can be made the same height.
 pub fn button_h(ui: &mut Ui, text: &str, kind: Kind, accent: Color32, r: f32, height_rem: f32) -> egui::Response {
     let size = 0.85 * r;
-    let galley = ui.painter().layout_no_wrap(text.to_string(), crate::theme::bold(size), Color32::PLACEHOLDER);
+    let galley = ui.painter().layout_no_wrap(text.to_uppercase(), crate::theme::bold(size), Color32::PLACEHOLDER);   // buttons are uppercase like the rest of the UI, whatever the caller wrote
     // PlayDate's buttons are about 3.1rem tall (3.3rem for the main action of a dialog); the text is the same size as before
     let want_h = height_rem * r;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0 * size * 1.2, (galley.size().y + 2.0 * size * 0.5).max(want_h)), Sense::click());

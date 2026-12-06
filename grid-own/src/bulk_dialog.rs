@@ -116,7 +116,7 @@ impl BulkDialog {
             // tab strip: three equal tabs over a rule (Edit, Re-scrape, Date Importer)
             let (strip, _) = ui.allocate_exact_size(Vec2::new(w, 2.4 * r), Sense::hover());
             ui.painter().line_segment([strip.left_bottom(), strip.right_bottom()], Stroke::new(2.0_f32, crate::ui_kit::EDGE()));
-            for (i, t) in ["Edit", "Re-scrape", "Date Importer"].iter().enumerate() {
+            for (i, t) in ["EDIT", "RE-SCRAPE", "DATE IMPORTER"].iter().enumerate() {
                 let cell = egui::Rect::from_min_size(strip.min + Vec2::new(w / 3.0 * i as f32, 0.0), Vec2::new(w / 3.0, 2.4 * r));
                 let resp = ui.interact(cell, egui::Id::new(("bulk_tab", i)), Sense::click());
                 let on = i == self.tab;

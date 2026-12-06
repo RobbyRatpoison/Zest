@@ -299,7 +299,7 @@ impl EditDialog {
                     ui.spacing_mut().item_spacing = Vec2::new(0.9 * r, 0.3 * r);
                     // tabs
                     ui.horizontal(|ui| {
-                        for (t, label) in [(Tab::Stats, "Stats"), (Tab::Info, "Info")] {
+                        for (t, label) in [(Tab::Stats, "STATS"), (Tab::Info, "INFO")] {
                             let on = self.tab == t;
                             let g = ui.painter().layout_no_wrap(label.to_string(), crate::theme::bold(0.85 * r), Color32::PLACEHOLDER);
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 3.0 * r, 2.3 * r), Sense::click());
@@ -669,12 +669,12 @@ impl EditDialog {
 
     fn art_panel(&mut self, ui: &mut Ui, w: f32, r: f32, out: &mut EditOut) {
         let accent = ui_kit::accent();
-        const KINDS: [&str; 3] = ["Vertical", "Horizontal", "Icon"];
+        const KINDS: [&str; 3] = ["VERTICAL", "HORIZONTAL", "ICON"];
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.4 * r;
             for (i, label) in KINDS.iter().enumerate() {
                 let on = i == self.art_kind;
-                let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(0.72 * r), Color32::PLACEHOLDER);
+                let g = ui.painter().layout_no_wrap(label.to_string(), crate::theme::bold(0.68 * r), Color32::PLACEHOLDER);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 1.4 * r, 1.7 * r), Sense::click());
                 if on { ui.painter().rect_filled(rect, (0.25 * r) as u8, accent); } else { ui.painter().rect_stroke(rect, (0.25 * r) as u8, Stroke::new(1.0_f32, ui_kit::EDGE()), egui::StrokeKind::Inside); }
                 ui.painter().galley(rect.center() - g.size() / 2.0, g, if on { ui_kit::surface() } else { MUTED() });

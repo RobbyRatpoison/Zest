@@ -204,9 +204,9 @@ impl FilterDialog {
                 // header end: Simple / Advanced
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let g = ui.painter().layout_no_wrap("Advanced".into(), FontId::proportional(0.8 * r), Color32::WHITE).size();
+                    let g = ui.painter().layout_no_wrap("ADVANCED".into(), FontId::proportional(0.8 * r), Color32::WHITE).size();
                     let adv_now = cell.borrow().adv_mode;
-                    for (label, is_adv) in [("Advanced", true), ("Simple", false)] {
+                    for (label, is_adv) in [("ADVANCED", true), ("SIMPLE", false)] {
                         let w = if is_adv { g.x + 1.75 * r } else { g.x + 1.4 * r };
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 1.9 * r), Sense::click());
                         let on = adv_now == is_adv;
