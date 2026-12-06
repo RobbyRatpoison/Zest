@@ -12,8 +12,20 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-pub const BUDGET_BYTES: usize = 48 * 1024 * 1024;        // floors: each grows to fit the whole prefetch window
-pub const TINY_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+/// How much the cover caches keep beyond the covers in the prefetch window (which they always fit, whatever the card size).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keep {
+    /// sharp covers: at least this many screens' worth (the one shown included), so scrolling back a little finds them still decoded
+    pub screens: usize,
+    /// and at least these many bytes of sharp covers and of placeholders (a machine with memory to spare keeps more of the way back)
+    pub bytes: usize, pub tiny_bytes: usize,
+}
+impl Keep {
+    /// A machine with memory to spare: what Zest always kept before it looked at the machine.
+    pub const ROOMY: Keep = Keep { screens: 3, bytes: 48 * 1024 * 1024, tiny_bytes: 24 * 1024 * 1024 };
+    /// Less memory (16 GB or less, the Steam Deck): three screens of covers, placeholders only for the prefetch window.
+    pub const LEAN: Keep = Keep { screens: 3, bytes: 0, tiny_bytes: 0 };
+}
 pub const AHEAD_ROWS: usize = 3;
 pub const BEHIND_ROWS: usize = 1;
 pub const MAX_EXTRA_AHEAD_ROWS: usize = 8;
@@ -629,6 +641,8 @@ pub struct Core<T: Clone> {
     last_view: Option<(f32, Instant)>,
     instant_left: u32,             // on-the-spot previews still allowed this frame (they cost main-thread time)
     speed: f32,                    // scroll speed in px/s, smoothed
+    keep: Keep,
+    vis_cards: usize,              // cards on one screen, for `keep.screens`
 }
 
 impl<T: Clone + Send + 'static> Core<T> {
@@ -652,10 +666,13 @@ impl<T: Clone + Send + 'static> Core<T> {
         spawn_workers(shared.clone(), covers_dir(root), tx, make.clone());
         let index_of = games.iter().enumerate().map(|(i, g)| (g.appid, i)).collect();
         let mut core = Core { games, index_of, cols: 6, card_w: 200, sections: Vec::new(), rows: Vec::new(), idx_row: Vec::new(), shared, rx, make, cache: HashMap::new(), bytes: 0,
-               tiny: HashMap::new(), tiny_bytes: 0, tick: 0, quick: HashMap::new(), last_view: None, instant_left: 0, speed: 0.0 };
+               tiny: HashMap::new(), tiny_bytes: 0, tick: 0, quick: HashMap::new(), last_view: None, instant_left: 0, speed: 0.0, keep: Keep::ROOMY, vis_cards: 0 };
         core.rebuild_rows();
         core
     }
+
+    /// How much to keep beyond the prefetch window (see `Keep`); takes effect as covers arrive.
+    pub fn set_keep(&mut self, keep: Keep) { self.keep = keep; }
 
     /// Swap in a different game list (a new filter or sort); covers already decoded stay cached by appid.
     /// `sections` groups it (empty = one ungrouped list); sections must tile `games` in order.
@@ -839,16 +856,34 @@ impl<T: Clone + Send + 'static> Core<T> {
         if self.games.is_empty() || self.rows.is_empty() { return; }
         self.instant_left = INSTANT_PREVIEWS_PER_FRAME;
         let now = Instant::now();
+        let moved = self.last_view.map_or(true, |(py, _)| (y - py).abs() >= 0.5);
         if let Some((py, pt)) = self.last_view {
             let dt = now.duration_since(pt).as_secs_f32();
             if dt > 0.0005 { let v = (y - py).abs() / dt; self.speed = if v > self.speed { v } else { self.speed * 0.9 + v * 0.1 }; }
         }
         self.last_view = Some((y, now));
         // look further ahead the faster the scroll (about 0.35 s of travel), within a memory cap
-        let extra = ((self.speed * 0.35 / row_height(self.card_w)).ceil() as usize).min(MAX_EXTRA_AHEAD_ROWS);
+        // (none once the view rests: the smoothed speed only decays as frames come, and a resting page draws few)
+        let extra = if moved { ((self.speed * 0.35 / row_height(self.card_w)).ceil() as usize).min(MAX_EXTRA_AHEAD_ROWS) } else { 0 };
         let (ahead_rows, behind_rows) = (AHEAD_ROWS + extra, BEHIND_ROWS);
         let (back, ahead) = if dir >= 0 { (behind_rows, ahead_rows) } else { (ahead_rows, behind_rows) };
         self.want_rows(y, view_h, back, ahead, true);
+        // the covers a fast scroll fetched far ahead are let go once it stops, not only when the next cover arrives
+        if !moved { self.evict(); }
+    }
+
+    /// Bring both caches down to their budgets (see `poll`), keeping the window.
+    fn evict(&mut self) {
+        let (lo, hi) = (self.shared.keep_lo.load(Relaxed), self.shared.keep_hi.load(Relaxed));
+        let n = hi.saturating_sub(lo) + 1;
+        if let Some(avg) = self.bytes.checked_div(self.cache.len()) {
+            let budget = self.keep.bytes.max(n * avg * 3 / 2).max(self.keep.screens * self.vis_cards * avg);
+            if self.bytes > budget { evict_outside(&mut self.cache, &mut self.bytes, budget, lo, hi, &self.index_of); }
+        }
+        if let Some(avg) = self.tiny_bytes.checked_div(self.tiny.len()) {
+            let budget = self.keep.tiny_bytes.max(n * avg * 3 / 2);
+            if self.tiny_bytes > budget { evict_outside(&mut self.tiny, &mut self.tiny_bytes, budget, lo, hi, &self.index_of); }
+        }
     }
 
     /// While the grid is not on screen: get only the covers it would show at `y` decoded, sharp (no placeholders, no rows ahead),
@@ -862,6 +897,7 @@ impl<T: Clone + Send + 'static> Core<T> {
         let cols = self.cols;
         let vis = self.rows_in(y, y + view_h);
         let (first, last) = (vis.start.min(self.rows.len() - 1), vis.end.saturating_sub(1).min(self.rows.len() - 1));
+        self.vis_cards = self.rows[first..=last].iter().map(|r| r.count).sum();
         let span = first.saturating_sub(back)..=(last + ahead).min(self.rows.len() - 1);
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         for r in &self.rows[span] { if r.count > 0 { lo = lo.min(r.first); hi = hi.max(r.first + r.count - 1); } }
@@ -897,17 +933,18 @@ impl<T: Clone + Send + 'static> Core<T> {
             let (bytes, img) = (d.bytes, d.img);
             // the budget always fits the whole window, whatever the card size
             let window = (hi.saturating_sub(lo) + 1) * bytes * 3 / 2;
+            let screens = self.keep.screens * self.vis_cards * bytes;
             let entry = Entry { width: d.width, img, bytes, tick: self.tick };
             if d.blur {
                 if let Some(old) = self.tiny.insert(d.appid, entry) { self.tiny_bytes -= old.bytes; }
                 self.tiny_bytes += bytes;
-                evict_outside(&mut self.tiny, &mut self.tiny_bytes, TINY_BUDGET_BYTES.max(window), lo, hi, &self.index_of);
+                evict_outside(&mut self.tiny, &mut self.tiny_bytes, self.keep.tiny_bytes.max(window), lo, hi, &self.index_of);
             } else {
                 if let Some(old) = self.cache.insert(d.appid, entry) { self.bytes -= old.bytes; }
                 self.bytes += bytes;
                 // the sharp cover is here: its blurry placeholder is no longer needed
                 if let Some(t) = self.tiny.remove(&d.appid) { self.tiny_bytes -= t.bytes; }
-                evict_outside(&mut self.cache, &mut self.bytes, BUDGET_BYTES.max(window), lo, hi, &self.index_of);
+                evict_outside(&mut self.cache, &mut self.bytes, self.keep.bytes.max(window).max(screens), lo, hi, &self.index_of);
             }
             if let Some(&i) = self.index_of.get(&d.appid) { changed.push(i); }
         }

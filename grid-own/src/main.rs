@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 mod card_actions;
+mod machine;
 mod pick_page;
 mod ui_kit;
 mod edit_dialog;
@@ -1893,6 +1894,7 @@ impl Own {
             let px: Vec<u32> = rgba.chunks_exact(4).map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect();
             Arc::new(Pixels { w: w as usize, h: h as usize, px })
         });
+        self.core.set_keep(machine::cover_keep());
         self.lib_loaded = false;
         self.lib_warm = false;
         self.layer.valid = false;
@@ -6047,10 +6049,11 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         // once: details Epic games missed while Epic's store refused Zest
         pd_filter::sources::epic::queue_catch_up_once(&root);
     }
-    let core = Core::new(&root, |w, h, rgba: Vec<u8>| {
+    let mut core = Core::new(&root, |w, h, rgba: Vec<u8>| {
         let px: Vec<u32> = rgba.chunks_exact(4).map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect();
         Arc::new(Pixels { w: w as usize, h: h as usize, px })
     });
+    core.set_keep(machine::cover_keep());
     let wheel: f32 = arg("--wheel").and_then(|v| v.parse().ok()).unwrap_or(150.0);   // pixels per wheel click (egui default: 40)
     ctx.options_mut(|o| o.input_options.line_scroll_speed = wheel);
     ctx.all_styles_mut(|s| s.interaction.select_word_on_press = true);
