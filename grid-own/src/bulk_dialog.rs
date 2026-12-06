@@ -311,9 +311,8 @@ impl BulkDialog {
             let apply = egui::Rect::from_min_size(row.min, Vec2::new(bw * 2.0, h));
             let close = egui::Rect::from_min_size(row.min + Vec2::new(bw * 2.0 + gap, 0.0), Vec2::new(bw, h));
             let ar = ui.interact(apply, egui::Id::new("bulk_apply"), Sense::click());
-            let olive = Color32::from_rgb(0x5a, 0x7d, 0x14);
-            ui.painter().rect_filled(apply, 4, if ar.hovered() { olive.gamma_multiply(1.15) } else { olive });
-            ui.painter().text(apply.center(), egui::Align2::CENTER_CENTER, "Apply", crate::theme::bold(0.85 * r), Color32::WHITE);
+            ui.painter().rect_filled(apply, 4, crate::ui_kit::primary_fill(ar.hovered()));
+            ui.painter().text(apply.center(), egui::Align2::CENTER_CENTER, "APPLY", crate::theme::bold(0.85 * r), crate::ui_kit::ON_ACCENT());
             if ar.clicked() { out = BulkOut::Apply { scope: self.scope, column: self.col().to_string(), mode: self.mode.to_string(), value: self.value_text() }; }
             let cr = ui.interact(close, egui::Id::new("bulk_close"), Sense::click());
             ui.painter().rect_stroke(close, 4, Stroke::new(1.0_f32, crate::ui_kit::EDGE()), egui::StrokeKind::Inside);

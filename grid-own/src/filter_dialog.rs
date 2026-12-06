@@ -341,9 +341,8 @@ impl FilterDialog {
                     let gap = ui.spacing().item_spacing.x;
                     let total = ui.available_width() - 2.0 * gap;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total * 0.5, 3.0 * r), Sense::click());
-                    let fill = crate::ui_kit::positive();
-                    ui.painter().rect_filled(rect, (0.25 * r) as u8, if resp.hovered() { fill.gamma_multiply(1.2) } else { fill });
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "APPLY", crate::theme::bold(1.0 * r), Color32::WHITE);
+                    ui.painter().rect_filled(rect, (0.25 * r) as u8, crate::ui_kit::primary_fill(resp.hovered()));
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "APPLY", crate::theme::bold(1.0 * r), crate::ui_kit::ON_ACCENT());
                     if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                     if resp.clicked() {
                         let tree = if me.adv_mode { Some(me.adv_tree()) } else if me.unsupported.is_some() { None } else { Some(me.apply_tree()) };

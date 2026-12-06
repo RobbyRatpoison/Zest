@@ -230,11 +230,20 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
 }
 
 /// A footer or toolbar button as the web's `.nav-btn`: surface fill, faint white border, bold uppercase text; `fill` overrides for Apply (green).
-pub fn nav_button(ui: &mut Ui, text: &str, width: f32, r: f32, fill: Option<(Color32, Color32)>) -> egui::Response {
+pub fn nav_button(ui: &mut Ui, text: &str, width: f32, r: f32, fill: Option<(Color32, Color32)>) -> egui::Response { nav_button_ink(ui, text, width, r, fill, bright()) }
+
+/// The fill of a dialog's main action (SAVE, APPLY): the theme's accent, as `Kind::Primary`, so every dialog's main button is the same color. Its text is `ON_ACCENT()`.
+pub fn primary_fill(hot: bool) -> Color32 { let a = accent(); if hot { a.gamma_multiply(0.88) } else { a } }
+
+/// `nav_button` drawn as the dialog's main action (`primary_fill`).
+pub fn nav_button_primary(ui: &mut Ui, text: &str, width: f32, r: f32) -> egui::Response { nav_button_ink(ui, text, width, r, Some((accent(), accent())), ON_ACCENT()) }
+
+fn nav_button_ink(ui: &mut Ui, text: &str, width: f32, r: f32, fill: Option<(Color32, Color32)>, fill_ink: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 2.5 * r), Sense::click());
     let hot = resp.hovered();
     let (bg, edge, ink) = match fill {
-        Some((f, e)) => (if hot { f.gamma_multiply(1.2) } else { f }, e, bright()),
+        Some((f, e)) if f == accent() => (primary_fill(hot), e, fill_ink),
+        Some((f, e)) => (if hot { f.gamma_multiply(1.2) } else { f }, e, fill_ink),
         None => if hot { (accent(), accent(), surface()) } else { (button_fill(), EDGE(), heading()) },
     };
     ui.painter().rect_filled(rect, (0.375 * r) as u8, bg);

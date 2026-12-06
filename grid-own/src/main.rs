@@ -2410,7 +2410,6 @@ impl Own {
             if l.map_or(true, |t| t.elapsed().as_secs_f32() >= 1.0) { *l = Some(Instant::now()); eprintln!("mem y={:.0} RSS {} MB, caches {} MB, malloc in use/free/mmapped {:?}, layer {} MB, quick/dirty", self.y, rss_mb(), self.core.cache_mb(), heap_mb(), self.layer.buf.len() * 4 / 1048576); }
         }
         let auto = self.auto.is_some();
-        let green = (egui::Color32::from_rgb(0x1a, 0x5c, 0x2e), egui::Color32::from_rgb(0x2a, 0x7c, 0x3e));
         let out = ui_kit::modal_footer(ui.ctx(), "view", "Library View", 32.0, |ui, r| {
             ui_kit::style_dropdown(ui, r);
             let label = |ui: &mut egui::Ui, t: &str| { ui.allocate_ui_with_layout(egui::vec2(5.2 * r, 2.5 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_width(5.2 * r); ui.label(egui::RichText::new(t).size(0.82 * r).color(ui_kit::MUTED())); }); };
@@ -2467,7 +2466,7 @@ impl Own {
                 let gap = ui.spacing().item_spacing.x;
                 let total = ui.available_width() - gap;
                 if ui_kit::nav_button(ui, "Close", total / 3.0, r, None).clicked() { cancel = true; }
-                if ui_kit::nav_button(ui, "Apply", total * 2.0 / 3.0, r, Some(green)).clicked() { apply = true; }
+                if ui_kit::nav_button_primary(ui, "Apply", total * 2.0 / 3.0, r).clicked() { apply = true; }
             });
         });
         self.cw = cw;   // the cards follow the slider as it moves

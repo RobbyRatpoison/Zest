@@ -334,9 +334,8 @@ impl EditDialog {
                 let gap = ui.spacing().item_spacing.x;
                 let total = w - gap;
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(total * 0.64, 3.35 * r), Sense::click());
-                let fill = crate::ui_kit::positive();
-                ui.painter().rect_filled(rect, (0.25 * r) as u8, if resp.hovered() { fill.gamma_multiply(1.2) } else { fill });
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "SAVE CHANGES", crate::theme::bold(1.12 * r), Color32::WHITE);
+                ui.painter().rect_filled(rect, (0.25 * r) as u8, crate::ui_kit::primary_fill(resp.hovered()));
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "SAVE CHANGES", crate::theme::bold(1.12 * r), crate::ui_kit::ON_ACCENT());
                 if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 if resp.clicked() { out = EditOut::Save; }
                 if ui_kit::nav_button_sized_w(ui, "CLOSE", total * 0.36, 3.35 * r, r).clicked() { out = EditOut::Close; }
@@ -410,9 +409,8 @@ impl EditDialog {
             let gap = ui.spacing().item_spacing.x;
             let total = w - 4.0 * gap;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(total * 2.0 / 6.0, 2.6 * r), Sense::click());
-            let fill = crate::ui_kit::positive();
-            ui.painter().rect_filled(rect, (0.25 * r) as u8, if resp.hovered() { fill.gamma_multiply(1.2) } else { fill });
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "SAVE", crate::theme::bold(0.95 * r), Color32::WHITE);
+            ui.painter().rect_filled(rect, (0.25 * r) as u8, crate::ui_kit::primary_fill(resp.hovered()));
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "SAVE", crate::theme::bold(0.95 * r), crate::ui_kit::ON_ACCENT());
             if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if resp.clicked() { out = EditOut::Save; }
             let unit = total / 6.0;
