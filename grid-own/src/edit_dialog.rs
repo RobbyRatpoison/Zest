@@ -424,7 +424,7 @@ impl EditDialog {
             ui.painter().text(dr.center(), Align2::CENTER_CENTER, "DELETE", crate::theme::bold(0.8 * r), Color32::WHITE);
             if dresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if dresp.clicked() { out = EditOut::Delete; }
-            if ui_kit::nav_button_sized_w(ui, "ART", unit, 2.6 * r, r).clicked() { out = EditOut::OpenArt; }   // the art tools live in the Edit Game dialog
+            if ui_kit::nav_button_sized_w(ui, "EDIT ART", unit, 2.6 * r, r).clicked() { out = EditOut::OpenArt; }   // the art tools live in the Edit Game dialog
         });
         if let Some(u) = self.pending_open.take() { out = EditOut::Open(u); }
         if let Some(a) = self.hltb_act.take() { out = a; }

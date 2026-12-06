@@ -2304,6 +2304,15 @@ impl Own {
                 let img = egui::Vec2::new(sz.x * k, sz.y * k);
                 let rc = egui::Rect::from_min_size(egui::pos2(col.center().x + 0.5 - img.x / 2.0, col.min.y), img);
                 ui.painter().image(t.id(), rc, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                // the cover does what EDIT ART does; hovered, it says so
+                let resp = ui.interact(rc, ui.id().with(("list_cover_art", id)), egui::Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let band = egui::Rect::from_min_max(egui::pos2(rc.min.x, rc.max.y - 2.6 * r), rc.max);
+                    ui.painter().rect_filled(band, 0, egui::Color32::from_black_alpha(170));
+                    ui.painter().text(band.center(), egui::Align2::CENTER_CENTER, "EDIT ART", theme::bold(0.95 * r), egui::Color32::WHITE);
+                }
+                if resp.clicked() { self.list_out = Some(edit_dialog::EditOut::OpenArt); }
             }
             if self.list_edit.is_some() { self.list_icon_load(ui.ctx(), id); }   // the row may be scrolled out of view: the pane loads its own icon
             if let Some(d) = self.list_edit.as_mut() {
