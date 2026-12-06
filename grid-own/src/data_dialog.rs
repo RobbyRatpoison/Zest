@@ -76,7 +76,7 @@ impl DataDialog {
         let live = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
         let res = ui_kit::modal(ctx, "data", "Backup & Data", 36.0, |ui, r| {
             ui.label(egui::RichText::new("Backup").color(ui_kit::TEXT()).strong().size(r));
-            ui.label(ui_kit::muted("Saves your library, settings and (optionally) every cover into one zip. PlayDate can restore it too.", 0.82 * r));
+            ui.label(ui_kit::muted("Saves your library, settings and (optionally) every cover into one zip.", 0.82 * r));
             ui.add_space(0.3 * r);
             ui.checkbox(&mut self.include_art, egui::RichText::new("Include cover art (much bigger, restores without re-downloading)").size(0.85 * r).color(ui_kit::TEXT()));
             ui.checkbox(&mut self.include_sign_ins, egui::RichText::new("Include store sign-ins (saved unencrypted in the backup; API keys are always included)").size(0.85 * r).color(ui_kit::TEXT()));
@@ -151,7 +151,7 @@ impl DataDialog {
             });
             ui.add_space(0.6 * r);
             ui.label(egui::RichText::new("Filters").color(ui_kit::TEXT()).strong().size(r));
-            ui.label(ui_kit::muted("Share a saved filter as a small file (PlayDate reads and writes the same format).", 0.82 * r));
+            ui.label(ui_kit::muted("Share a saved filter as a small file.", 0.82 * r));
             ui.add_space(0.3 * r);
             if self.filters.is_empty() { ui.label(ui_kit::muted("You have no saved filters to export.", 0.8 * r)); }
             else {

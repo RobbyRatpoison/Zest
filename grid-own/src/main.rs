@@ -2994,7 +2994,6 @@ impl Own {
                     }).collect();
                     self.modal = Some(Modal::PluginManager(Box::new(plugin_manager_dialog::PluginManager {
                         folder: dir.to_string_lossy().into_owned(),
-                        runner: pd_filter::wine::describe(&pd_filter::installdir::home(), pd_filter::wine::SYSTEM_COMPAT_DIRS, pd_filter::wine::WINE_DIRS, &std::env::var_os("PATH").unwrap_or_default()),
                         installed: hs.plugins.iter().map(|p| { let m = p.manifest(); (m.name.clone(), m.version.clone(), m.platform.clone()) }).collect(),
                         errors: hs.plugin_errors.clone(), legacy })));
                 }

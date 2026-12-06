@@ -4,7 +4,6 @@ use crate::ui_kit::{self, Kind};
 
 pub struct PluginManager {
     pub folder: String,
-    pub runner: String,
     /// Zest plugins found: (name, version, platform).
     pub installed: Vec<(String, String, String)>,
     /// Folders with a plugin.json Zest could not use: (folder, reason).
@@ -24,7 +23,6 @@ impl PluginManager {
             ui.add_space(0.5 * r);
             if ui_kit::button(ui, "OPEN PLUGIN FOLDER", Kind::Plain, accent, r).clicked() { out = PluginManagerOut::OpenFolder; }
             ui.label(ui_kit::muted(self.folder.clone(), 0.7 * r));
-            if !cfg!(windows) { ui.label(ui_kit::muted(self.runner.clone(), 0.75 * r)); }
             ui.add_space(0.6 * r);
             if self.installed.is_empty() && self.errors.is_empty() && self.legacy.is_empty() { ui.label(ui_kit::muted("No plugins installed.", 0.9 * r)); }
             for (name, version, platform) in &self.installed {
