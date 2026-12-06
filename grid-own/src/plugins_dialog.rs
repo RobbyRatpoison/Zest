@@ -152,7 +152,6 @@ impl PluginsDialog {
                         if !open {
                             // collapsed: when it last synced (the sign-in shows once the row is opened)
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                            let row = &self.rows[i];
                             let mut bits: Vec<String> = vec![];
                             if caps.sync { bits.push(match statuses.get(p.id()) { Some(st) => pd_filter::status::describe_short(st, now), None => "Not synced yet".into() }); }
                             if !bits.is_empty() { ui.label(ui_kit::muted(bits.join("  \u{b7}  "), 0.78 * r)); }

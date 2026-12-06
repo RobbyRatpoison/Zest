@@ -4358,6 +4358,9 @@ impl Own {
         let on_slider = ui_kit::SLIDER_FOCUS.swap(false, std::sync::atomic::Ordering::Relaxed) && !self.pad_free() && !self.menu_open && text_id.is_none();
         if !on_slider { self.pad_adjust = false; }
         ui_kit::SLIDER_ADJUSTING.store(self.pad_adjust, std::sync::atomic::Ordering::Relaxed);
+        // the dialogs' close crosses drawn last frame (they record themselves every frame)
+        let close_xs: Vec<egui::Id> = self.ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::new(ui_kit::CLOSE_X_IDS))));
+        self.pad_first_in_dialog(text_id.is_some(), &close_xs);
         for (n, pressed) in navs {
             // Edit Home Page: while a bar is being resized with the pad, the directions and A/B go to the editor and nothing else sees them
             if let Some(Modal::HomeEdit(ed)) = &mut self.modal {
@@ -4380,6 +4383,8 @@ impl Own {
                 if was_hidden && text_id.is_none() {
                     let h = self.pad_hover.filter(|h| self.ctx.read_response(*h).map_or(false, |r| r.layer_id.order != egui::Order::Background));
                     if let Some(h) = h { self.ctx.memory_mut(|m| m.request_focus(h)); self.ctx.request_repaint(); continue; }
+                    // nothing under the mouse: in a dialog with nothing focused, the first press lands on its first control (not the close cross) and does nothing more
+                    if self.pad_first_in_dialog(false, &close_xs) { continue; }
                 }
             }
             // a dialog with a column of its own (Edit: the artwork) is entered, walked and left by its own rules
@@ -4519,6 +4524,20 @@ impl Own {
         let setting = self.home.as_ref().map_or((false, 0), |h| (h.data.state_bool("sfx", false), h.data.state_json().get("sfx_volume").and_then(|v| v.as_u64()).unwrap_or(sfx::DEFAULT_VOLUME)));
         let off: Vec<&str> = self.home.as_ref().and_then(|h| h.data.state_json().get("sfx_off")).and_then(|v| v.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str()).collect());
         self.sfx.finish(clicked, h.finish(), setting, &off, &self.root);
+    }
+
+    /// A dialog driven by the pad with nothing focused (just opened, or the focused control went away) starts on its first control: the top row's
+    /// leftmost in the dialog on top, never its close cross (the first Down used to land there, and A on it closed the dialog).
+    /// True when it put the focus somewhere.
+    fn pad_first_in_dialog(&mut self, typing: bool, xs: &[egui::Id]) -> bool {
+        if self.pad_free() || self.menu_open || !self.pad_show || typing || egui::Popup::is_any_open(&self.ctx) || self.ctx.memory(|m| m.focused().is_some()) { return false; }
+        let mid = self.ctx.content_rect().center();
+        let top = self.ctx.layer_id_at(mid).filter(|l| l.order != egui::Order::Background);
+        let first = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter_map(|o| self.ctx.read_response(o))
+            .filter(|r| r.layer_id.order != egui::Order::Background && !xs.contains(&r.id) && top.map_or(true, |t| r.layer_id == t) && r.rect.is_positive())
+            .min_by(|x, y| (x.rect.top(), x.rect.left()).partial_cmp(&(y.rect.top(), y.rect.left())).unwrap_or(std::cmp::Ordering::Equal));
+        if std::env::var_os("ZEST_PAD_DEBUG").is_some() { eprintln!("pad_first_in_dialog: top={top:?} first={:?} xs={}", first.as_ref().map(|r| (r.id, r.rect, r.layer_id)), xs.len()); }
+        if let Some(r) = first { let id = r.id; self.ctx.memory_mut(|m| m.request_focus(id)); self.ctx.request_repaint(); true } else { false }
     }
 
     fn pad_column_step(&self, n: gamepad::Nav) -> Option<egui::Id> {

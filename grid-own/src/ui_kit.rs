@@ -195,6 +195,8 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
                 ui.painter().galley(Pos2::new(bar.min.x + 1.5 * r, mid - galley.size().y / 2.0), galley, crate::ui_kit::heading());
                 let x_rect = Rect::from_center_size(Pos2::new(bar.max.x - 1.5 * r - 0.2 * r, mid), Vec2::splat(1.8 * r));
                 let x_resp = ui.interact(x_rect, ui.id().with((id, "x")), Sense::click());
+                // the pad's first focus in a dialog skips this cross (main.rs, `pad_first_in_dialog`)
+                ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::new(CLOSE_X_IDS)).push(x_resp.id));
                 let hot = x_resp.hovered();
                 ui.painter().text(x_rect.center(), Align2::CENTER_CENTER, "\u{2715}", FontId::proportional(1.3 * r), if hot { Color32::WHITE } else { MUTED() });
                 if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -430,6 +432,8 @@ pub fn source_tabs(ui: &mut Ui, active: &str, r: f32) {
     ui.add_space(0.5 * r);
 }
 pub fn take_source_tab() -> Option<&'static str> { SOURCE_TAB.lock().ok().and_then(|mut t| t.take()) }
+/// Where each dialog's close cross records its id, every frame: the pad's first focus in a dialog is never the cross.
+pub const CLOSE_X_IDS: &str = "dialog_close_x_ids";
 pub const SOURCES_TITLE: &str = "Game Sources";
 pub const SOURCES_WIDTH: f32 = 46.0;
 
