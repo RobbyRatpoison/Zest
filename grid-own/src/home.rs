@@ -105,10 +105,11 @@ impl HomeData {
         let root = self.steam_root()?;
         let ids = pd_filter::steamlocal::installed_appids(&pd_filter::steamlocal::manifests(&root));
         let c = self.dup_conn().ok()?;
-        let n = pd_filter::steamlocal::sync_installed(&c, &ids).ok()?;
+        let (n, changed) = pd_filter::steamlocal::sync_installed_changes(&c, &ids).ok()?;
         let set: HashSet<i64> = ids.iter().copied().collect();
         for g in self.info.values_mut() { if g.platform == "steam" { g.installed = set.contains(&g.appid); } }
-        if n > 0 { self.refresh_install_shelves(); }
+        // the shelves were just read from the same table, so they only need redoing when a flag changed
+        if changed > 0 { self.refresh_install_shelves(); }
         Some(n)
     }
 

@@ -44,7 +44,8 @@ pub fn home_shelves(conn: &rusqlite::Connection, state: &Value, supplements: &Ha
         let dedup = shelf.get("dedup").map_or(true, crate::truthy);
         // ", appid" makes rows that tie on the sort value come back in a fixed order (SQLite leaves ties unspecified).
         let tiebreak = if q.order.contains("RANDOM()") { "" } else { ", appid" };
-        let sql = format!("SELECT * FROM games WHERE {} ORDER BY {}{tiebreak}", q.where_, q.order);
+        // only the id: with `SELECT *` SQLite sorted whole rows (descriptions and all) to hand back one column
+        let sql = format!("SELECT appid FROM games WHERE {} ORDER BY {}{tiebreak}", q.where_, q.order);
         let rows: Result<Vec<i64>, _> = conn.prepare(&sql).and_then(|mut st| {
             let col = st.column_index("appid")?;
             let it = st.query_map(rusqlite::params_from_iter(q.params.iter().map(sql_value)), |r| r.get::<_, i64>(col))?;

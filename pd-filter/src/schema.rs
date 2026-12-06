@@ -91,8 +91,10 @@ pub fn ensure(c: &Connection) -> rusqlite::Result<()> {
 pub fn repair_library(db: &Path) -> usize {
     let Ok(c) = Connection::open(db) else { return 0 };
     c.busy_timeout(std::time::Duration::from_secs(10)).ok();
-    let dirty = ["playtime_forever", "review_percentage", "weighted_percentage", "total_reviews", "positive_reviews", "total_achievements", "unlocked_achievements"].iter()
-        .any(|col| c.query_row(&format!("SELECT 1 FROM games WHERE typeof({col}) = 'text' AND trim({col}) = '' LIMIT 1"), [], |_| Ok(())).is_ok());
+    // one pass over the table for all seven columns (it runs at every start; a query per column read the whole table seven times)
+    let test = ["playtime_forever", "review_percentage", "weighted_percentage", "total_reviews", "positive_reviews", "total_achievements", "unlocked_achievements"].iter()
+        .map(|col| format!("(typeof({col}) = 'text' AND trim({col}) = '')")).collect::<Vec<_>>().join(" OR ");
+    let dirty = c.query_row(&format!("SELECT 1 FROM games WHERE {test} LIMIT 1"), [], |_| Ok(())).is_ok();
     if !dirty { return 0; }
     let before = c.total_changes();
     if repair_empty_numbers(&c).is_err() { return 0; }

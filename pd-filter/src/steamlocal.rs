@@ -367,13 +367,25 @@ pub fn read_appinfo(root: &Path) -> HashMap<i64, AppInfo> { std::fs::read(root.j
 
 /// `sync_local_install_status`: every Steam game not installed, then the given ones installed, in one transaction (no moment where everything reads as
 /// uninstalled). Returns the number set installed.
-pub fn sync_installed(conn: &Connection, ids: &[i64]) -> Result<usize> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute("UPDATE games SET installed = 0 WHERE platform = 'steam'", [])?;
-    let mut n = 0;
-    { let mut st = tx.prepare("UPDATE games SET installed = 1 WHERE appid = ?")?; for id in ids { st.execute([id])?; n += 1; } }
-    tx.commit()?;
-    Ok(n)
+pub fn sync_installed(conn: &Connection, ids: &[i64]) -> Result<usize> { sync_installed_changes(conn, ids).map(|(n, _)| n) }
+
+/// `sync_installed`, also saying how many rows changed. Only rows whose flag differs are written (it runs at every start, and
+/// rewriting every Steam row took about 35 ms on a 5,000 game library); nothing is written when nothing changed.
+pub fn sync_installed_changes(conn: &Connection, ids: &[i64]) -> Result<(usize, usize)> {
+    let want: std::collections::HashSet<i64> = ids.iter().copied().collect();
+    // Steam rows not already 0 (a NULL became 0 too when every row was rewritten), and the given ids found in the table (any platform, as before)
+    let marked: Vec<i64> = conn.prepare("SELECT appid FROM games WHERE platform = 'steam' AND (installed IS NULL OR installed != 0)")?.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+    let mut set_on: Vec<i64> = Vec::new();
+    { let mut st = conn.prepare("SELECT installed FROM games WHERE appid = ?")?;
+      for id in &want { if let Ok(v) = st.query_row([id], |r| r.get::<_, Option<i64>>(0)) { if v != Some(1) { set_on.push(*id); } } } }
+    let set_off: Vec<i64> = marked.into_iter().filter(|id| !want.contains(id)).collect();
+    if !set_on.is_empty() || !set_off.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        { let mut st = tx.prepare("UPDATE games SET installed = 0 WHERE appid = ?")?; for id in &set_off { st.execute([id])?; } }
+        { let mut st = tx.prepare("UPDATE games SET installed = 1 WHERE appid = ?")?; for id in &set_on { st.execute([id])?; } }
+        tx.commit()?;
+    }
+    Ok((ids.len(), set_on.len() + set_off.len()))
 }
 
 /// `record_launch`: for an installed game, last played = now and `Never Played` becomes `Unfinished`. Returns the time written, None when the game is not
@@ -389,6 +401,17 @@ pub fn record_launch(conn: &Connection, appid: i64, now: i64) -> Result<Option<i
 
 #[cfg(test)]
 mod shortcut_tests {
+    #[test] fn installed_flags_are_written_only_where_they_change() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE games (appid INTEGER PRIMARY KEY, platform TEXT, installed INTEGER);
+            INSERT INTO games VALUES (1,'steam',1),(2,'steam',0),(3,'steam',NULL),(4,'steam',1),(5,'gog',0);").unwrap();
+        assert_eq!(super::sync_installed_changes(&c, &[1, 2, 5, 99]).unwrap(), (4, 4));   // 2 and 5 on, 3 and 4 off
+        let rows: Vec<(i64, Option<i64>)> = c.prepare("SELECT appid, installed FROM games ORDER BY appid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+        assert_eq!(rows, vec![(1, Some(1)), (2, Some(1)), (3, Some(0)), (4, Some(0)), (5, Some(1))]);
+        let changes_before = c.total_changes();
+        assert_eq!(super::sync_installed_changes(&c, &[1, 2, 5, 99]).unwrap(), (4, 0));
+        assert_eq!(c.total_changes(), changes_before, "nothing written the second time");
+    }
     #[test] fn non_steam_shortcuts_are_not_owned_games() {
         let d = std::env::temp_dir().join(format!("zest_shortcuts_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
         let cfg = d.join("userdata/94548698/config"); std::fs::create_dir_all(&cfg).unwrap();
