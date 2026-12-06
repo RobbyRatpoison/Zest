@@ -852,6 +852,9 @@ impl HomeData {
         let (c, a) = widget_counts(&self.conn);
         self.completion = c; self.achievements = a;
         self.refresh_info();
+        // outlines and badges follow at once (they came with the Library's list reload, which Home now does at most every 10 s)
+        self.compute_outlines();
+        self.compute_badges();
     }
 
     /// Reread the facts the cards use (name, installed, status) for every game this session knows, after a bulk change.
