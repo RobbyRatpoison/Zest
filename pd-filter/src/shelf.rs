@@ -49,6 +49,9 @@ pub fn filter_tree_to_sql(tree: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> S
 }
 
 /// None for a widget shelf (clock and the two charts have no SQL).
+/// The order of a random shelf: games with a name first, both parts shuffled.
+pub const UNNAMED_LAST_RANDOM: &str = "(name IS NULL OR TRIM(name) = '') ASC, RANDOM()";
+
 pub fn shelf_query(shelf: &Value, state: &Value, supplements: &HashMap<String, Vec<i64>>, priority: Option<&[String]>) -> Option<ShelfQuery> {
     static ORDER_BY: OnceLock<Regex> = OnceLock::new();
     static WHERE_PREFIX: OnceLock<Regex> = OnceLock::new();
@@ -97,15 +100,12 @@ pub fn shelf_query(shelf: &Value, state: &Value, supplements: &HashMap<String, V
     }
 
     let sort_col = s(shelf, "sort_col").filter(|c| !c.is_empty());
-    // a random shelf (Discovery) is a sample: it leaves out games a fill-in job has not named yet (they would show as "App 1234"); they come back once they are filled in
-    if sort_col == Some("RANDOM()") {
-        let named = "name IS NOT NULL AND TRIM(name) != ''";
-        where_ = if where_ == "1=1" { named.to_string() } else { format!("({where_}) AND {named}") };
-    }
     let sort_dir = s(shelf, "sort_dir").filter(|d| !d.is_empty()).unwrap_or("DESC");
     let order = match sort_col {
         Some(c) if SORT_COLUMNS.contains(&c) => {
-            if c == "RANDOM()" { "RANDOM()".to_string() }
+            // a random shelf (Discovery) shows games a fill-in job has not named yet (they show as "App 1234") only after the named ones, still shuffled: in a library that is mostly
+            // not filled in yet the shelf is not left empty
+            if c == "RANDOM()" { UNNAMED_LAST_RANDOM.to_string() }
             else if let Some(expr) = crate::query::virtual_sort_expr(c) { format!("({expr}) {sort_dir}{}", crate::query::tie_break()) }   // games that tie: newest added first, as in the Library
             else { format!("{c}{} {sort_dir}{}", if c == "name" { " COLLATE NOCASE" } else { "" }, crate::query::tie_break()) }
         }
@@ -123,7 +123,7 @@ mod tie_break_tests {
     #[test] fn a_shelf_sort_breaks_ties_newest_added_first_but_shuffle_and_the_default_are_left_alone() {
         let q = |shelf: Value| shelf_query(&shelf, &serde_json::json!({}), &HashMap::new(), None).unwrap().order;
         assert_eq!(q(serde_json::json!({"filter_key": "all_games", "sort_col": "playtime_forever", "sort_dir": "DESC"})), "playtime_forever DESC, date_added DESC, appid DESC");
-        assert_eq!(q(serde_json::json!({"filter_key": "all_games", "sort_col": "RANDOM()"})), "RANDOM()");
+        assert_eq!(q(serde_json::json!({"filter_key": "all_games", "sort_col": "RANDOM()"})), UNNAMED_LAST_RANDOM);
         assert_eq!(q(serde_json::json!({"filter_key": "all_games"})), "name COLLATE NOCASE ASC");
     }
 }

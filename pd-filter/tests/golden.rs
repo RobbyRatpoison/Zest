@@ -115,8 +115,11 @@ fn shelf_query_matches_python() {
         checked += 1;
         let ok = match (&r, case["where"].as_str()) {
             (None, None) => true,
-            // Zest's own change: a random shelf also leaves out games with no name yet (`shelf_query`)
-            (Some(q), Some(w)) => q.where_ == (if q.order == "RANDOM()" { let n = "name IS NOT NULL AND TRIM(name) != ''"; if w == "1=1" { n.to_string() } else { format!("({w}) AND {n}") } } else { w.to_string() }) && q.order.strip_suffix(pd_filter::query::TIE_BREAK).unwrap_or(&q.order) == case["order"].as_str().unwrap() && Value::Array(q.params.clone()) == case["params"],
+            // Zest's own change: a random shelf puts games with no name yet last (`shelf_query`)
+            (Some(q), Some(w)) => {
+                let order = if q.order == pd_filter::shelf::UNNAMED_LAST_RANDOM { "RANDOM()" } else { q.order.strip_suffix(pd_filter::query::TIE_BREAK).unwrap_or(&q.order) };
+                q.where_ == w && order == case["order"].as_str().unwrap() && Value::Array(q.params.clone()) == case["params"]
+            }
             _ => false,
         };
         if !ok { if bad.len() < 6 { bad.push(format!("shelf {}\n   rust:   {:?}\n   python: {} | {} | {}", case["shelf"], r, case["where"], case["order"], case["params"])); } else { bad.push(String::new()); } }
