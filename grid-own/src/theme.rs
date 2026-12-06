@@ -438,9 +438,37 @@ fn load_rgb(path: &Path) -> Option<image::RgbImage> {
 }
 
 /// The page background: `background.jpg` (else the shipped default) scaled "cover", centred, faded over the page color by the theme's opacity.
-pub struct Background { src: Option<image::RgbImage>, raw: Option<(usize, usize, Vec<u32>)>, tmp: Vec<u32>, pub buf: Vec<u32>, pub size: (usize, usize), page: u32, opacity: f32, want: (usize, usize), want_since: std::time::Instant }
+pub struct Background { src: Option<image::RgbImage>, raw: Option<(usize, usize, Vec<u32>)>, tmp: Vec<u32>, pub buf: Vec<u32>, pub size: (usize, usize), page: u32, opacity: f32, want: (usize, usize), want_since: std::time::Instant,
+    /// the picture being read (and scaled for the size the window will probably open at) on a thread of its own, see `load_ahead`
+    pending: Option<std::thread::JoinHandle<(Option<image::RgbImage>, Option<(usize, usize, Vec<u32>)>)>> }
 impl Background {
     pub fn load(root: &Path, t: &Theme) -> Background {
+        let (page, opacity) = (pack(t.bg_page), t.bg_image_opacity);
+        Background { src: Self::read_source(root), raw: None, tmp: Vec::new(), buf: Vec::new(), size: (0, 0), page, opacity, want: (0, 0), want_since: std::time::Instant::now(), pending: None }
+    }
+    /// Like `load`, but the picture is read and scaled to `guess` (the window size of the last session) on another thread while the
+    /// window opens and Home loads; the first frame waits for it, so it still shows the finished background, only sooner.
+    pub fn load_ahead(root: &Path, t: &Theme, guess: (usize, usize)) -> Background {
+        let (page, opacity) = (pack(t.bg_page), t.bg_image_opacity);
+        let dir = root.to_path_buf();
+        let pending = std::thread::Builder::new().name("background".into()).spawn(move || {
+            let src = Self::read_source(&dir);
+            let scaled = match &src { Some(src) if guess.0 > 0 && guess.1 > 0 => Some((guess.0, guess.1, faded(scale_cover(src, guess.0, guess.1), page, opacity))), _ => None };
+            (src, scaled)
+        }).ok();
+        let mut bg = Background { src: None, raw: None, tmp: Vec::new(), buf: Vec::new(), size: (0, 0), page, opacity, want: (0, 0), want_since: std::time::Instant::now(), pending };
+        if bg.pending.is_none() { bg.src = Self::read_source(&root); }
+        bg
+    }
+    /// Wait for `load_ahead`'s thread, if it is still out.
+    fn ready(&mut self) {
+        let Some(h) = self.pending.take() else { return };
+        if let Ok((src, scaled)) = h.join() {
+            self.src = src;
+            if let Some((w, h, buf)) = scaled { self.buf = buf; self.size = (w, h); }
+        }
+    }
+    fn read_source(root: &Path) -> Option<image::RgbImage> {
         let dir = root.join("static/img/backgrounds");
         // the user's own picture, else Zest's default built into the program (PlayDate's old default is not used: Zest has its own; drawn with PlayDate's
         // tools/gen_background.py, seed 458590, navy palette, density 0.99, 2560x1440, picked with ~/Projects/tools/BackgroundPicker)
@@ -452,26 +480,21 @@ impl Background {
             let s = 2560.0 / long as f32;
             image::imageops::resize(&i, ((i.width() as f32 * s).round() as u32).max(1), ((i.height() as f32 * s).round() as u32).max(1), image::imageops::FilterType::Triangle)
         });
-        let (page, opacity) = (pack(t.bg_page), t.bg_image_opacity);
-        Background { src, raw: None, tmp: Vec::new(), buf: Vec::new(), size: (0, 0), page, opacity, want: (0, 0), want_since: std::time::Instant::now() }
+        src
     }
     /// The scaled picture without any fade, kept for the length of a drag: a step is then one cheap pass over it instead of scaling the source again.
     fn ensure_raw(&mut self, w: usize, h: usize) {
+        self.ready();
         let Some(src) = &self.src else { return };
         if self.raw.as_ref().map_or(false, |(rw, rh, _)| (*rw, *rh) == (w, h)) { return; }
-        let (sw, sh) = (src.width() as f32, src.height() as f32);
-        let scale = (w as f32 / sw).max(h as f32 / sh);
-        let (cw, ch) = (((w as f32 / scale).round() as u32).min(src.width()), ((h as f32 / scale).round() as u32).min(src.height()));
-        let (cx, cy) = ((src.width() - cw) / 2, (src.height() - ch) / 2);
-        let cropped = image::imageops::crop_imm(src, cx, cy, cw, ch);
-        let scaled = image::imageops::resize(&*cropped, w as u32, h as u32, image::imageops::FilterType::Triangle);
-        self.raw = Some((w, h, scaled.pixels().map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect()));
+        self.raw = Some((w, h, scale_cover(src, w, h)));
     }
     /// Done when the Background dialog opens, so the first step of a drag does not pay for scaling the picture.
-    pub fn prewarm(&mut self) { let (w, h) = if self.size != (0, 0) { self.size } else { self.want }; if w > 0 && h > 0 { self.ensure_raw(w, h); } }
+    pub fn prewarm(&mut self) { self.ready(); let (w, h) = if self.size != (0, 0) { self.size } else { self.want }; if w > 0 && h > 0 { self.ensure_raw(w, h); } }
     /// A new page color or opacity (the Appearance slider while it moves): the pre-faded copy is stale from now on, so the picture is painted straight from its source until the size and look
     /// have been quiet for a moment, then the copy is rebuilt (once, not on every frame of a drag).
     pub fn restyle(&mut self, page: u32, opacity: f32) {
+        self.ready();
         if page == self.page && (opacity - self.opacity).abs() < f32::EPSILON { return; }
         self.page = page; self.opacity = opacity;
         let (w, h) = if self.size != (0, 0) { self.size } else { self.want };
@@ -487,6 +510,7 @@ impl Background {
     }
     /// Rebuild for a new window size once the size has been stable for a moment (scaling the image is not free, so not on every frame of a drag).
     pub fn update(&mut self, w: usize, h: usize) -> bool {
+        self.ready();
         if (w, h) != self.want { self.want = (w, h); self.want_since = std::time::Instant::now(); }
         if self.size != (w, h) && (self.buf.is_empty() || self.want_since.elapsed().as_millis() >= 100) { self.rebuild(w, h); return true; }
         false
@@ -495,25 +519,13 @@ impl Background {
         let page = self.page;
         self.buf = match &self.src {
             None => vec![page; w * h],
-            Some(src) => {
-                let (sw, sh) = (src.width() as f32, src.height() as f32);
-                let scale = (w as f32 / sw).max(h as f32 / sh);
-                let (cw, ch) = (((w as f32 / scale).round() as u32).min(src.width()), ((h as f32 / scale).round() as u32).min(src.height()));
-                let (cx, cy) = ((src.width() - cw) / 2, (src.height() - ch) / 2);
-                let cropped = image::imageops::crop_imm(src, cx, cy, cw, ch);   // a view, not a copy
-                let scaled = image::imageops::resize(&*cropped, w as u32, h as u32, image::imageops::FilterType::Triangle);
-                let o = (self.opacity * 256.0) as u32;
-                let (pr, pg, pb) = ((page >> 16) & 255, (page >> 8) & 255, page & 255);
-                scaled.pixels().map(|p| {
-                    let (r, g, b) = ((p[0] as u32 * o + pr * (256 - o)) >> 8, (p[1] as u32 * o + pg * (256 - o)) >> 8, (p[2] as u32 * o + pb * (256 - o)) >> 8);
-                    (r << 16) | (g << 8) | b
-                }).collect()
-            }
+            Some(src) => faded(scale_cover(src, w, h), page, self.opacity),
         };
         self.size = (w, h);
     }
     /// The background at exactly window size (while a drag is in progress the scaled image may be for an older size).
     pub fn window_sized(&mut self, w: usize, h: usize) -> &[u32] {
+        self.ready();
         if self.size == (w, h) { return &self.buf; }
         let mut tmp = std::mem::take(&mut self.tmp);
         tmp.resize(w * h, 0);
@@ -544,6 +556,87 @@ impl Background {
             }
         }
     }
+}
+
+/// Fade 0RGB pixels over the page color by `opacity`, in place.
+fn faded(mut px: Vec<u32>, page: u32, opacity: f32) -> Vec<u32> {
+    let o = (opacity * 256.0) as u32;
+    let (pr, pg, pb) = ((page >> 16) & 255, (page >> 8) & 255, page & 255);
+    for p in px.iter_mut() {
+        let (r, g, b) = (((*p >> 16) & 255) * o + pr * (256 - o), ((*p >> 8) & 255) * o + pg * (256 - o), (*p & 255) * o + pb * (256 - o));
+        *p = ((r >> 8) << 16) | ((g >> 8) << 8) | (b >> 8);
+    }
+    px
+}
+
+/// For each output pixel along one axis: the first source pixel it reads and the weights (summing to 1 << 14) of a triangle filter,
+/// as `image`'s `FilterType::Triangle` does it (widened by the scale factor when shrinking).
+fn filter_taps(out: usize, src_len: usize, start: f32, span: f32) -> Vec<(usize, Vec<u32>)> {
+    let ratio = span / out as f32;
+    let support = ratio.max(1.0);
+    (0..out).map(|o| {
+        let c = start + (o as f32 + 0.5) * ratio;
+        let left = ((c - support).floor().max(0.0) as usize).min(src_len - 1);
+        let right = ((c + support).ceil() as usize).clamp(left + 1, src_len);
+        let ws: Vec<f32> = (left..right).map(|i| (1.0 - ((i as f32 + 0.5 - c) / support).abs()).max(0.0)).collect();
+        let sum: f32 = ws.iter().sum();
+        let mut q: Vec<u32> = if sum > 0.0 { ws.iter().map(|w| (w / sum * 16384.0).round() as u32).collect() } else { let mut v = vec![0; ws.len()]; v[0] = 16384; v };
+        // rounding can leave the total a little off 1 << 14: give the difference to the heaviest tap, so flat areas keep their exact color
+        let total: u32 = q.iter().sum();
+        let big = (0..q.len()).max_by_key(|&i| q[i]).unwrap_or(0);
+        q[big] = (q[big] + 16384).saturating_sub(total);
+        (left, q)
+    }).collect()
+}
+
+/// The picture scaled to cover w x h, centered, as 0RGB pixels: a two-pass triangle filter in whole numbers. `image`'s resize did the
+/// same in floating point and took about 85 ms for a 1600 x 900 window, inside the first frame.
+pub(crate) fn scale_cover(src: &image::RgbImage, w: usize, h: usize) -> Vec<u32> {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    if w == 0 || h == 0 || sw == 0 || sh == 0 { return vec![0; w * h]; }
+    let scale = (w as f32 / sw as f32).max(h as f32 / sh as f32);
+    let (cw, ch) = ((w as f32 / scale).min(sw as f32), (h as f32 / scale).min(sh as f32));
+    let xt = filter_taps(w, sw, (sw as f32 - cw) / 2.0, cw);
+    let yt = filter_taps(h, sh, (sh as f32 - ch) / 2.0, ch);
+    // only the source rows some output row reads
+    let (y0, y1) = (yt.first().map_or(0, |t| t.0), yt.last().map_or(0, |t| t.0 + t.1.len()));
+    let raw = src.as_raw();
+    // horizontal pass: those rows at output width, 8 extra bits per channel kept for the second pass
+    let mut mid = vec![0u16; (y1 - y0) * w * 3];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let rows_per = ((y1 - y0) + threads - 1) / threads.max(1);
+    std::thread::scope(|sc| {
+        for (k, chunk) in mid.chunks_mut((rows_per * w * 3).max(1)).enumerate() {
+            let xt = &xt;
+            sc.spawn(move || for (r, out) in chunk.chunks_mut(w * 3).enumerate() {
+                let sy = y0 + k * rows_per + r;
+                let row = &raw[sy * sw * 3..(sy + 1) * sw * 3];
+                for (x, (left, ws)) in xt.iter().enumerate() {
+                    let (mut a, mut b, mut c) = (0u32, 0u32, 0u32);
+                    for (i, &wt) in ws.iter().enumerate() { let p = &row[(left + i) * 3..(left + i) * 3 + 3]; a += p[0] as u32 * wt; b += p[1] as u32 * wt; c += p[2] as u32 * wt; }
+                    out[x * 3] = ((a + 32) >> 6) as u16; out[x * 3 + 1] = ((b + 32) >> 6) as u16; out[x * 3 + 2] = ((c + 32) >> 6) as u16;
+                }
+            });
+        }
+    });
+    // vertical pass
+    let mut px = vec![0u32; w * h];
+    let rows_per = (h + threads - 1) / threads;
+    std::thread::scope(|sc| {
+        for (k, chunk) in px.chunks_mut((rows_per * w).max(1)).enumerate() {
+            let (yt, mid) = (&yt, &mid);
+            sc.spawn(move || for (r, out) in chunk.chunks_mut(w).enumerate() {
+                let (top, ws) = &yt[k * rows_per + r];
+                for (x, d) in out.iter_mut().enumerate() {
+                    let (mut a, mut b, mut c) = (0u32, 0u32, 0u32);
+                    for (i, &wt) in ws.iter().enumerate() { let m = &mid[((top + i - y0) * w + x) * 3..][..3]; a += m[0] as u32 * wt; b += m[1] as u32 * wt; c += m[2] as u32 * wt; }
+                    let ch = |v: u32| ((v + (1 << 21)) >> 22).min(255);
+                    *d = (ch(a) << 16) | (ch(b) << 8) | ch(c);
+                }
+            });
+        }
+    });
+    px
 }
 
 /// Darken a pixel to 70% (a 30% black overlay) / lighten by 5% (a white 5% border).
@@ -578,20 +671,34 @@ fn platform_cjk_fonts() -> Vec<(std::path::PathBuf, u32)> {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn platform_cjk_fonts() -> Vec<(std::path::PathBuf, u32)> { Vec::new() }
 
+const CJK_PATTERNS: [&str; 11] = ["sans:lang=zh-cn", "sans:lang=ja", "sans:lang=ko", "sans:lang=th", "sans:lang=he", "sans:lang=ar", "sans:lang=hi", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC"];
+
+/// fontconfig's "family|file" answer for each pattern, in order (None where fc-match is missing or failed). All are started before
+/// any is waited for, so they run side by side.
+fn fc_match_all(pats: &[&str]) -> Vec<Option<String>> {
+    let children: Vec<_> = pats.iter().map(|pat| std::process::Command::new("fc-match").args(["-f", "%{family}|%{file}", pat])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()).collect();
+    children.into_iter().map(|c| c?.wait_with_output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string())).collect()
+}
+
 pub fn install_fonts(ctx: &egui::Context, cjk: bool) {
     // The web UI's stack is "Segoe UI, Tahoma, Geneva, Verdana, sans-serif". What it shows depends on the machine: the Flatpak builds
     // end up on DejaVu Sans (the freedesktop runtime's default), a bare host on its own default sans. Prefer DejaVu Sans where it is
     // installed so the native pages look like the app people run today, else the stack's own fontconfig match.
-    let ask = |pat: &str| -> Option<Vec<u8>> {
-        let out = std::process::Command::new("fc-match").args(["-f", "%{family}|%{file}", pat]).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        let (family, file) = text.split_once('|')?;
-        if pat.starts_with("DejaVu") && !family.contains("DejaVu") { return None; }   // fontconfig substituted something else
+    // Every fontconfig question is asked at once: each fc-match is a process of its own that reads fontconfig's cache, about 10 ms,
+    // and the CJK list alone is eleven of them, so one after another they held up the first frame.
+    const STACK: &str = "Segoe UI,Tahoma,Geneva,Verdana,sans-serif";
+    let mut pats: Vec<&str> = vec!["DejaVu Sans", "DejaVu Sans:bold", STACK, "Segoe UI,Tahoma,Geneva,Verdana,sans-serif:bold"];
+    if cjk { pats.extend(CJK_PATTERNS); }
+    let answers = fc_match_all(&pats);
+    let ask = |i: usize| -> Option<Vec<u8>> {
+        let (family, file) = answers.get(i)?.as_ref()?.split_once('|')?;
+        if pats[i].starts_with("DejaVu") && !family.contains("DejaVu") { return None; }   // fontconfig substituted something else
         std::fs::read(file.trim()).ok()
     };
-    let (regular, bold) = match (ask("DejaVu Sans"), ask("DejaVu Sans:bold")) {
+    let (regular, bold) = match (ask(0), ask(1)) {
         (Some(r), Some(b)) => (Some(r), Some(b)),
-        _ => match (ask("Segoe UI,Tahoma,Geneva,Verdana,sans-serif"), ask("Segoe UI,Tahoma,Geneva,Verdana,sans-serif:bold")) {
+        _ => match (ask(2), ask(3)) {
             (Some(r), Some(b)) => (Some(r), Some(b)),
             // no fontconfig (Windows, macOS) or no usable match: the copy of DejaVu Sans inside the program. egui's own fonts lack the arrows, stars, envelopes and other symbols the
             // menus use (they showed as empty boxes on Windows), and DejaVu Sans has all of them (checked against every symbol in the source).
@@ -610,9 +717,9 @@ pub fn install_fonts(ctx: &egui::Context, cjk: bool) {
     // when a name needs it, since the file is large). A .ttc holds several regional faces; index 2 of Noto Sans CJK is Simplified Chinese.
     if cjk {
         let mut seen: Vec<String> = Vec::new();
-        for pat in ["sans:lang=zh-cn", "sans:lang=ja", "sans:lang=ko", "sans:lang=th", "sans:lang=he", "sans:lang=ar", "sans:lang=hi", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC"] {
-            let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}", pat]).output() else { continue };
-            let file = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        for answer in &answers[4..] {
+            let Some((_, file)) = answer.as_ref().and_then(|a| a.split_once('|')) else { continue };
+            let file = file.trim().to_string();
             let lower = file.to_lowercase();
             if file.is_empty() || seen.contains(&file) { continue; }
             if !(lower.contains("cjk") || lower.contains("noto") || lower.contains("wenquan") || lower.contains("yahei") || lower.contains("pingfang") || lower.contains("hei")) { continue; }
@@ -646,6 +753,23 @@ pub fn bold(size: f32) -> egui::FontId { egui::FontId::new(size, egui::FontFamil
 mod edit_tests {
     use super::*;
     fn tmp() -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("zest_theme_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    #[test] fn the_cover_scaler_matches_images_own_resize() {
+        // a noisy picture with smooth parts, scaled down (both ways round) and up; a flat color must stay exact
+        let src = image::RgbImage::from_fn(640, 360, |x, y| image::Rgb([((x * 7 + y * 3) % 256) as u8, ((x / 3 + y) % 256) as u8, (((x ^ y) * 13) % 256) as u8]));
+        for (w, h) in [(400, 225), (300, 300), (1000, 500), (1, 1)] {
+            let ours = scale_cover(&src, w, h);
+            let scale = (w as f32 / 640.0).max(h as f32 / 360.0);
+            let (cw, ch) = (((w as f32 / scale).round() as u32).min(640), ((h as f32 / scale).round() as u32).min(360));
+            let theirs = image::imageops::resize(&*image::imageops::crop_imm(&src, (640 - cw) / 2, (360 - ch) / 2, cw, ch), w as u32, h as u32, image::imageops::FilterType::Triangle);
+            let mut total = 0u64;
+            for (i, p) in theirs.pixels().enumerate() { for (k, c) in [16, 8, 0].iter().enumerate() { total += ((ours[i] >> c) & 255).abs_diff(p[k] as u32) as u64; } }
+            let mean = total as f64 / (w * h * 3) as f64;
+            assert!(mean < 6.0, "{w}x{h}: mean difference {mean}");
+        }
+        let flat = image::RgbImage::from_pixel(333, 177, image::Rgb([12, 200, 99]));
+        assert!(scale_cover(&flat, 120, 77).iter().all(|&p| p == (12 << 16 | 200 << 8 | 99)));
+        assert!(scale_cover(&flat, 1200, 770).iter().all(|&p| p == (12 << 16 | 200 << 8 | 99)));
+    }
     #[test] fn a_themes_startup_file_is_copied_shared_and_dropped_with_it() {
         let d = std::env::temp_dir().join(format!("zest_theme_intro_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("a")).unwrap();
         let (a, b) = (d.join("a"), d.join("b"));
