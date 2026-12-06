@@ -97,6 +97,11 @@ pub fn shelf_query(shelf: &Value, state: &Value, supplements: &HashMap<String, V
     }
 
     let sort_col = s(shelf, "sort_col").filter(|c| !c.is_empty());
+    // a random shelf (Discovery) is a sample: it leaves out games a fill-in job has not named yet (they would show as "App 1234"); they come back once they are filled in
+    if sort_col == Some("RANDOM()") {
+        let named = "name IS NOT NULL AND TRIM(name) != ''";
+        where_ = if where_ == "1=1" { named.to_string() } else { format!("({where_}) AND {named}") };
+    }
     let sort_dir = s(shelf, "sort_dir").filter(|d| !d.is_empty()).unwrap_or("DESC");
     let order = match sort_col {
         Some(c) if SORT_COLUMNS.contains(&c) => {
