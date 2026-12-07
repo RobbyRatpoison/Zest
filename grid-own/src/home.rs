@@ -1758,18 +1758,15 @@ pub enum HeadAct { Search, Filter, Libraries, Sort, Group }
 pub struct HeadPart { pub text: String, pub full: Option<String>, pub act: HeadAct }
 impl HeadPart { pub fn new(text: String, act: HeadAct) -> HeadPart { HeadPart { text, full: None, act } } }
 
-/// The longest a filter's description gets in the header before it is cut (the whole one shows on hover).
-const FILTER_DESC_MAX: usize = 70;
-
-/// A filter in words for the header: up to three plain conditions are spelled out ("Tag includes Roguelike and Completion Status is Unfinished"),
-/// anything more ("Filter: 5 rules"). None when there is no filter.
+/// A filter for the header: "Custom filter", with its rules in words for the hover when there are up to three plain ones
+/// ("Tag includes Roguelike and Completion Status is Unfinished"), else their count. None when there is no filter.
 pub fn describe_filter(tree: &serde_json::Value) -> Option<HeadPart> {
     use crate::filter_model::{field, needs_no_value, Opts};
     let custom = tree.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.trim().is_empty());
     let items = tree.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     fn count(items: &[serde_json::Value]) -> usize { items.iter().map(|it| match it.get("items").and_then(|v| v.as_array()) { Some(a) => count(a), None => 1 }).sum() }
     if !custom && items.is_empty() { return None; }
-    let complex = |n: usize| Some(HeadPart::new(if n == 1 { "Filter: 1 rule".into() } else { format!("Filter: {n} rules") }, HeadAct::Filter));
+    let complex = |n: usize| Some(HeadPart { text: "Custom filter".into(), full: Some(if n == 1 { "1 rule".into() } else { format!("{n} rules") }), act: HeadAct::Filter });
     if custom || tree.get("pagywosg").map_or(false, |v| v.as_bool().unwrap_or(true)) || items.len() > 3 { return complex(count(&items).max(1)); }
     let mut said = Vec::new();
     for it in &items {
@@ -1789,10 +1786,8 @@ pub fn describe_filter(tree: &serde_json::Value) -> Option<HeadPart> {
         said.push(format!("{label} {op_l} {val}"));
     }
     let joiner = if tree.get("logic").and_then(|v| v.as_str()) == Some("OR") { " or " } else { " and " };
-    let full = said.join(joiner);
-    if full.chars().count() <= FILTER_DESC_MAX { return Some(HeadPart::new(full, HeadAct::Filter)); }
-    let cut: String = full.chars().take(FILTER_DESC_MAX - 1).collect();
-    Some(HeadPart { text: format!("{}\u{2026}", cut.trim_end()), full: Some(full), act: HeadAct::Filter })
+    // the line says "Custom filter"; the rules in words show on hover (Rob: spelled out in the line was too much)
+    Some(HeadPart { text: "Custom filter".into(), full: Some(said.join(joiner)), act: HeadAct::Filter })
 }
 
 impl LibHead {
