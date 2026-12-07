@@ -1324,18 +1324,8 @@ impl SettingsDialog {
         if self.art_plats.is_empty() { self.art_plats.push(("steam".into(), "Steam".into(), false)); }
         ui.label(ui_kit::muted("Choose where each library gets its cover art, and in what order the sources are tried: the store's own art (where the plugin provides it), SteamGridDB (needs an API key), or Steam. Applies the next time art is fetched or re-fetched.", 0.8 * r));
         ui.add_space(0.3 * r);
-        // one row: pick a store, EDIT its order (a store already changed says so in the list), instead of a row per store
-        if self.art_plats.is_empty() { return None; }
-        self.art_pick = self.art_pick.min(self.art_plats.len() - 1);
-        let name = |s: &Self, i: usize| { let (pid, label, _) = &s.art_plats[i]; if s.art_prefs.get(pid).is_some() { format!("{label} (custom)") } else { label.clone() } };
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 7.0 * r).max(8.0 * r);
-            let shown = name(self, self.art_pick);
-            egui::ComboBox::from_id_salt("art_store_pick").width(w).selected_text(shown).show_ui(ui, |ui| {
-                for i in 0..self.art_plats.len() { let t = name(self, i); ui.selectable_value(&mut self.art_pick, i, t); }
-            });
-            if ui_kit::button(ui, "EDIT", Kind::Plain, accent, r).clicked() { self.art_edit = Some(self.art_pick); }
-        });
+        // one button; the dialog it opens has the store picker (a store already changed reads "(custom)" there)
+        if !self.art_plats.is_empty() && ui_kit::button(ui, "EDIT ART ORDER", Kind::Plain, accent, r).clicked() { self.art_edit = Some(self.art_pick.min(self.art_plats.len() - 1)); }
         None
     }
 
@@ -1348,7 +1338,17 @@ impl SettingsDialog {
         let mut lists: Vec<Vec<String>> = ART_KINDS.iter().map(|(k, _)| self.art_order(&plat, k, has_store)).collect();
         let (mut changed, mut reset, mut done) = (false, false, false);
         ui_kit::STACKED.store(true, std::sync::atomic::Ordering::Relaxed);
-        let res = ui_kit::modal_footer(ctx, "art_edit", &format!("{label} artwork"), 30.0, |ui, r| {
+        let _ = label;
+        let names: Vec<String> = self.art_plats.iter().map(|(pid, label, _)| if self.art_prefs.get(pid).is_some() { format!("{label} (custom)") } else { label.clone() }).collect();
+        let mut pick = i;
+        let res = ui_kit::modal_footer(ctx, "art_edit", "Art Order", 30.0, |ui, r| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Store").size(0.88 * r).color(ui_kit::TEXT()));
+                egui::ComboBox::from_id_salt("art_store_pick").width(ui.available_width()).selected_text(names[i].clone()).show_ui(ui, |ui| {
+                    for (n, t) in names.iter().enumerate() { ui.selectable_value(&mut pick, n, t.clone()); }
+                });
+            });
+            ui.add_space(0.3 * r);
             ui.label(ui_kit::muted("Sources are tried top to bottom until one has art. Use the arrows to reorder; untick a source to never use it.", 0.8 * r));
             for (ki, heading) in ["VERTICAL", "HORIZONTAL", "ICON"].into_iter().enumerate() {
                 ui.add_space(0.3 * r);
@@ -1381,6 +1381,7 @@ impl SettingsDialog {
                 if ui_kit::button(ui, "DONE", Kind::Plain, accent, r).clicked() { done = true; }
             });
         });
+        if pick != i { self.art_edit = Some(pick); self.art_pick = pick; }
         if res.closed || done { self.art_edit = None; }
         if !changed && !reset { return None; }
         let mut all = self.art_prefs.as_object().cloned().unwrap_or_default();
