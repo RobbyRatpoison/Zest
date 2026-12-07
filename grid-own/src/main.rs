@@ -2302,11 +2302,12 @@ impl Own {
                 let appid_row = g.appid;
                 if self.list_icons.len() > 400 { let keep = self.list_sel; self.list_icons.retain(|k, _| Some(*k) == keep); }   // the selected game's icon stays
                 self.list_icon_load(ui.ctx(), appid_row);
-                let icon_w = if let Some(Some(t)) = self.list_icons.get(&appid_row) {
-                    let side = row_h - 6.0;
+                // the icon's room is kept when a game has none (or it is still loading), so every title starts at the same place
+                let side = row_h - 6.0;
+                if let Some(Some(t)) = self.list_icons.get(&appid_row) {
                     ui.painter().image(t.id(), egui::Rect::from_min_size(egui::pos2(rect.min.x + 10.0, rect.min.y + 3.0), egui::vec2(side, side)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-                    side + 10.0
-                } else { 0.0 };
+                }
+                let icon_w = side + 10.0;
                 let g = &self.core.games[idx];
                 let status = self.list_status.get(&g.appid).cloned().unwrap_or_default();
                 let sg = ui.painter().layout_no_wrap(status, egui::FontId::proportional(0.7 * r), egui::Color32::from_rgb(0x8f, 0x98, 0xa0));
