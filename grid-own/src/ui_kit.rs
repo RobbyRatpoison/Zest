@@ -137,7 +137,7 @@ fn show_snapshot(ctx: &egui::Context, id: &str, title: &str) {
 }
 
 /// What a dialog frame reports back.
-pub struct ModalOut<R> { pub closed: bool, pub inner: Option<R> }
+pub struct ModalOut<R> { pub closed: bool, #[allow(dead_code)] pub inner: Option<R> }
 
 /// A centred dialog over a dimmed screen, as the web's `.modal-content`: surface fill, accent border with a soft glow, a header with the title
 /// and a close cross, a body, and an optional footer row. The scrim takes every click, Esc or a click outside the dialog closes it.
