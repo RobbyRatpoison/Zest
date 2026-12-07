@@ -1451,6 +1451,9 @@ struct Own {
     modal: Option<Modal>,
     lib_header: String,
     lib_head: home::LibHead,
+    /// The header part the mouse is over (its cross shows), and a click on a part or its cross waiting for the next frame (`want_head`).
+    head_hot: Option<usize>,
+    want_head: Option<(home::HeadAct, bool)>,
     lib_full: Option<(Vec<grid_core::Game>, Vec<home::GroupInfo>)>,   // the whole list before the live search narrows it
     search: String,
     search_applied: String,
@@ -1601,7 +1604,7 @@ impl Own {
         }
         ui.horizontal(|ui| {
             ui.add_space(20.0);
-            if !self.list_mode { ui.label(egui::RichText::new(self.lib_header.clone()).color(egui::Color32::from_rgb(0xc7, 0xd5, 0xe0))); }
+            if !self.list_mode { self.lib_header_ui(ui); }
             if self.tier_job.is_some() { ui.label(egui::RichText::new("Preparing covers for this size\u{2026}").weak()); }
         });
         if self.view_open { self.view_panel(ui); }
@@ -2016,6 +2019,50 @@ impl Own {
     }
 
     /// Remember the search words in state.json the way the page does: a `name LIKE` condition in front of the saved filter tree.
+    /// The Library's header: the count, then each thing that narrows or arranges the view (search, filter, libraries, sort, grouping), each one a link to where
+    /// it is set, with a cross beside the one under the mouse that undoes just that one. The duplicates hidden show on the count's hover.
+    fn lib_header_ui(&mut self, ui: &mut egui::Ui) {
+        use home::{HeadAct, HeadPart};
+        let col = egui::Color32::from_rgb(0xc7, 0xd5, 0xe0);
+        let cnt = ui.label(egui::RichText::new(self.lib_header.clone()).color(col));
+        if self.lib_head.dupes > 0 { cnt.on_hover_text(format!("{} more hidden as duplicates (Library Tools > Duplicates)", self.lib_head.dupes)); }
+        if self.lib_head.error.is_some() { return; }
+        let mut parts: Vec<HeadPart> = Vec::new();
+        let q = self.search.trim();
+        if !q.is_empty() { parts.push(HeadPart::new(format!("\"{q}\""), HeadAct::Search)); }
+        parts.extend(self.lib_head.parts.iter().cloned());
+        let ptr = ui.ctx().pointer_hover_pos();
+        let mut hot = None;
+        ui.spacing_mut().item_spacing.x = 0.3 * ui_kit::rem(ui.ctx());   // tight: the cross's room is kept after every part
+        for (i, p) in parts.iter().enumerate() {
+            // the same room each side of the dot: before it sits the previous part's cross (or, for the first, the same room left empty)
+            let pad = 0.55 * ui_kit::rem(ui.ctx());
+            if i == 0 { ui.add_space(pad); }
+            ui.label(egui::RichText::new("\u{b7}").color(ui_kit::MUTED()));
+            ui.add_space(pad);
+            let on = self.head_hot == Some(i);
+            let mut t = egui::RichText::new(&p.text).color(col);
+            if on && p.act != HeadAct::Search { t = t.underline(); }
+            let l = ui.add(egui::Label::new(t).selectable(false).sense(egui::Sense::click()));
+            let open = match p.act { HeadAct::Search => "", HeadAct::Filter | HeadAct::Libraries => "Click to open Filters", HeadAct::Sort | HeadAct::Group => "Click to open View" };
+            let tip = match (&p.full, open.is_empty()) { (Some(f), true) => f.clone(), (Some(f), false) => format!("{f}\n{open}"), (None, _) => open.to_string() };
+            let l = if tip.is_empty() { l } else { l.on_hover_text(tip) };
+            if l.hovered() && p.act != HeadAct::Search { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if l.clicked() && p.act != HeadAct::Search { self.want_head = Some((p.act, false)); }
+            // the cross always takes its room (nothing moves when it shows), and only the hovered part's is drawn and clickable
+            let x = ui.add(egui::Label::new(egui::RichText::new("\u{2715}").size(0.8 * ui_kit::rem(ui.ctx())).color(if on { ui_kit::MUTED() } else { egui::Color32::TRANSPARENT }))
+                .selectable(false).sense(if on { egui::Sense::click() } else { egui::Sense::hover() }));
+            if on {
+                let undo = match p.act { HeadAct::Search => "Clear the search", HeadAct::Filter => "Remove the filter", HeadAct::Libraries => "Show every library", HeadAct::Sort => "Sort by name again", HeadAct::Group => "Stop grouping" };
+                let x = x.clone().on_hover_text(undo);
+                if x.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                if x.clicked() { self.want_head = Some((p.act, true)); }
+            }
+            if ptr.map_or(false, |q| l.rect.union(x.rect).expand(3.0).contains(q)) { hot = Some(i); }
+        }
+        if hot != self.head_hot { self.head_hot = hot; ui.ctx().request_repaint(); }
+    }
+
     fn persist_search(&self, h: &mut HomeState) {
         let q = self.search.trim();
         let cur = h.data.state_json().get("filter_tree").cloned();
@@ -5633,6 +5680,21 @@ impl Own {
                 h.data.save_pref("filter_tree", serde_json::json!({"type": "group", "logic": "AND", "items": []}));
                 h.dirty = true;
             }
+            if let Some((act, undo)) = self.want_head.take() {
+                use home::HeadAct;
+                let empty = serde_json::json!({"type": "group", "logic": "AND", "items": []});
+                match (act, undo) {
+                    (HeadAct::Search, _) => { self.search.clear(); self.search_edit_at = None; self.persist_search(h); h.dirty = true; }
+                    // the filter goes, the search words stay
+                    (HeadAct::Filter, true) => { h.data.save_pref("filter_tree", empty); self.persist_search(h); h.dirty = true; }
+                    (HeadAct::Libraries, true) => { h.data.save_pref("hidden_platforms", serde_json::json!([])); h.dirty = true; }
+                    (HeadAct::Sort, true) => { self.view_changes.push(("sort", serde_json::json!("name"))); self.view_changes.push(("order", serde_json::json!("ASC"))); self.view_vals.0 = "name".into(); self.view_vals.1 = "ASC".into(); }
+                    (HeadAct::Group, true) => { self.view_changes.push(("group_by", serde_json::Value::Null)); self.view_vals.2 = String::new(); }
+                    (HeadAct::Filter | HeadAct::Libraries, false) => self.filter_open = true,
+                    (HeadAct::Sort | HeadAct::Group, false) => { self.view_open = true; self.view_stage = (self.view_vals.0.clone(), self.view_vals.1.clone(), self.view_vals.2.clone(), self.cw); }
+                }
+                self.head_hot = None;
+            }
             if std::mem::take(&mut self.want_show_all) {
                 // "Show All Games" on the empty page (`_showAllGames`): the filter, the search and the hidden libraries
                 self.search.clear();
@@ -6192,7 +6254,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let mut app = Own {
         window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None, trailer: None, behind: Default::default(), sfx: Default::default(),
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: false, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status: Default::default(), list_edit: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
         next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,

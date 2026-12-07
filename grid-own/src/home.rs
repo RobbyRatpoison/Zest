@@ -606,25 +606,28 @@ impl HomeData {
         // what the toolbar's CLEAR answers to (the page's `has_real_filter`): a saved filter, custom SQL or any row other than the search box's own; hidden libraries alone do not count
         let is_search = |it: &serde_json::Value| it.get("type").and_then(|v| v.as_str()) == Some("condition") && it.get("column").and_then(|v| v.as_str()) == Some("name") && it.get("operator").and_then(|v| v.as_str()) == Some("LIKE");
         let clearable = ft.map_or(false, |f| f.get("saved_filter").is_some() || f.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty()) || f.get("items").and_then(|v| v.as_array()).map_or(false, |a| a.iter().any(|it| !is_search(it))));
-        let mut head = String::new();
-        if let Some(n) = &q.active_filter_name { head += &format!(" \u{b7} {n}"); }
+        // the header's parts after the count, each one only when it differs from the default; the duplicates count shows on the count's hover
+        let mut parts: Vec<HeadPart> = Vec::new();
+        if let Some(n) = &q.active_filter_name { parts.push(HeadPart::new(n.clone(), HeadAct::Filter)); }
+        else if let Some(desc) = ft.map(|f| describe_filter(&crate::tree_without_search(f))).flatten() { parts.push(desc); }
         if !q.hidden_platforms.is_empty() {
             let shown: Vec<String> = self.conn.prepare("SELECT DISTINCT platform FROM games ORDER BY platform").ok()
                 .and_then(|mut s| s.query_map([], |r| r.get::<_, Option<String>>(0)).ok().map(|it| it.flatten().flatten().collect())).unwrap_or_default();
             let names: Vec<String> = shown.iter().filter(|p| !q.hidden_platforms.contains(p)).map(|p| plat_label(p)).collect();
-            if !names.is_empty() { head += &format!(" \u{b7} {} only", names.join(", ")); }
+            if !names.is_empty() { parts.push(HeadPart::new(format!("{} only", names.join(", ")), HeadAct::Libraries)); }
         }
         let sort = self.state.get("sort").and_then(|v| v.as_str()).unwrap_or("name");
         let order = self.state.get("order").and_then(|v| v.as_str()).unwrap_or("ASC");
         if sort != "name" || order != "ASC" {
-            head += &format!(" \u{b7} {}", sort_label(sort));
-            if sort != "random" { head += if order == "ASC" { " \u{2191}" } else { " \u{2193}" }; }
+            let mut t = sort_label(sort);
+            if sort != "random" { t += if order == "ASC" { " \u{2191}" } else { " \u{2193}" }; }
+            parts.push(HeadPart::new(t, HeadAct::Sort));
         }
-        if let Some(g) = self.state.get("group_by").and_then(|v| v.as_str()).filter(|g| !g.is_empty()) { head += &format!(" \u{b7} Grouped by {}", group_by_label(g)); }
-        if self.state.get("hide_duplicates").map_or(true, |v| v.as_bool().unwrap_or(true)) { let n = self.hidden_duplicates(); if n > 0 { head += &format!(" \u{b7} {n} hidden as duplicates"); } }
+        if let Some(g) = self.state.get("group_by").and_then(|v| v.as_str()).filter(|g| !g.is_empty()) { parts.push(HeadPart::new(format!("Grouped by {}", group_by_label(g)), HeadAct::Group)); }
+        let dupes = if self.state.get("hide_duplicates").map_or(true, |v| v.as_bool().unwrap_or(true)) { self.hidden_duplicates().max(0) } else { 0 };
         self.compute_outlines();
         self.compute_badges();
-        (games, LibHead { filtered, real_filter: clearable, total, tail: head, error: err }, groups)
+        (games, LibHead { filtered, real_filter: clearable, total, parts, dupes, error: err }, groups)
     }
 
     /// The saved sort, order and grouping, as the View panel shows them.
@@ -1744,14 +1747,59 @@ pub fn platform_label(p: &str) -> String { plat_label(p) }
 
 /// The Library's header line, in parts, so the live search can change the count and add the search words without asking the database again.
 #[derive(Clone, Default, Debug)]
-pub struct LibHead { pub filtered: bool, pub real_filter: bool, pub total: i64, pub tail: String, pub error: Option<String> }
+pub struct LibHead { pub filtered: bool, pub real_filter: bool, pub total: i64, pub parts: Vec<HeadPart>, pub dupes: i64, pub error: Option<String> }
+
+/// What a part of the Library's header stands for: a click on it opens where it is set, its cross undoes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HeadAct { Search, Filter, Libraries, Sort, Group }
+
+/// One part of the header after the count. `full` is the whole text when `text` was shortened.
+#[derive(Clone, Debug)]
+pub struct HeadPart { pub text: String, pub full: Option<String>, pub act: HeadAct }
+impl HeadPart { pub fn new(text: String, act: HeadAct) -> HeadPart { HeadPart { text, full: None, act } } }
+
+/// The longest a filter's description gets in the header before it is cut (the whole one shows on hover).
+const FILTER_DESC_MAX: usize = 70;
+
+/// A filter in words for the header: up to three plain conditions are spelled out ("Tag includes Roguelike and Completion Status is Unfinished"),
+/// anything more ("Filter: 5 rules"). None when there is no filter.
+pub fn describe_filter(tree: &serde_json::Value) -> Option<HeadPart> {
+    use crate::filter_model::{field, needs_no_value, Opts};
+    let custom = tree.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.trim().is_empty());
+    let items = tree.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    fn count(items: &[serde_json::Value]) -> usize { items.iter().map(|it| match it.get("items").and_then(|v| v.as_array()) { Some(a) => count(a), None => 1 }).sum() }
+    if !custom && items.is_empty() { return None; }
+    let complex = |n: usize| Some(HeadPart::new(if n == 1 { "Filter: 1 rule".into() } else { format!("Filter: {n} rules") }, HeadAct::Filter));
+    if custom || tree.get("pagywosg").map_or(false, |v| v.as_bool().unwrap_or(true)) || items.len() > 3 { return complex(count(&items).max(1)); }
+    let mut said = Vec::new();
+    for it in &items {
+        if it.get("type").and_then(|v| v.as_str()) != Some("condition") || it.get("value_col").is_some() { return complex(count(&items)); }
+        let col = it.get("column").and_then(|v| v.as_str()).unwrap_or("");
+        let op = it.get("operator").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(fd) = field(col) else { return complex(count(&items)) };
+        let Some(op_l) = fd.ops.iter().find(|o| o.0 == op).map(|o| o.1) else { return complex(count(&items)) };
+        // "Playtime (mins)" reads "Playtime ... 60 min"
+        let (label, unit) = match fd.label.split_once(" (") { Some((l, u)) if u.starts_with("min") => (l, " min"), Some((l, _)) => (l, ""), None => (fd.label, "") };
+        if needs_no_value(op) { said.push(format!("{label} {op_l}")); continue; }
+        let one = |v: &serde_json::Value| -> String {
+            let raw = match v { serde_json::Value::String(s) => s.clone(), other => other.to_string() };
+            match fd.opts { Opts::Static(list) => list.iter().find(|o| o.0 == raw).map_or(raw.clone(), |o| o.1.to_string()), Opts::Platforms => plat_label(&raw), _ => format!("{raw}{unit}") }
+        };
+        let val = match it.get("value") { Some(serde_json::Value::Array(a)) => a.iter().map(one).collect::<Vec<_>>().join(" or "), Some(v) => one(v), None => String::new() };
+        said.push(format!("{label} {op_l} {val}"));
+    }
+    let joiner = if tree.get("logic").and_then(|v| v.as_str()) == Some("OR") { " or " } else { " and " };
+    let full = said.join(joiner);
+    if full.chars().count() <= FILTER_DESC_MAX { return Some(HeadPart::new(full, HeadAct::Filter)); }
+    let cut: String = full.chars().take(FILTER_DESC_MAX - 1).collect();
+    Some(HeadPart { text: format!("{}\u{2026}", cut.trim_end()), full: Some(full), act: HeadAct::Filter })
+}
 
 impl LibHead {
     pub fn text(&self, shown: usize, search: &str) -> String {
         if let Some(e) = &self.error { return format!("Filter error: {e}"); }
-        let mut s = if self.filtered || !search.is_empty() { format!("Showing {shown} of {} games", self.total) } else { format!("Showing {shown} games") };
-        if !search.is_empty() { s += &format!(" \u{b7} \"{search}\""); }
-        s + &self.tail
+        // the count only: the search words and the other parts are drawn after it, each one clickable (main.rs, `lib_header_ui`)
+        if self.filtered || !search.is_empty() { format!("Showing {shown} of {} games", self.total) } else { format!("Showing {shown} games") }
     }
 }
 
