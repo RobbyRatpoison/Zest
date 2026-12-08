@@ -1377,7 +1377,7 @@ enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_
 
 
 /// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools and Community Tools lists, Settings).
-const MENU: [(&str, &str); 7] = [("game_sources", "Game Sources \u{203A}"), ("library_tools", "Library Tools \u{203A}"), ("community", "Community Tools \u{203A}"), ("data", "Backup & Data"),
+const MENU: [(&str, &str); 7] = [("game_sources", "Game Sources \u{203A}"), ("library_tools", "Library Tools \u{203A}"), ("community", "Community Tools \u{203A}"), ("data", "Backup, Import & Export"),
     ("settings", "Settings \u{203A}"), ("tutorial", "Tutorial"), ("update", "Check for Updates")];
 /// Library Tools: (menu key, title, what it does).
 const LIBRARY_TOOLS: [(&str, &str, &str); 4] = [("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),

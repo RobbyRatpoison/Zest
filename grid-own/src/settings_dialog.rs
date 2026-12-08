@@ -21,7 +21,7 @@ impl AppSub { fn title(self) -> &'static str { match self { AppSub::Background =
 enum Group { Account, Appearance, Cards, Startup, Sound, Library, Gamepad, Tuning }
 impl Group {
     const ALL: [Group; 8] = [Group::Account, Group::Appearance, Group::Cards, Group::Startup, Group::Sound, Group::Library, Group::Gamepad, Group::Tuning];   // updates: the menu's Check for Updates (it has both switches)
-    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Startup => "Startup", Group::Sound => "Sound", Group::Library => "Library", Group::Gamepad => "Gamepad", Group::Tuning => "Tuning" } }
+    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Startup => "Startup", Group::Sound => "Sound", Group::Library => "Completion & Art", Group::Gamepad => "Gamepad", Group::Tuning => "Pick 6 Tuning" } }
     /// The line under the group's name in the list.
     fn blurb(self) -> &'static str { match self { Group::Account => "Steam account and keys", Group::Appearance => "Theme, background, UI scale", Group::Cards => "Outlines, badges, mouse, tooltip", Group::Startup => "First page and the intro", Group::Sound => "Sound effects and volume", Group::Library => "Completion sync, art order", Group::Gamepad => "Buttons, stick feel, test", Group::Tuning => "Similarity, reviews, Pick 6" } }
     /// The group a tab belongs to (Settings opened on a tab by a test hook).
