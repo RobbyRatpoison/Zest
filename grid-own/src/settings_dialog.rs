@@ -18,18 +18,19 @@ impl AppSub { fn title(self) -> &'static str { match self { AppSub::Background =
 
 /// The Settings list as PlayDate shows it (Account, Appearance, Library, Gamepad, Tuning): each entry opens its own dialog, here the tabs it owns.
 #[derive(Clone, Copy, PartialEq)]
-enum Group { Account, Appearance, Cards, Startup, Sound, Library, Gamepad, Tuning }
+enum Group { Account, Appearance, Cards, Mouse, Startup, Sound, Library, Gamepad, Tuning }
 impl Group {
-    const ALL: [Group; 8] = [Group::Account, Group::Appearance, Group::Cards, Group::Startup, Group::Sound, Group::Library, Group::Gamepad, Group::Tuning];   // updates: the menu's Check for Updates (it has both switches)
-    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Startup => "Startup", Group::Sound => "Sound", Group::Library => "Completion & Art", Group::Gamepad => "Gamepad", Group::Tuning => "Pick 6 Tuning" } }
+    const ALL: [Group; 9] = [Group::Account, Group::Appearance, Group::Cards, Group::Mouse, Group::Startup, Group::Sound, Group::Library, Group::Gamepad, Group::Tuning];   // updates: the menu's Check for Updates (it has both switches)
+    fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Mouse => "Mouse & Tooltip", Group::Startup => "Startup", Group::Sound => "Sound", Group::Library => "Completion & Art", Group::Gamepad => "Gamepad", Group::Tuning => "Pick 6 Tuning" } }
     /// The line under the group's name in the list.
-    fn blurb(self) -> &'static str { match self { Group::Account => "Steam account and keys", Group::Appearance => "Theme, background, UI scale", Group::Cards => "Outlines, badges, mouse, tooltip", Group::Startup => "First page and the intro", Group::Sound => "Sound effects and volume", Group::Library => "Completion sync, art order", Group::Gamepad => "Buttons, stick feel, test", Group::Tuning => "Similarity, reviews, Pick 6" } }
+    fn blurb(self) -> &'static str { match self { Group::Account => "Steam account and keys", Group::Appearance => "Theme, background, UI scale", Group::Cards => "Outlines, badges, corners", Group::Mouse => "Mouse buttons, card tooltip", Group::Startup => "First page and the intro", Group::Sound => "Sound effects and volume", Group::Library => "Completion sync, art order", Group::Gamepad => "Buttons, stick feel, test", Group::Tuning => "Similarity, reviews, Pick 6" } }
     /// The group a tab belongs to (Settings opened on a tab by a test hook).
-    fn of(tab: Tab) -> Group { match tab { Tab::Accounts => Group::Account, Tab::Library | Tab::Art => Group::Library, Tab::Outlines | Tab::Badges | Tab::Mouse | Tab::Cards => Group::Cards, Tab::Gamepad => Group::Gamepad, Tab::Appearance => Group::Appearance, Tab::Tuning => Group::Tuning, Tab::Startup => Group::Startup, Tab::Sound => Group::Sound } }
+    fn of(tab: Tab) -> Group { match tab { Tab::Accounts => Group::Account, Tab::Library | Tab::Art => Group::Library, Tab::Outlines | Tab::Badges | Tab::Cards => Group::Cards, Tab::Mouse => Group::Mouse, Tab::Gamepad => Group::Gamepad, Tab::Appearance => Group::Appearance, Tab::Tuning => Group::Tuning, Tab::Startup => Group::Startup, Tab::Sound => Group::Sound } }
     fn tabs(self) -> &'static [(Tab, &'static str)] { match self {
         Group::Account => &[(Tab::Accounts, "ACCOUNTS")],
         Group::Appearance => &[(Tab::Appearance, "APPEARANCE")],
-        Group::Cards => &[(Tab::Cards, "CARDS"), (Tab::Mouse, "MOUSE")],
+        Group::Cards => &[(Tab::Cards, "CARDS")],
+        Group::Mouse => &[(Tab::Mouse, "MOUSE")],
         Group::Startup => &[(Tab::Startup, "STARTUP")],
         Group::Sound => &[(Tab::Sound, "SOUND")],
         Group::Library => &[(Tab::Library, "LIBRARY"), (Tab::Art, "ART")],
@@ -367,10 +368,10 @@ impl SettingsDialog {
             }); }
             ui.add_space(0.5 * r);
             // PlayDate's Library dialog is one page; the four sections it covers are drawn one after another in a single scroll area
-            let flat = group == Group::Library || (group == Group::Cards && self.app_sub.is_none());
+            let flat = group == Group::Library || group == Group::Mouse || (group == Group::Cards && self.app_sub.is_none());
             self.flat = flat;
             // Library and Game Cards are one page each: their sections are drawn one after another in a single scroll area
-            let tabs_now: Vec<Tab> = match (flat, group) { (true, Group::Cards) => vec![Tab::Cards, Tab::Mouse], (true, _) => vec![Tab::Library, Tab::Art], (false, Group::Cards) => vec![Tab::Cards], _ => vec![self.tab] };
+            let tabs_now: Vec<Tab> = match (flat, group) { (true, Group::Cards) => vec![Tab::Cards], (true, Group::Mouse) => vec![Tab::Mouse], (true, _) => vec![Tab::Library, Tab::Art], (false, Group::Cards) => vec![Tab::Cards], _ => vec![self.tab] };
             let outer_h = f32::INFINITY;
             let mut first_tab = true;
             let draw_tabs = |ui: &mut egui::Ui| {
