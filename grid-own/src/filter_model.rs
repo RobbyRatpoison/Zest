@@ -317,8 +317,10 @@ pub fn quick_filters() -> (Vec<(&'static str, Value)>, Vec<(&'static str, Value)
         ("Never Played / Unfinished", g("OR", vec![c("completion_status", "Never Played"), c("completion_status", "Unfinished")])),
         ("Beaten / Completed", g("OR", vec![c("completion_status", "Beaten"), c("completion_status", "Completed")])),
     ];
-    let status = ["Never Played", "Unfinished", "Beaten", "Completed", "Won't Play"].iter().map(|s| (*s, g("AND", vec![c("completion_status", s)]))).collect();
-    (general, status)
+    let status: Vec<(&'static str, Value)> = ["Never Played", "Unfinished", "Beaten", "Completed", "Won't Play"].iter().map(|s| (*s, g("AND", vec![c("completion_status", s)]))).collect();
+    // each carries its name (`quick`), so the Library header says "Installed" rather than "Custom filter"; editing it in the dialog drops the name
+    let named = |v: Vec<(&'static str, Value)>| v.into_iter().map(|(l, mut t)| { if t["items"].as_array().map_or(false, |a| !a.is_empty()) { t["quick"] = json!(l); } (l, t) }).collect();
+    (named(general), named(status))
 }
 
 /// A random id in the usual 8-4-4-4-12 form, for a new saved filter.

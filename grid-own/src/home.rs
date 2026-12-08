@@ -1758,7 +1758,7 @@ pub enum HeadAct { Search, Filter, Libraries, Sort, Group }
 pub struct HeadPart { pub text: String, pub full: Option<String>, pub act: HeadAct }
 impl HeadPart { pub fn new(text: String, act: HeadAct) -> HeadPart { HeadPart { text, full: None, act } } }
 
-/// A filter for the header: "Custom filter", with its rules in words for the hover when there are up to three plain ones
+/// A filter for the header: a quick filter's own name, else "Custom filter", with its rules in words for the hover when there are up to three plain ones
 /// ("Tag includes Roguelike and Completion Status is Unfinished"), else their count. None when there is no filter.
 pub fn describe_filter(tree: &serde_json::Value) -> Option<HeadPart> {
     use crate::filter_model::{field, needs_no_value, Opts};
@@ -1766,6 +1766,8 @@ pub fn describe_filter(tree: &serde_json::Value) -> Option<HeadPart> {
     let items = tree.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     fn count(items: &[serde_json::Value]) -> usize { items.iter().map(|it| match it.get("items").and_then(|v| v.as_array()) { Some(a) => count(a), None => 1 }).sum() }
     if !custom && items.is_empty() { return None; }
+    // a quick filter (Filters > Quick or Status) says its own name
+    if let Some(q) = tree.get("quick").and_then(|v| v.as_str()).filter(|q| !q.is_empty()) { return Some(HeadPart::new(q.to_string(), HeadAct::Filter)); }
     let complex = |n: usize| Some(HeadPart { text: "Custom filter".into(), full: Some(if n == 1 { "1 rule".into() } else { format!("{n} rules") }), act: HeadAct::Filter });
     if custom || tree.get("pagywosg").map_or(false, |v| v.as_bool().unwrap_or(true)) || items.len() > 3 { return complex(count(&items).max(1)); }
     let mut said = Vec::new();

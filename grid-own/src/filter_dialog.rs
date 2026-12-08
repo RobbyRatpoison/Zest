@@ -37,6 +37,8 @@ pub struct FilterDialog {
     selected: String,
     loaded_name: Option<String>,
     loaded_tree: Option<Value>,
+    /// The quick filter this dialog opened with (its name, its tree without the search row): Apply keeps the name while the rows are unchanged.
+    loaded_quick: Option<(String, Value)>,
     /// The tree this dialog opened with could not be shown as rows: Apply keeps it as it is until something is edited.
     unsupported: Option<&'static str>,
     want_pag: bool,
@@ -57,7 +59,7 @@ fn unique_index(col: &str) -> usize { match col { "tags" => 0, "groups" => 1, "g
 impl FilterDialog {
     pub fn new(tree: Option<&Value>, saved: Value, hidden: Vec<String>, platforms: Vec<String>, uniques: [Vec<String>; 4], search: &str) -> FilterDialog {
         let saved = saved.as_object().cloned().unwrap_or_default();
-        let mut d = FilterDialog { or: false, rows: Vec::new(), hidden, platforms, saved, selected: String::new(), loaded_name: None, loaded_tree: None, unsupported: None, want_pag: false, show_sql: false, sub: None, uniques, salt: 0, adv_mode: false, adv: m::Group::default(), custom_sql: String::new(), sql_open: false, cleared: false };
+        let mut d = FilterDialog { or: false, rows: Vec::new(), hidden, platforms, saved, selected: String::new(), loaded_name: None, loaded_tree: None, loaded_quick: None, unsupported: None, want_pag: false, show_sql: false, sub: None, uniques, salt: 0, adv_mode: false, adv: m::Group::default(), custom_sql: String::new(), sql_open: false, cleared: false };
         // the search box's words are a "Game Title contains" row here, as on the web page (a saved filter or nothing at all still gets one)
         let none = json!({"type": "group", "logic": "AND", "items": []});
         let Some(tree) = tree.or_else(|| (!search.trim().is_empty()).then_some(&none)) else { return d };
@@ -66,6 +68,7 @@ impl FilterDialog {
             Some(name) => { d.loaded_name = Some(name.to_string()); d.selected = name.to_string(); d.saved.get(name).map(|e| e.get("tree").cloned().unwrap_or_else(|| e.clone())) }
             None => Some(tree.clone()),
         };
+        if let Some(q) = tree.get("quick").and_then(|v| v.as_str()) { d.loaded_quick = Some((q.to_string(), m::without_search(tree))); }
         if let Some(t) = resolved { d.show_tree(&m::with_search(&t, search), true); }
         // a filter the simple builder cannot show (nested groups, an expression, custom SQL, a game list...) opens on the Advanced tab
         if d.unsupported.is_some() { d.set_mode(true); }
@@ -364,9 +367,13 @@ impl FilterDialog {
 
     /// The tree Apply writes: the rows, or a pointer to the saved filter they came from when nothing was changed.
     fn apply_tree(&self) -> Value {
-        let tree = self.current_tree();
+        let mut tree = self.current_tree();
         if let (Some(name), Some(loaded)) = (&self.loaded_name, &self.loaded_tree) {
             if m::without_search(loaded) == tree || tree_eq(loaded, &tree) { return json!({"saved_filter": name}); }
+        }
+        // a quick filter applied again unchanged keeps its name for the header
+        if let Some((name, opened)) = &self.loaded_quick {
+            if tree_eq(&m::without_search(&tree), opened) { tree["quick"] = json!(name); }
         }
         tree
     }
@@ -763,6 +770,19 @@ fn tree_eq(a: &Value, b: &Value) -> bool { a.get("logic") == b.get("logic") && a
 mod dialog_tests {
     use super::*;
     fn open(tree: Value) -> FilterDialog { FilterDialog::new(Some(&tree), json!({}), vec![], vec![], Default::default(), "") }
+    #[test] fn a_quick_filter_keeps_its_name_until_edited() {
+        let (general, _) = m::quick_filters();
+        let installed = general.iter().find(|(l, _)| *l == "Installed").unwrap().1.clone();
+        assert_eq!(installed["quick"], "Installed");
+        assert!(general[0].1.get("quick").is_none(), "All Games is no filter at all");
+        assert_eq!(crate::home::describe_filter(&installed).unwrap().text, "Installed");
+        let mut d = open(installed.clone());
+        assert_eq!(d.apply_tree()["quick"], "Installed", "applied again unchanged");
+        let d2 = FilterDialog::new(Some(&installed), json!({}), vec![], vec![], Default::default(), "doom");
+        assert_eq!(d2.apply_tree()["quick"], "Installed", "with a search");
+        d.rows.clear();
+        assert!(d.apply_tree().get("quick").is_none(), "edited: no longer the quick filter");
+    }
     #[test] fn the_search_box_words_open_as_a_title_row_and_clear_all_reports_itself() {
         let tree = json!({"type": "group", "logic": "AND", "items": [{"type": "condition", "column": "tags", "operator": "LIKE", "value": "Indie"}]});
         let d = FilterDialog::new(Some(&tree), json!({}), vec![], vec![], Default::default(), "zel");
