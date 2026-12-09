@@ -23,7 +23,7 @@ const CLIENT_UA: &str = "com.amazon.agslauncher.win/3.0.9202.1";
 const DEVICE_TYPE: &str = "A2UMVHOX7UP4V7";
 const DISTRIBUTION: &str = "https://gaming.amazon.com/api/distribution/v2/public";
 const SDK_CHANNEL: &str = "https://gaming.amazon.com/api/distribution/v2/public/download/channel/87d38116-4cbf-4af0-a371-a5b498975346";
-const NOT_CONNECTED: &str = "Not connected \u{2014} please connect your Amazon account first.";
+const NOT_CONNECTED: &str = "Not connected. Please connect your Amazon account first.";
 
 fn pause(ms: u64) { if !cfg!(test) { std::thread::sleep(Duration::from_millis(ms)); } }
 fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
@@ -270,7 +270,7 @@ impl AmazonSource {
             set_activity(&format!("Amazon Games: reading your library (page {page})"));
             let h = [("X-Amz-Target", "com.amazon.animusdistributionservice.entitlement.AnimusEntitlementsService.GetEntitlements"), ("x-amzn-token", token.as_str()), ("UserAgent", CLIENT_UA), ("Content-Type", "application/json"), ("Content-Encoding", "amz-1.0")];
             let r = self.post(ENTITLEMENTS, &h, &entitlements_body(next.as_deref(), &serial), 20).map_err(|e| format!("Network error contacting Amazon: {e}"))?;
-            if r.status >= 400 { return Err(format!("GetEntitlements failed (HTTP {}) \u{2014} try reconnecting.", r.status)); }
+            if r.status >= 400 { return Err(format!("GetEntitlements failed (HTTP {}). Try reconnecting.", r.status)); }
             let data: Value = serde_json::from_str(&r.body).map_err(|_| "Unexpected answer from Amazon".to_string())?;
             let entries = data.get("entitlements").and_then(|e| e.as_array()).cloned().unwrap_or_default();
             log(&format!("Amazon GetEntitlements page {page}: {} items", entries.len()));
@@ -386,12 +386,12 @@ impl LibrarySource for AmazonSource {
             "Paste that address below.".into()] })
     }
     fn auth_complete(&self, value: &str) -> Result<AuthStatus, String> {
-        let Some((verifier, serial)) = self.pending.lock().map_err(|_| "busy".to_string())?.take() else { return Err("Login session expired \u{2014} try connecting again.".into()) };
-        let code = code_from(value).ok_or("Could not find an authorization code in the login result \u{2014} try again.")?;
+        let Some((verifier, serial)) = self.pending.lock().map_err(|_| "busy".to_string())?.take() else { return Err("Login session expired. Try connecting again.".into()) };
+        let code = code_from(value).ok_or("Could not find an authorization code in the login result. Try again.")?;
         let body = register_body(&code, &client_id(&serial), &verifier, &serial);
         let r = self.post(&format!("{API}/auth/register"), &[("Content-Type", "application/json")], &body, 20).map_err(|e| { log(&format!("Amazon: {e}")); format!("Could not reach Amazon: {e}") })?;
-        if r.status >= 400 { log(&format!("Amazon device registration failed: HTTP {}", r.status)); return Err(format!("Amazon rejected the login (HTTP {}) \u{2014} try again.", r.status)); }
-        let reg = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| parse_registration(&v)).ok_or_else(|| { log("Amazon device registration: unexpected response shape"); "Amazon returned an unexpected response \u{2014} see zest.log.".to_string() })?;
+        if r.status >= 400 { log(&format!("Amazon device registration failed: HTTP {}", r.status)); return Err(format!("Amazon rejected the login (HTTP {}). Try again.", r.status)); }
+        let reg = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| parse_registration(&v)).ok_or_else(|| { log("Amazon device registration: unexpected response shape"); "Amazon returned an unexpected response. See zest.log.".to_string() })?;
         // a new login replaces the whole section, as PlayDate does
         self.edit(|m| { m.clear(); m.insert("access_token".into(), json!(reg.access_token)); m.insert("refresh_token".into(), json!(reg.refresh_token)); m.insert("expires_at".into(), json!(now() + reg.expires_in));
             m.insert("device_serial".into(), json!(reg.device_serial)); m.insert("username".into(), json!(reg.username)); });

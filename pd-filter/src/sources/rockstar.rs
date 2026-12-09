@@ -225,8 +225,8 @@ impl LibrarySource for RockstarSource {
 
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         if g.platform_id.trim().is_empty() { return Err("Game has no title ID: try syncing again".into()); }
-        let prefix = self.prefix().ok_or("Rockstar Games Launcher not found. Set up its Wine prefix in the Plugins dialog.")?;
-        let launcher = find_launcher(&prefix).ok_or("Rockstar Games Launcher not found. Set up its Wine prefix in the Plugins dialog.")?;
+        let prefix = self.prefix().ok_or("Rockstar Games Launcher not found. Set up its Wine prefix in Game Sources.")?;
+        let launcher = find_launcher(&prefix).ok_or("Rockstar Games Launcher not found. Set up its Wine prefix in Game Sources.")?;
         let game_exe = self.catalog().get(g.platform_id.trim()).and_then(|t| find_game_exe(&prefix, &t.exe));
         if let Some(exe) = game_exe {
             // the launcher's own command line for a game (from its log), so the title behaves as when started from the launcher

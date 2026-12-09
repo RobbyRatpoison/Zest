@@ -537,8 +537,8 @@ pub fn panel_ui(ui: &mut Ui, r: f32, p: &PagPanel, compact: bool, dim: Color32, 
         if q.verified {
             let own = !p.me.is_empty() && q.verifiers.iter().any(|v| v.to_lowercase() == p.me);
             let who = if compact { if q.verifiers.is_empty() { String::new() } else { format!(" ({})", q.verifiers.join(", ")) } }
-                      else if q.verifiers.is_empty() { String::new() } else if own { " \u{2014} already submitted".into() } else { format!(" \u{2014} see {}'s entry", q.verifiers[0]) };
-            job.append(&format!(" \u{2014} mod verified{who}"), 0.0, f(dim, 0.8 * r));
+                      else if q.verifiers.is_empty() { String::new() } else if own { ", already submitted".into() } else { format!(", see {}'s entry", q.verifiers[0]) };
+            job.append(&format!(" \u{b7} mod verified{who}"), 0.0, f(dim, 0.8 * r));
         }
         ui.add(egui::Label::new(job).wrap());
     }

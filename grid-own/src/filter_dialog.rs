@@ -429,7 +429,7 @@ impl FilterDialog {
                     let sql = self.custom_sql.trim();
                     if !sql.is_empty() {
                         if !pd_filter::is_safe_sql(sql) { ui.label(RichText::new("\u{26A0} This SQL is not allowed (only WHERE expressions over the known columns); it will be ignored.").size(0.78 * r).color(crate::ui_kit::text_danger())); }
-                        else { ui.label(RichText::new("\u{26A0} Custom SQL is active \u{2014} group builder is ignored.").size(0.78 * r).color(crate::ui_kit::warning())); }
+                        else { ui.label(RichText::new("\u{26A0} Custom SQL is active, so the group builder is ignored.").size(0.78 * r).color(crate::ui_kit::warning())); }
                     }
                 });
             }

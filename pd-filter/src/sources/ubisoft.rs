@@ -269,7 +269,7 @@ impl UbisoftSource {
     fn launch_id(&self, platform_id: &str) -> String { self.entries().into_iter().find(|e| e.space_id == platform_id).map(|e| e.launch_id).filter(|l| !l.is_empty() && l != "0").unwrap_or_else(|| platform_id.to_string()) }
     fn send(&self, url: String) -> Result<Action, String> {
         if !cfg!(unix) || cfg!(target_os = "macos") { return Ok(Action::OpenUrl(url)); }
-        let prefix = self.prefix().ok_or("Ubisoft Connect not set up. Give its Wine prefix in the Plugins dialog.")?;
+        let prefix = self.prefix().ok_or("Ubisoft Connect not set up. Give its Wine prefix in Game Sources.")?;
         // Ubisoft Connect's window will not take a link while it runs under Wine: end the session and start fresh (it re-forwards the link on startup), unless a game is running
         crate::wine::protocol_action(&url, &prefix, true, &[], &|procs| procs.iter().any(|(_, a)| a.replace('\\', "/").to_lowercase().contains(GAME_PATH_MARKER))
             .then(|| "A Ubisoft game is currently running. Close it before launching, installing or uninstalling a different game.".to_string()))

@@ -379,7 +379,7 @@ impl EpicSource {
     /// Hands a launcher link to the system: Windows and macOS open it; on Linux the launcher runs in its Wine prefix, which takes the link through `wine start`.
     fn send(&self, url: String) -> Result<Action, String> {
         if !cfg!(target_os = "linux") { return Ok(Action::OpenUrl(url)); }
-        let prefix = super::rockstar::prefix_setting(&self.config_dir, "epic_games").ok_or("Epic launcher not set up. Install it from the Plugins dialog (INSTALL LAUNCHER) or give its Wine prefix.")?;
+        let prefix = super::rockstar::prefix_setting(&self.config_dir, "epic_games").ok_or("Epic launcher not set up. Install it in Game Sources (INSTALL LAUNCHER) or give its Wine prefix.")?;
         // a live launcher takes the link itself; winegstreamer is switched off as PlayDate does (it crashes the launcher's web view)
         crate::wine::protocol_action(&url, &prefix, false, &[("WINEDLLOVERRIDES", "winegstreamer=")], &|_| None)
     }

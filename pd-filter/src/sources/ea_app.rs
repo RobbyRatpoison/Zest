@@ -204,7 +204,7 @@ impl EaSource {
             return Ok(Action::Many(vec![Action::Message(say), Action::Spawn { program: exe.to_string_lossy().to_string(), args: vec![], dir: None, env: vec![] }]));
         }
         if cfg!(target_os = "macos") { return Err("The EA App has no macOS version".into()); }
-        let prefix = self.prefix().ok_or("EA App not configured. Set up its Wine prefix in the Plugins dialog.")?;
+        let prefix = self.prefix().ok_or("EA App not configured. Set up its Wine prefix in Game Sources.")?;
         let exe = wine_launcher(&prefix).ok_or("EA App not installed in the Wine prefix")?;
         if app_running(&crate::wine::prefix_processes(&prefix)) { return Ok(Action::Message(format!("EA App is already open: {} \"{name}\" there.", verb.to_lowercase()))); }
         // winegstreamer off (it aborts the app's web view), DXVK settings for its GPU process; the app runs directly, not in a virtual desktop
@@ -274,7 +274,7 @@ impl LibrarySource for EaSource {
         if matches!(r.status, 400 | 401 | 403) { return Err("EA rejected that token. Make sure you are signed in to ea.com, open the token page again and paste the access_token it shows".into()); }
         let profile = if r.status == 200 { serde_json::from_str::<Value>(&r.body).ok().map(|v| v["pid"].clone()).unwrap_or(Value::Null) } else { Value::Null };
         let pid = match &profile["pidId"] { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => String::new() };
-        if pid.is_empty() { return Err("EA did not recognise that token. Paste the access_token value from the token page".into()); }
+        if pid.is_empty() { return Err("EA did not recognize that token. Paste the access_token value from the token page".into()); }
         let mut name = text(&profile, "displayName").to_string();
         if name.is_empty() {
             // the identity answer omits it: the first persona has it

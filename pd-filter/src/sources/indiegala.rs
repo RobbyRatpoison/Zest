@@ -19,7 +19,7 @@ const LIBRARY_URL: &str = "https://www.indiegala.com/library";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const MAX_PAGES: u32 = 200;
 const CACHE_TTL: Duration = Duration::from_secs(120);
-const EXPIRED: &str = "Session expired \u{2014} please reconnect IndieGala in the Plugins settings.";
+const EXPIRED: &str = "IndieGala session expired. Sign in again in Game Sources.";
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex { cell.get_or_init(|| Regex::new(pat).unwrap()) }
 fn pause(ms: u64) { if !cfg!(test) { std::thread::sleep(Duration::from_millis(ms)); } }
@@ -183,11 +183,11 @@ impl IndiegalaSource {
     }
     /// The game's download buttons, (system, address), read from the library pages (until the game is found or the pages run out).
     fn downloads_of(&self, prod_id: &str) -> Result<Vec<(String, String)>, String> {
-        let cookie = self.cookie().ok_or("Not connected to IndieGala \u{2014} please sign in")?;
+        let cookie = self.cookie().ok_or("Not connected to IndieGala. Please sign in")?;
         let want = prod_id.to_lowercase();
         for page in 1..=MAX_PAGES {
             let (r, url) = self.fetch(&Self::page_url(page), &cookie, 20).map_err(|e| format!("Could not reach IndieGala: {e}"))?;
-            if url.contains("/login") { return Err("Your IndieGala sign-in has expired \u{2014} please sign in again".into()); }
+            if url.contains("/login") { return Err("Your IndieGala sign-in has expired. Please sign in again".into()); }
             if r.status != 200 { return Err(format!("IndieGala answered HTTP {}", r.status)); }
             let found: Vec<(String, String)> = parse_downloads(&r.body).into_iter().filter(|(id, _, _)| *id == want).map(|(_, os, u)| (os.to_string(), u)).collect();
             if !found.is_empty() { return Ok(found); }
@@ -265,7 +265,7 @@ impl LibrarySource for IndiegalaSource {
         let (r, url) = self.fetch(LIBRARY_URL, &cookie, 15).map_err(|e| { log(&format!("IndieGala connect: {e}")); format!("Connection failed: {e}") })?;
         log(&format!("IndieGala connect: HTTP {}", r.status));
         if r.status != 200 { return Err(format!("Could not load IndieGala library (HTTP {}).", r.status)); }
-        if url.contains("/login") || !r.body.contains("profile-private-page-library") { return Err("Session cookie appears invalid \u{2014} log in to IndieGala and try again.".into()); }
+        if url.contains("/login") || !r.body.contains("profile-private-page-library") { return Err("Session cookie appears invalid. Log in to IndieGala and try again.".into()); }
         let who = Self::username_in(&r.body).unwrap_or_else(|| "Connected".into());
         for (k, v) in [("session_cookie", cookie.as_str()), ("username", who.as_str())] { crate::account::plugin_secret_set(&self.config_dir, "indiegala", k, Some(v)).map_err(|_| "Could not save the session".to_string())?; }
         log("IndieGala connected");
@@ -307,7 +307,7 @@ impl LibrarySource for IndiegalaSource {
     }
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         if g.installed {
-            let dir = g.install_path.as_deref().map(std::path::Path::new).filter(|d| d.is_dir()).ok_or("Game folder not found \u{2014} it may have been moved or deleted.")?;
+            let dir = g.install_path.as_deref().map(std::path::Path::new).filter(|d| d.is_dir()).ok_or("Game folder not found. It may have been moved or deleted.")?;
             super::folder::unpack_leftovers(dir);   // PlayDate's `_maybe_unzip`: archives dropped in the folder are unpacked when there is nothing to run
             return super::folder::launch_choice(dir, super::folder::choose_executable(dir, g.executable.as_deref()), &|abs, cwd| self.run_file(abs, cwd, g.appid));
         }
@@ -317,7 +317,7 @@ impl LibrarySource for IndiegalaSource {
         let page = Some(g.appname.clone()).filter(|u| !u.is_empty()).or_else(|| Some(g.platform_id.clone()).filter(|p| !p.is_empty()).map(|p| format!("https://www.indiegala.com/library/showcase/{p}")));
         let mut steps = vec![Action::OpenUrl(dir.to_string_lossy().to_string())];
         if let Some(u) = page { steps.push(Action::OpenUrl(u)); }
-        steps.push(Action::Message("Game folder opened \u{2014} drop the downloaded files in, then launch again.".into()));
+        steps.push(Action::Message("Game folder opened. Drop the downloaded files in, then launch again.".into()));
         Ok(Launch { action: Action::Many(steps), record: false })
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {

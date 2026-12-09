@@ -42,7 +42,7 @@ fn store_id_only(s: &str) -> bool { s.len() == 12 && s.chars().all(|c| c.is_asci
 
 /// The backend's answer: the last line that starts with `{` must be schema 1 for this market, with an `entitlements` list; rows keep their Store ID as key (only 12-character ids).
 pub fn parse_library(stdout: &str, exit_ok: bool, market: &str) -> Result<HashMap<String, Value>, String> {
-    if !exit_ok { return Err("Xodus Nexus could not load your account licences. Open Nexus, make sure you are signed in, then try again.".into()); }
+    if !exit_ok { return Err("Xodus Nexus could not load your account licenses. Open Nexus, make sure you are signed in, then try again.".into()); }
     let line = stdout.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
     let v: Value = serde_json::from_str(line).map_err(|_| "Xodus Nexus returned something unreadable.".to_string())?;
     let ok = v.is_object() && v.get("schema").and_then(|s| s.as_i64()) == Some(1) && v.get("market").and_then(|m| m.as_str()) == Some(market) && v.get("entitlements").map_or(false, |e| e.is_array());

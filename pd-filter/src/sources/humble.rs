@@ -15,7 +15,7 @@ use std::time::Duration;
 
 const API: &str = "https://www.humblebundle.com/api/v1";
 const UA: &str = "Mozilla/5.0 (compatible; PlayDate)";
-const EXPIRED: &str = "Session expired — please reconnect.";
+const EXPIRED: &str = "Session expired. Please reconnect.";
 const NON_GAME_KEYWORDS: &[&str] = &["soundtrack", " ost", "original score", "music pack", "artbook", "art book", "digital art", "wallpaper", "comic", "ebook", "e-book", "graphic novel", "documentary", "making of", "source code", "installer"];
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex { cell.get_or_init(|| Regex::new(pat).unwrap()) }
@@ -219,7 +219,7 @@ impl LibrarySource for HumbleSource {
     }
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         if !g.installed { return Err(format!("{} is not installed yet.", g.name)); }
-        let dir = g.install_path.as_deref().map(std::path::Path::new).filter(|d| d.is_dir()).ok_or("Game folder not found \u{2014} it may have been moved or deleted.")?;
+        let dir = g.install_path.as_deref().map(std::path::Path::new).filter(|d| d.is_dir()).ok_or("Game folder not found. It may have been moved or deleted.")?;
         super::folder::unpack_leftovers(dir);   // an archive left from a download Zest could not unpack at the time
         // nothing to run (an installer Zest could not unpack, say): open the folder so the user can see what is there
         let mut choice = super::folder::choose_executable(dir, g.executable.as_deref());
@@ -267,7 +267,7 @@ impl LibrarySource for HumbleSource {
     fn platform_choice(&self) -> bool { true }
     fn pick_program_each_time(&self) -> bool { true }
     fn install_options(&self, _cx: &SourceCtx, g: &GameRef) -> Result<Vec<super::InstallOption>, String> {
-        let cookie = self.secret("session_cookie").ok_or("Not connected to Humble Bundle \u{2014} please reconnect")?;
+        let cookie = self.secret("session_cookie").ok_or("Not connected to Humble Bundle. Please reconnect")?;
         if !cookie.starts_with("ory_session") { return Ok(vec![]); }
         let (_, sub) = self.resolve_item(&cookie, g, &Cancel::new())?;
         let mut out: Vec<super::InstallOption> = vec![];
@@ -283,14 +283,14 @@ impl LibrarySource for HumbleSource {
         Ok(out)
     }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
-        let cookie = self.secret("session_cookie").ok_or("Not connected to Humble Bundle \u{2014} please reconnect")?;
+        let cookie = self.secret("session_cookie").ok_or("Not connected to Humble Bundle. Please reconnect")?;
         // the rebuilt site signs each download address on request (the page's own "Download" button asks `getSignedUrlsForEntitlements` for the item)
         if cookie.starts_with("ory_session") { return self.install_new_site(&cookie, g, progress, cancel); }
         let (gamekey, machine) = g.slug.split_once('/').ok_or("This game has no Humble order link; sync your Humble library again")?;
         progress(&format!("{}: asking Humble for the download", g.name), 0, 0);
         // a fresh order: the download addresses are signed and expire
         let r = self.get(&format!("{API}/order/{gamekey}"), &cookie, "application/json", 15)?;
-        if Self::rejected(r.status) { return Err("Could not fetch the download link \u{2014} try reconnecting your Humble account.".into()); }
+        if Self::rejected(r.status) { return Err("Could not fetch the download link. Try reconnecting your Humble account.".into()); }
         let order: Value = serde_json::from_str(&r.body).map_err(|_| "Humble sent an unexpected answer".to_string())?;
         let (url, filename, platform) = pick_download(&order, machine, crate::native_exe::Os::current()).ok_or("Humble offers no download for this game")?;
         log(&format!("Humble: downloading {:?} for {:?} ({platform})", filename, g.name));
@@ -490,7 +490,7 @@ impl HumbleSource {
         let bundle = found.as_ref().map(|i| i.bundle_id.clone()).or(slug_bundle).ok_or("This game has no Humble link; sync your Humble library again")?;
         let page_url = format!("{}/{bundle}", super::humble_site::LIBRARY_URL);
         let page = self.get(&page_url, cookie, "text/html", 30)?;
-        if Self::rejected(page.status) { return Err("Could not read the bundle page \u{2014} try reconnecting your Humble account.".into()); }
+        if Self::rejected(page.status) { return Err("Could not read the bundle page. Try reconnecting your Humble account.".into()); }
         let order = super::humble_site::bundle_order(&page.body, &bundle, "", &HashMap::new());   // no map: an item is found by its id, else by its title
         let want = g.name.trim().to_lowercase();
         let sub = order.get("subproducts").and_then(|s| s.as_array()).into_iter().flatten()
@@ -504,7 +504,7 @@ impl HumbleSource {
         let (page_url, sub) = self.resolve_item(cookie, g, cancel)?;
         let item_id = sub.get("item_id").and_then(|i| i.as_str()).filter(|i| !i.is_empty()).ok_or("Humble gave no id for this game")?.to_string();
         let action = super::humble_site::discover_page_action(self.http.as_ref(), cookie, &page_url, "getSignedUrlsForEntitlements")?;
-        let signed = super::humble_site::signed_urls(self.http.as_ref(), cookie, &page_url, &action, &item_id).map_err(|e| if e == "EXPIRED" { "Could not fetch the download link \u{2014} try reconnecting your Humble account.".to_string() } else { e })?;
+        let signed = super::humble_site::signed_urls(self.http.as_ref(), cookie, &page_url, &action, &item_id).map_err(|e| if e == "EXPIRED" { "Could not fetch the download link. Try reconnecting your Humble account.".to_string() } else { e })?;
         // the person picked the build when there were several (asked at each install); with no pick, this system's preference
         let (pref, only) = ("auto", super::take_install_choice(g.appid));
         let (url, filename, platform) = pick_signed(&sub, &signed, &download_order(pref, only.as_deref(), crate::native_exe::Os::current())).ok_or("Humble offers no download for this game")?;
@@ -694,7 +694,7 @@ mod tests {
     #[test] fn a_rejected_session_stops_the_sync_with_the_plugins_message() {
         let mut st = site(); st.session = 401;
         let (s, site, d) = setup("expired", st);
-        assert_eq!(s.sync(&cx(&d, site), &mut |_| {}, &Cancel::new()).unwrap_err(), "Session expired — please reconnect.");
+        assert_eq!(s.sync(&cx(&d, site), &mut |_| {}, &Cancel::new()).unwrap_err(), "Session expired. Please reconnect.");
         let d2 = std::env::temp_dir().join("zest_hum_nocookie"); let _ = std::fs::remove_dir_all(&d2); std::fs::create_dir_all(&d2).unwrap(); std::fs::write(d2.join("config.json"), "{}").unwrap();
         let s2 = HumbleSource::new(Arc::new(site_default()), d2.clone(), d2.join("g.db"));
         assert_eq!(s2.sync(&cx(&d2, Arc::new(site_default())), &mut |_| {}, &Cancel::new()).unwrap_err(), "Not connected");

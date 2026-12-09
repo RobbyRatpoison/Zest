@@ -170,7 +170,7 @@ impl App {
                 if ui_kit::button(ui, if found.is_empty() { "IMPORT FROM A FOLDER..." } else { "IMPORT FROM ANOTHER FOLDER..." }, Kind::Plain, accent, r).clicked() && !busy { import = Some(None); }
                 ui.add_space(0.8 * r);
                 ui.label(egui::RichText::new("Set up your library").strong().color(crate::ui_kit::heading()).size(r));
-                ui.label(ui_kit::muted("Zest keeps your games in a library on this computer. Sign in with Steam, or find the account Steam already has on this computer, or type your Steam ID. Other stores are added later from the Plugins dialog.", 0.82 * r));
+                ui.label(ui_kit::muted("Zest keeps your games in a library on this computer. Sign in with Steam, or find the account Steam already has on this computer, or type your Steam ID. Other stores are added later in Game Sources.", 0.82 * r));
                 ui.add_space(0.4 * r);
                 if let Some(u) = form.ui(ui, r, accent) { open = Some(u); }
                 if let Some(m) = form.status.take() { new_status = Some(m); }

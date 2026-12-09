@@ -148,7 +148,7 @@ impl LibrarySource for BattleNetSource {
             });
         }
         if cfg!(target_os = "macos") { return Ok(Launch { action: Action::OpenUrl(format!("battlenet://{code}")), record: g.installed }); }
-        let prefix = self.prefix().filter(|p| p.is_dir()).ok_or("Battle.net is not set up. Install it from the Plugins dialog (INSTALL LAUNCHER) or give its Wine prefix.")?;
+        let prefix = self.prefix().filter(|p| p.is_dir()).ok_or("Battle.net is not set up. Install it in Game Sources (INSTALL LAUNCHER) or give its Wine prefix.")?;
         let exe = super::rockstar::find_file(&prefix.join("drive_c"), "Battle.net.exe", 8).ok_or("Battle.net.exe not found in the prefix: reinstall the launcher.")?;
         let running = crate::wine::prefix_has_running_process(&prefix);
         if !g.installed {
@@ -178,7 +178,7 @@ impl LibrarySource for BattleNetSource {
     /// notices an install it did not start when it looks at that page, after which it shows the download itself (tried with Heroes of the Storm).
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<super::Installed, String> {
         use std::time::{Duration, Instant};
-        let prefix = self.prefix().filter(|p| p.is_dir()).ok_or("Battle.net is not set up. Install it from the Plugins dialog (INSTALL LAUNCHER) or give its Wine prefix.")?;
+        let prefix = self.prefix().filter(|p| p.is_dir()).ok_or("Battle.net is not set up. Install it in Game Sources (INSTALL LAUNCHER) or give its Wine prefix.")?;
         let code = bn::by_code(g.platform_id.trim()).ok_or_else(|| format!("{} is not a game Zest can install from Battle.net yet", g.name))?;
         if !code.lic_ok && !code.free { return Err(format!("{} cannot be installed from here", g.name)); }
         let name = g.name.clone();

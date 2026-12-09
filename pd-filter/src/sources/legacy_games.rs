@@ -177,7 +177,7 @@ impl LibrarySource for LegacyGamesSource {
     }
 
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
-        let prefix = self.prefix().ok_or("Legacy Games Launcher not set up. Give its Wine prefix in the Plugins dialog.")?;
+        let prefix = self.prefix().ok_or("Legacy Games Launcher not set up. Give its Wine prefix in Game Sources.")?;
         if let Some((e, dir)) = Self::install_of(&prefix, g.appname.trim()) {
             let exe = Path::new(&dir).join(&e.game_exe);
             if !e.game_exe.is_empty() && exe.is_file() { return Ok(Launch { action: crate::wine::launch_action(&exe, &prefix)?, record: true }); }

@@ -28,8 +28,8 @@ const RATINGS: &str = "https://reviews.gog.com/v1/products";
 const ACHIEVEMENTS: &str = "https://gameplay.gog.com/clients";
 const GAMESDB: &str = "https://gamesdb.gog.com/platforms/gog/external_releases";
 const ORDERS: &str = "https://embed.gog.com/account/settings/orders/data?canceled=0&completed=1&in_progress=1&not_redeemed=1&pending=1&redeemed=1&page=";
-const RECONNECT: &str = "Not connected to GOG \u{2014} please reconnect";
-const EXPIRED: &str = "GOG session expired \u{2014} please reconnect";
+const RECONNECT: &str = "Not connected to GOG. Please reconnect";
+const EXPIRED: &str = "GOG session expired. Please reconnect";
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex { cell.get_or_init(|| Regex::new(pat).unwrap()) }
 fn pause(ms: u64) { if !cfg!(test) { std::thread::sleep(Duration::from_millis(ms)); } }
@@ -207,7 +207,7 @@ impl GogSource {
         use super::gog_launch as gl;
 
         if !g.installed { return Err(format!("{} is not installed yet.", g.name)); }
-        let dir = g.install_path.as_deref().map(std::path::Path::new).filter(|d| d.is_dir()).ok_or("Game folder not found \u{2014} it may have been moved or deleted.")?;
+        let dir = g.install_path.as_deref().map(std::path::Path::new).filter(|d| d.is_dir()).ok_or("Game folder not found. It may have been moved or deleted.")?;
         match gl::dosbox_launch(dir, &g.platform_id, which) {
             gl::Dosbox::Run { bin, args, cwd } => return Ok(Launch { action: Action::Spawn { program: bin.to_string_lossy().to_string(), args, dir: Some(cwd.to_string_lossy().to_string()), env: vec![] }, record: true }),
             gl::Dosbox::Missing => return Err("This is a DOSBox game and DOSBox is not installed. Install dosbox, dosbox-staging or dosbox-x.".into()),

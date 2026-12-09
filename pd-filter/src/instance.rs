@@ -16,7 +16,7 @@ pub fn acquire(dir: &Path) -> Result<Instance, String> {
         Ok(()) => { let _ = f.set_len(0); let _ = write!(f, "{}", std::process::id()); let _ = f.flush(); Ok(Instance { _file: f }) }
         Err(TryLockError::WouldBlock) => {
             let pid = std::fs::read_to_string(&path).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
-            Err(format!("Zest is already running{} with the data folder {}. Close it first (it may be minimised or on another desktop), or start this one with a different folder.", pid.map(|p| format!(" (process {p})")).unwrap_or_default(), dir.display()))
+            Err(format!("Zest is already running{} with the data folder {}. Close it first (it may be minimized or on another desktop), or start this one with a different folder.", pid.map(|p| format!(" (process {p})")).unwrap_or_default(), dir.display()))
         }
         Err(TryLockError::Error(e)) => Err(format!("Cannot lock {}: {e}", path.display())),
     }

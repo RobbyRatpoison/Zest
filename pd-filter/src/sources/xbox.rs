@@ -25,7 +25,7 @@ const USER_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const PROFILE_URL: &str = "https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag";
 const STATS_URL: &str = "https://userstats.xboxlive.com/batch";
-const EXPIRED: &str = "Xbox session expired \u{2014} please reconnect";
+const EXPIRED: &str = "Xbox session expired. Please reconnect";
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex { cell.get_or_init(|| Regex::new(pat).unwrap()) }
 fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }

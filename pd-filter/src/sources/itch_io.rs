@@ -20,7 +20,7 @@ const API: &str = "https://itch.io/api/1";
 const API_NEW: &str = "https://api.itch.io";
 const KEYS_URL: &str = "https://itch.io/user/settings/api-keys";
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-const REJECTED: &str = "API key rejected \u{2014} please reconnect";
+const REJECTED: &str = "API key rejected. Please reconnect";
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex { cell.get_or_init(|| Regex::new(pat).unwrap()) }
 fn pause(ms: u64) { if !cfg!(test) { std::thread::sleep(Duration::from_millis(ms)); } }

@@ -49,7 +49,7 @@ pub struct Appearance {
 /// The Theme Editor's rows, as PlayDate's `THEME_VAR_META`: variable, group, label, what it colors.
 const META: &[(&str, &str, &str, &str)] = &[
     ("--bg-page", "Backgrounds", "Page Background", "Window body behind all surfaces"),
-    ("--bg-surface", "Backgrounds", "Surface", "Primary UI surface \u{2014} toolbars, panels"),
+    ("--bg-surface", "Backgrounds", "Surface", "Primary UI surface: toolbars, panels"),
     ("--bg-raised", "Backgrounds", "Raised Surface", "Modals, dropdowns, context menus"),
     ("--bg-input", "Backgrounds", "Input Background", "Text fields and inset areas"),
     ("--bg-card", "Backgrounds", "Card Background", "Game cards in grids and shelves"),
@@ -472,7 +472,7 @@ fn preview(ui: &mut egui::Ui, r: f32, tab: usize, vars: &[(String, String)]) {
     };
     match tab {
         0 => {
-            p.text(pos2(left, y), Align2::LEFT_TOP, "Your library \u{2014} 1,234 games tracked", f(0.85), text); y += 1.6 * r;
+            p.text(pos2(left, y), Align2::LEFT_TOP, "Your library \u{b7} 1,234 games tracked", f(0.85), text); y += 1.6 * r;
             label(&mut y, "RECENTLY ADDED"); cards(&mut y, &["Game 1", "Game 2", "Game 3", "Game 4"], false);
             label(&mut y, "INSTALLED"); cards(&mut y, &["Game 5", "Game 6", "Game 7"], false);
         }

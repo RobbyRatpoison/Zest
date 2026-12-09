@@ -3509,7 +3509,7 @@ impl Own {
                     ui.add_space(0.4 * r);
                     ui.label(ui_kit::muted(if n.data_restored { "Your library and settings were put back as they were before the update." } else { "Your library and settings were not copied before the update, so they are as the new version left them." }, 0.85 * r));
                     ui.add_space(0.4 * r);
-                    ui.label(ui_kit::muted(format!("Zest will not offer {} again. Send Log (Settings > Support) tells the developer what went wrong.", n.failed), 0.85 * r));
+                    ui.label(ui_kit::muted(format!("Zest will not offer {} again. SEND LOG in Settings tells the developer what went wrong.", n.failed), 0.85 * r));
                 }, |ui, r| {
                     // a button to land on: with only the header's cross, the footer strip was empty and a gamepad had nothing to press
                     if ui_kit::nav_button(ui, "OK", ui.available_width(), r, None).clicked() { ok = true; }

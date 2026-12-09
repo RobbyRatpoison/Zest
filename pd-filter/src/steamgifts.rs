@@ -242,7 +242,7 @@ pub fn classify_unmatched(rec: &Value, steam: &dyn SteamLookup, cache: &mut Map<
             let t = info.kind.clone().unwrap_or_default().to_lowercase();
             if let (false, Some(base)) = (t.is_empty() || t == "game", info.fullgame_name.clone()) { return (format!("Steam package ({} for {base})", kind_label(&t)), info.fullgame_appid, Some(base)); }
         }
-        return ("Steam package \u{2014} none of its games are in your library".into(), None, None);
+        return ("Steam package: none of its games are in your library".into(), None, None);
     }
     let info = appdetails_lite(steam, cache, sid);
     if info.error { return ("Could not check Steam (try again later)".into(), None, None); }
