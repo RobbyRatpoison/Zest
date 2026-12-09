@@ -505,6 +505,9 @@ fn reveal_file(path: &std::path::Path) {
     });
 }
 
+/// SYNC ALL's entry for Steam in the queue of store syncs: Steam is synced by POPULATE ZEST, not by a store source.
+pub const STEAM_IN_QUEUE: &str = "steam";
+
 fn open_url(url: &str) {
     #[cfg(target_os = "linux")] let (prog, args): (&str, Vec<&str>) = ("xdg-open", vec![url]);
     #[cfg(target_os = "macos")] let (prog, args): (&str, Vec<&str>) = ("open", vec![url]);
@@ -992,6 +995,7 @@ impl HomeState {
         if let Some(p) = &next { pd_filter::net::log(&format!("startup sync: picked {p} (window context {})", self.companion_ctx.is_some())); }
         if let (Some(platform), Some(ctx)) = (next, self.companion_ctx.clone()) {
             pd_filter::net::log(&format!("startup sync: {platform}"));
+            if platform == STEAM_IN_QUEUE { self.start_job(&ctx, sync::Kind::Populate, None, None, vec![0], "Adding new games", None); return; }
             let label = format!("Syncing {}", self.sources.label(&platform));
             self.start_sync_with(&ctx, sync::Kind::PluginSync, None, Some(platform), vec![0], &label, None);
         }

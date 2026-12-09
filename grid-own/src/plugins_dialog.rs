@@ -99,11 +99,12 @@ impl PluginsDialog {
         let res = ui_kit::modal(ctx, "game_sources", ui_kit::SOURCES_TITLE, ui_kit::SOURCES_WIDTH, |ui, r| {
             ui_kit::source_tabs(ui, "stores", r);
             ui.horizontal(|ui| {
-                // SYNC ALL: every store that can sync and is signed in (or needs no sign-in), one after another, as the syncs at start do
-                let all: Vec<String> = self.order.iter().filter(|&&i| { let c = self.plugins[i].src.caps(); c.sync && (!c.auth || self.rows[i].connected == Some(true)) }).map(|&i| self.plugins[i].src.id().to_string()).collect();
+                // SYNC ALL: Steam (its POPULATE ZEST), then every store that can sync and is signed in (or needs no sign-in), one after another, as the syncs at start do
+                let all: Vec<String> = self.steam.iter().map(|_| crate::STEAM_IN_QUEUE.to_string()).chain(self.order.iter().filter(|&&i| { let c = self.plugins[i].src.caps(); c.sync && (!c.auth || self.rows[i].connected == Some(true)) }).map(|&i| self.plugins[i].src.id().to_string())).collect();
+                if !all.is_empty() { ui.ctx().data_mut(|d| { if d.get_temp::<String>(egui::Id::new("psn_busy_note")).is_some_and(|n| n.starts_with("No store")) { d.remove::<String>(egui::Id::new("psn_busy_note")); } }); }
                 let checking = self.rows.iter().enumerate().any(|(i, r)| self.plugins[i].src.caps().auth && r.connected.is_none() && r.busy);
                 let label = if checking { "CHECKING SIGN-INS..." } else { "SYNC ALL" };
-                let b = ui_kit::button(ui, label, Kind::Primary, accent, r).on_hover_text("Sync every signed-in store, one after another");
+                let b = ui_kit::button(ui, label, Kind::Primary, accent, r).on_hover_text("Sync Steam and every signed-in store, one after another");
                 if b.clicked() && !checking { if all.is_empty() { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("psn_busy_note"), "No store is signed in yet.".to_string())); } else { out = PluginsOut::SyncAll(all); } }
                 ui.label(ui_kit::muted("Library sources: the stores built into Zest, and any plugins that add more (Library Tools > Plugins).", 0.85 * r));
             });
@@ -113,7 +114,8 @@ impl PluginsDialog {
                 let count = if *done > *total || (label.starts_with("Syncing ") && *total <= 1) { format!("{done} game{}", if *done == 1 { "" } else { "s" }) } else { format!("{done} / {total}") };
                 ui.label(egui::RichText::new(format!("Working: {label}  {count}{}", wait.as_ref().map(|w| format!("  \u{b7}  {w}")).unwrap_or_default())).size(0.85 * r).color(accent)); ui.add_space(0.4 * r); }
             { let id = egui::Id::new("psn_busy_note");
-              if working.is_none() { ui.ctx().data_mut(|d| d.remove::<String>(id)); }
+              // a note about a running job goes when the job ends; SYNC ALL's "nothing signed in" stays until another note replaces it
+              if working.is_none() && ui.ctx().data(|d| d.get_temp::<String>(id)).is_some_and(|n| n.contains("still running")) { ui.ctx().data_mut(|d| d.remove::<String>(id)); }
               else if let Some(n) = ui.ctx().data(|d| d.get_temp::<String>(id)) { ui.label(egui::RichText::new(n).size(0.85 * r).color(egui::Color32::from_rgb(230, 170, 60))); ui.add_space(0.4 * r); } }
             let max_h = (ui.ctx().content_rect().height() - 16.0 * r).max(12.0 * r);
             // the bar always shows (handle visible at rest, not only on hover): the list usually runs past the window and nothing else said it scrolls
