@@ -44,8 +44,14 @@ pub struct ImportStats { pub new_appids: Vec<i64>, pub added: usize, pub updated
     /// Records that named a game the store already had under another id (a second purchase of it): folded into the existing row instead of added.
     pub merged: usize }
 
-/// `_next_negative_appid`
-fn next_appid(c: &Connection) -> rusqlite::Result<i64> { Ok(c.query_row("SELECT MIN(appid) FROM games WHERE appid < 0", [], |r| r.get::<_, Option<i64>>(0))?.map_or(-1, |m| m - 1)) }
+/// `_next_negative_appid`: the id for a new non-Steam game, below every game's and every blacklisted game's. A blacklist entry is keyed by its
+/// appid, so handing a blacklisted id to a new game would let blacklisting that one replace the old entry, and the old game would come back.
+pub fn next_appid(c: &Connection) -> rusqlite::Result<i64> {
+    let games: Option<i64> = c.query_row("SELECT MIN(appid) FROM games WHERE appid < 0", [], |r| r.get(0))?;
+    // a library without a blacklist table (tests, a very old file) has nothing to avoid
+    let listed: Option<i64> = c.query_row("SELECT MIN(appid) FROM blacklist WHERE appid < 0", [], |r| r.get(0)).unwrap_or(None);
+    Ok(games.into_iter().chain(listed).min().map_or(-1, |m| m - 1))
+}
 
 /// Imports `records` for `platform` in one transaction. A game already in the library (same platform and id) keeps its name, status, groups and everything
 /// the user or a scrape set; a source refreshes only what it owns (playtime, last played, install state, links) and fills blank metadata. `now` stamps
@@ -199,6 +205,16 @@ mod tests {
         let st = import(&mut c, "gog", &[rec("bad", "Bad"), rec("anyplat", "Any"), rec("ok", "Ok")], 1).unwrap();
         assert_eq!((st.added, st.skipped_blacklisted), (1, 2));
         assert_eq!(import(&mut c, "epic_games", &[rec("bad", "Same id, other store")], 1).unwrap().added, 1);
+    }
+    #[test] fn a_blacklisted_games_id_is_never_handed_out_again() {
+        let mut c = db();
+        import(&mut c, "gog", &[rec("a", "A"), rec("junk", "Junk Demo")], 1).unwrap();
+        let junk: i64 = c.query_row("SELECT appid FROM games WHERE platform_id = 'junk'", [], |r| r.get(0)).unwrap();
+        c.execute("INSERT INTO blacklist (appid, name, platform_id, platform) VALUES (?1, 'Junk Demo', 'junk', 'gog')", [junk]).unwrap();
+        c.execute("DELETE FROM games WHERE appid = ?1", [junk]).unwrap();
+        let st = import(&mut c, "gog", &[rec("junk", "Junk Demo"), rec("new", "New")], 2).unwrap();
+        assert_eq!((st.added, st.skipped_blacklisted), (1, 1));
+        assert_eq!(st.new_appids, [junk - 1], "the blacklisted id stays its own");
     }
     #[test] fn a_known_game_is_refreshed_not_replaced() {
         let mut c = db();

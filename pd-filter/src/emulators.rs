@@ -350,8 +350,7 @@ fn extensions_for(root: &Path, id: &str, platform: &str) -> HashSet<String> {
     from(get_entry(root, id).as_ref().and_then(|e| e.get("extensions")))
 }
 fn next_appid(c: &Connection) -> Result<i64, String> {
-    let min: Option<i64> = c.query_row("SELECT MIN(appid) FROM games WHERE appid < 0", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    Ok(min.map_or(-1, |m| m - 1))
+    crate::importer::next_appid(c).map_err(|e| e.to_string())
 }
 fn known_ids(c: &Connection, platform: &str) -> Result<(HashSet<String>, HashSet<String>), String> {
     let existing = c.prepare("SELECT platform_id FROM games WHERE platform = ?").and_then(|mut s| s.query_map([platform], |r| r.get::<_, Option<String>>(0)).map(|r| r.flatten().flatten().collect())).map_err(|e| e.to_string())?;
