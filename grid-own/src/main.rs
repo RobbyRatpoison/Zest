@@ -1193,6 +1193,13 @@ impl HomeState {
                 let p = std::path::Path::new(&dir);
                 // never a root, a home folder or anything with fewer than three parts; and only a real folder
                 let safe = p.is_absolute() && p.components().count() >= 3 && std::env::var_os("HOME").map_or(true, |h| std::path::Path::new(&h) != p);
+                // another game installed in the same folder (two titles that clean to one folder name, from before each got its own): its files stay
+                let shared = if delete && p.is_dir() { appid.and_then(|id| pd_filter::sources::folder::folder_used_by(&self.data.db_path(), id, p)) } else { None };
+                if let Some(other) = shared {
+                    if let Some(id) = appid { self.data.clear_install(id); self.dirty = true; }
+                    self.toast(format!("Forgotten; {other} is installed in the same folder, so its files were left"));
+                    return;
+                }
                 if delete && p.is_dir() {
                     if !safe { self.toast("Zest will not delete that folder"); return; }
                     if let Err(e) = std::fs::remove_dir_all(p) { self.toast(format!("Could not delete {dir}: {e}")); return; }

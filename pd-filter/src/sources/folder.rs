@@ -1,6 +1,6 @@
 //! What the stores that hand out plain game folders (itch.io, IndieGala, Humble) share: starting the file chosen or guessed in a folder, and turning "install" into download-and-unpack.
 use super::{Action, Launch};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Runs `exe`: a macOS `.app` through `open`; a Windows `.exe` directly on Windows, elsewhere through Proton or Wine in `prefix` (see `wine`); anything else is made executable and
 /// started in `cwd`.
@@ -279,6 +279,25 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// for "drop the downloaded files in here", is not an install.
 /// A folder path as a key for "is this the same folder?": on Windows either slash and any letter case name the same folder (a stored path can be
 /// `games/Game` while the folder listing says `games\Game`); elsewhere only a trailing slash is dropped.
+/// The other game of the library (its name) whose install is `dir`, if any: two games that clean to the same folder name must not share one.
+pub fn folder_used_by(db: &Path, appid: i64, dir: &Path) -> Option<String> {
+    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+    let want = path_key(&dir.to_string_lossy());
+    let mut st = c.prepare("SELECT COALESCE(name, ''), install_path FROM games WHERE appid <> ?1 AND COALESCE(install_path, '') <> ''").ok()?;
+    let rows = st.query_map([appid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()?;
+    let found = rows.flatten().find(|(_, p)| path_key(p) == want).map(|(n, _)| n);
+    found
+}
+
+/// The folder a new install of a game goes to in `games_dir`: its cleaned name, or the name with `_<store id>` when another game already has that folder.
+pub fn install_folder(db: &Path, games_dir: &Path, appid: i64, name: &str, store_id: &str) -> PathBuf {
+    let clean = super::indiegala::safe_dirname(name);
+    let plain = games_dir.join(&clean);
+    if folder_used_by(db, appid, &plain).is_none() { return plain; }
+    games_dir.join(format!("{clean}_{}", super::indiegala::safe_dirname(store_id)))
+}
+
 pub fn path_key(p: &str) -> String {
     if cfg!(windows) { p.replace('/', "\\").trim_end_matches('\\').to_lowercase() } else { p.trim_end_matches('/').to_string() }
 }
@@ -288,6 +307,21 @@ pub fn mb(n: u64) -> String { format!("{:.1}", n as f64 / 1e6) }
 #[cfg(test)]
 mod pick_tests {
     use super::*;
+    #[test] fn two_games_with_one_folder_name_get_two_folders_and_one_keeps_the_others_files() {
+        let d = std::env::temp_dir().join(format!("zest_folder_shared_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let db = d.join("games_1.db"); crate::schema::init_db(&db).unwrap();
+        let games = d.join("games");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute("INSERT INTO games (appid, name, platform, platform_id) VALUES (-1, 'Game: Deluxe', 'humble', 'game_a'), (-2, 'Game Deluxe', 'humble', 'game_b')", []).unwrap();
+        let first = install_folder(&db, &games, -1, "Game: Deluxe", "game_a");
+        assert_eq!(first, games.join("Game Deluxe"));
+        c.execute("UPDATE games SET installed = 1, install_path = ?1 WHERE appid = -1", [first.to_string_lossy()]).unwrap();
+        assert_eq!(install_folder(&db, &games, -1, "Game: Deluxe", "game_a"), first, "the game itself may go back to its folder");
+        assert_eq!(install_folder(&db, &games, -2, "Game Deluxe", "game_b"), games.join("Game Deluxe_game_b"));
+        assert_eq!(folder_used_by(&db, -2, &first).as_deref(), Some("Game: Deluxe"));
+        assert_eq!(folder_used_by(&db, -1, &first), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test] fn the_same_folder_gives_the_same_key() {
         assert_eq!(path_key("/a/games/Game/"), path_key("/a/games/Game"));
         if cfg!(windows) { assert_eq!(path_key(r"C:\Games/My Game"), path_key(r"c:\games\my game\")); } else { assert_ne!(path_key("/a/Game"), path_key("/a/game")); }

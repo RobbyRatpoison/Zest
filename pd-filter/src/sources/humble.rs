@@ -512,7 +512,7 @@ impl HumbleSource {
         self.download_and_unpack(g, &url, &filename, progress, cancel)
     }
     fn download_and_unpack(&self, g: &GameRef, url: &str, filename: &str, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
-        let dir = self.dir().join(super::indiegala::safe_dirname(&g.name));
+        let dir = super::folder::install_folder(&self.db, &self.dir(), g.appid, &g.name, &g.platform_id);
         crate::installdir::check_writable(&dir)?;
         let archive = dir.join(filename);
         let name = g.name.clone();

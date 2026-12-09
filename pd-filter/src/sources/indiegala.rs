@@ -220,7 +220,7 @@ impl LibrarySource for IndiegalaSource {
         let (os, url) = order.iter().find_map(|p| links.iter().find(|(os, _)| os == p)).cloned().ok_or("IndieGala offers no download of this game for Windows, Linux or Mac")?;
         let filename = url.rsplit('/').next().filter(|f| !f.is_empty() && !f.contains("..")).unwrap_or("download.zip").to_string();
         log(&format!("IndieGala: downloading {filename:?} for {:?} ({os})", g.name));
-        let dir = self.dir().join(safe_dirname(&g.name));
+        let dir = super::folder::install_folder(&self.db, &self.dir(), g.appid, &g.name, &g.platform_id);
         crate::installdir::check_writable(&dir)?;
         let archive = dir.join(&filename);
         let name = g.name.clone();

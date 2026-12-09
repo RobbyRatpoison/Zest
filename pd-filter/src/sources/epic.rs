@@ -598,7 +598,7 @@ impl LibrarySource for EpicSource {
         progress(&format!("{}: reading the file list", g.name), 0, 0);
         let (m, base, raw) = ei::fetch_manifest(&build, &fetch)?;
         // an installed game is updated where it is; a new one goes in the games folder
-        let dir = Self::native_marker(g).map(|(d, _)| d).unwrap_or_else(|| self.native_dir().join(super::indiegala::safe_dirname(&g.name)));
+        let dir = Self::native_marker(g).map(|(d, _)| d).unwrap_or_else(|| super::folder::install_folder(&self.db, &self.native_dir(), g.appid, &g.name, &g.appname));
         let old = std::fs::read(dir.join(NATIVE_MANIFEST)).ok().and_then(|b| ei::parse_manifest(&b).ok());
         crate::installdir::check_writable(&dir)?;
         // what is already there (an install that stopped) does not need the space again
