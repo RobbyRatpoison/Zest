@@ -5070,7 +5070,7 @@ impl Own {
                 let still = calm && hs.hover.is_empty();
                 let cards_key = calm.then(|| {
                     let at = boxes.iter().flat_map(|b| b.cards.iter()).fold(0usize, |a, c| a.wrapping_mul(1_000_003).wrapping_add((c.appid as usize) ^ ((c.x as usize) << 20) ^ ((c.y as usize) << 34) ^ ((c.w as usize) << 48) ^ (c.h as usize).rotate_left(56)));
-                    (key, at, Arc::as_ptr(&hs.data.home_outlines) as usize, card_radius() as usize)
+                    (key, at, hs.data.outlines_gen as usize, card_radius() as usize)
                 });
                 let base_ok = hs.base.as_ref().map_or(false, |(k, px)| *k == key && px.len() == buffer.len());
                 match (&hs.cards, cards_key) {
