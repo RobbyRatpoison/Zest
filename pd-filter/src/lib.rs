@@ -291,7 +291,8 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
 
     if val.as_str() == Some("") && op != "IS NULL" && op != "IS NOT NULL" { return one(); }
 
-    if COMMA_COLUMNS.contains(&col) {
+    // "not set" and "is set" are about the whole list, handled below with the other columns
+    if COMMA_COLUMNS.contains(&col) && op != "IS NULL" && op != "IS NOT NULL" {
         params.push(Value::String(format!("%,{},%", py_str(val))));
         return format!("',' || {col} || ',' {}LIKE ?", if op == "LIKE" || op == "=" { "" } else { "NOT " });
     }
@@ -435,6 +436,8 @@ fn filter_platforms_inner(node: &Value, ctx: &Ctx, depth: usize) -> Option<std::
         }
         "pag_filter" => filter_platforms_inner(&pagywosg_filter::expand_tree(&pagywosg_filter::Spec::from_json(node.get("spec").unwrap_or(&Value::Null))), ctx, depth + 1),
         "saved_filter_ref" => {
+            // "is not <filter>" can match a game of any platform
+            if node.get("negate").map_or(false, truthy) { return None; }
             let (_, tree, _) = find_saved_filter(&ctx.saved_filters, node.get("id").and_then(|v| v.as_str()), node.get("name").and_then(|v| v.as_str()))?;
             filter_platforms_inner(tree, ctx, depth + 1)
         }
@@ -475,5 +478,22 @@ mod filter_platform_tests {
         assert_eq!(filter_platforms(&group("OR", vec![plat("gog"), tag("x")]), &c), None);
         assert_eq!(filter_platforms(&group("AND", vec![group("OR", vec![plat("gog"), plat("epic")]), plat("gog")]), &c), set(&["gog"]));
         assert_eq!(filter_platforms(&json!({"type": "condition", "column": "platform", "operator": "!=", "value": "steam"}), &c), None);
+    }
+    #[test]
+    fn a_negated_saved_filter_needs_no_platform() {
+        let mut c = Ctx::default();
+        c.saved_filters.insert("Steam only".into(), json!({"id": "s", "tree": group("AND", vec![plat("steam")])}));
+        let r = |negate: bool| json!({"type": "saved_filter_ref", "id": "s", "name": "Steam only", "negate": negate});
+        assert_eq!(filter_platforms(&r(false), &c), set(&["steam"]));
+        assert_eq!(filter_platforms(&r(true), &c), None, "is not Steam only: any platform");
+    }
+    #[test]
+    fn not_set_and_is_set_on_list_columns_are_opposites() {
+        let c = Ctx::default();
+        for col in ["tags", "groups", "genres", "categories"] {
+            let sql = |op: &str| { let mut p = vec![]; let s = build_condition_sql(&json!({"type": "condition", "column": col, "operator": op, "value": ""}), &mut p, &c); (s, p.len()) };
+            assert_eq!(sql("IS NULL"), (format!("({col} IS NULL OR {col} = '')"), 0));
+            assert_eq!(sql("IS NOT NULL"), (format!("({col} IS NOT NULL AND {col} != '')"), 0));
+        }
     }
 }
