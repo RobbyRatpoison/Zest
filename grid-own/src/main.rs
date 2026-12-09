@@ -508,9 +508,11 @@ fn reveal_file(path: &std::path::Path) {
 fn open_url(url: &str) {
     #[cfg(target_os = "linux")] let (prog, args): (&str, Vec<&str>) = ("xdg-open", vec![url]);
     #[cfg(target_os = "macos")] let (prog, args): (&str, Vec<&str>) = ("open", vec![url]);
-    #[cfg(target_os = "windows")] let (prog, args): (&str, Vec<&str>) = ("cmd", vec!["/c", "start", "", url]);
+    // Explorer opens a web link, a store's own link (steam://...) or a folder. Not `cmd /c start`: cmd reads & as the start of another command,
+    // so a link with several parameters was cut short and a path like D:\Games\A&B would have run the rest.
+    #[cfg(target_os = "windows")] let (prog, args): (&str, Vec<&str>) = ("explorer.exe", vec![url]);
     use pd_filter::proc::Hide;
-    let _ = std::process::Command::new(prog).args(args).hidden().stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();   // `cmd /c start` on Windows: no console window of its own
+    let _ = std::process::Command::new(prog).args(args).hidden().stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 /// Where a card's tooltip goes (its top-left): below or above the card, else beside it, in the first place where it fits on the screen without covering the card. Above is tried
