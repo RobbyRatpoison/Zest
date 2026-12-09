@@ -500,11 +500,7 @@ pub fn dice_button(ui: &mut Ui, r: f32) -> egui::Response {
 
 /// The frame of a dialog with its own header: scrim, surface fill, accent border and glow, 1.875rem padding. Esc always closes it; a click on
 /// the scrim closes it only when `close_on_outside` (an edit form should not lose its changes to a stray click).
-pub fn dialog_shell<R>(ctx: &egui::Context, id: &str, width_rem: f32, close_on_outside: bool, body: impl FnOnce(&mut Ui, f32) -> R) -> ModalOut<R> {
-    dialog_shell_footer(ctx, id, width_rem, close_on_outside, body, |_, _| {})
-}
-
-/// `dialog_shell` with a footer that stays in view under the body: when the dialog is taller than the window only the body scrolls. The footer's height is measured each frame and
+/// A footer stays in view under the body: when the dialog is taller than the window only the body scrolls. The footer's height is measured each frame and
 /// kept back from the body's room on the next.
 pub fn dialog_shell_footer<R>(ctx: &egui::Context, id: &str, width_rem: f32, close_on_outside: bool, body: impl FnOnce(&mut Ui, f32) -> R, footer: impl FnOnce(&mut Ui, f32)) -> ModalOut<R> {
     let screen = ctx.content_rect();

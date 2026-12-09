@@ -6315,7 +6315,7 @@ fn start_gamepad(app: &Own, proxy: winit::event_loop::EventLoopProxy<()>) {
 }
 
 /// First run with no library: one window that starts as the setup questions and becomes the main window when they are answered (no second window opens).
-struct Shell { setup: Option<setup_window::App>, own: Option<Own>, ctx: egui::Context, root: PathBuf, args: Vec<String>, proxy: winit::event_loop::EventLoopProxy<()>,
+struct Shell { setup: Option<setup_window::App>, own: Option<Own>, ctx: egui::Context, root: PathBuf, args: Vec<String>,
     /// The gamepad thread, started with the setup window so a controller works there too; the main window takes these over instead of starting a second one.
     pad: (gamepad::Queue, gamepad::Scroll) }
 impl Shell {
@@ -6485,7 +6485,7 @@ fn main() {
         let pad: (gamepad::Queue, gamepad::Scroll) = Default::default();
         { let p = proxy.clone(); gamepad::spawn(pad.0.clone(), pad.1.clone(), move || { let _ = p.send_event(()); }); }
         let mut setup = setup_window::App::new(root.clone(), ctx.clone()); setup.pad = Some(pad.0.clone()); setup.pad_scroll = Some(pad.1.clone());
-        let mut shell = Shell { setup: Some(setup), own: None, ctx, root: root.clone(), args: args.clone(), proxy, pad };
+        let mut shell = Shell { setup: Some(setup), own: None, ctx, root: root.clone(), args: args.clone(), pad };
         event_loop.run_app(&mut shell).expect("run");
         return;
     }
