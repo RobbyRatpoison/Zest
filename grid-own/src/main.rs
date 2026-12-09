@@ -5192,15 +5192,6 @@ impl Own {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         unsafe { libc::malloc_trim(0); }
     }
-    /// `about_to_wait`'s wake-up, also at `at` (the rest) if that comes first.
-    fn next_wake_rest(&mut self, el: &ActiveEventLoop, at: Instant) {
-        match self.next_wake {
-            Some(t) if Instant::now() >= t => { self.next_wake = None; if let Some(w) = &self.window { w.request_redraw(); } el.set_control_flow(ControlFlow::WaitUntil(at)); }
-            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t.min(at))),
-            None => el.set_control_flow(ControlFlow::WaitUntil(at)),
-        }
-    }
-
     /// Leaves for good. Closing the window the normal way ends in a SIGSEGV (it has on every close since Zest first ran under Wayland): the clipboard helper thread
     /// (`smithay-clipboard`, via egui-winit) destroys its Wayland objects while the main thread tears the connection down. Everything worth keeping is already written
     /// (window size, settings, the library), so the process ends here instead of running the destructors; the lock and the sockets close with it.
@@ -6041,23 +6032,26 @@ impl ApplicationHandler for Own {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let mut soonest: Option<Instant> = None;
         // safety net: if no first frame ever shows the hidden window (a page that draws another way), it appears after 3 s anyway; a cloaked one is let out after 5 s
         if self.shot.is_none() && self.auto.is_none() && (!WINDOW_SHOWN.load(std::sync::atomic::Ordering::Relaxed) || UNCLOAK.load(std::sync::atomic::Ordering::Relaxed)) {
             static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             let up = T0.get_or_init(Instant::now).elapsed();
             if !WINDOW_SHOWN.load(std::sync::atomic::Ordering::Relaxed) && up > Duration::from_secs(3) { if let Some(w) = &self.window { WINDOW_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed); reveal_window(w); } }
             if UNCLOAK.load(std::sync::atomic::Ordering::Relaxed) && up > Duration::from_secs(5) { if let Some(w) = &self.window { finish_reveal(w); } }
-            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500)));
+            soonest = Some(Instant::now() + Duration::from_millis(500));
         }
+        // the earliest of: the safety net above, the rest after REST_AFTER unfocused, the page's own next frame (each used to replace the one before)
+        let earlier = |a: Option<Instant>, b: Instant| Some(a.map_or(b, |a| a.min(b)));
         if let Some(t) = self.unfocused_since.filter(|_| !self.rested) {
-            if t.elapsed() >= REST_AFTER { self.rest(); }
-            else { let at = t + REST_AFTER; self.next_wake_rest(el, at); return; }
+            if t.elapsed() >= REST_AFTER { self.rest(); } else { soonest = earlier(soonest, t + REST_AFTER); }
         }
         match self.next_wake {
-            Some(t) if Instant::now() >= t => { self.next_wake = None; if let Some(w) = &self.window { w.request_redraw(); } el.set_control_flow(ControlFlow::Wait); }
-            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
-            None => el.set_control_flow(ControlFlow::Wait),
+            Some(t) if Instant::now() >= t => { self.next_wake = None; if let Some(w) = &self.window { w.request_redraw(); } }
+            Some(t) => soonest = earlier(soonest, t),
+            None => {}
         }
+        el.set_control_flow(match soonest { Some(t) => ControlFlow::WaitUntil(t), None => ControlFlow::Wait });
     }
 }
 
