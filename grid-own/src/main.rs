@@ -2982,7 +2982,7 @@ impl Own {
             O::HltbApplied => { let mut d = d; if let Some(i) = hs.data.load_edit(d.appid) { d.refresh_hltb(&i); } hs.dirty = true; self.edit = Some(d); }
             O::HltbRescrape => { hs.start_sync(&self.ctx, sync::Kind::Hltb, vec![d.appid], "HLTB", Some(d.appid)); self.edit = Some(d); }
             O::HltbNone => {
-                let r = rusqlite::Connection::open(hs.data.db_path()).map_err(|e| e.to_string()).and_then(|c| pd_filter::hltb_ops::clear(&c, d.appid));
+                let r = rusqlite::Connection::open(hs.data.db_path()).map_err(|e| e.to_string()).and_then(|c| { let _ = c.busy_timeout(Duration::from_secs(10)); pd_filter::hltb_ops::clear(&c, d.appid) });
                 match r { Ok(()) => { hs.toast("HLTB match removed"); hs.open_edit = Some(d.appid); } Err(e) => { hs.toast(format!("Could not clear it: {e}")); self.edit = Some(d); } }
             }
             O::Store => { if d.is_steam() { open_url(&format!("https://store.steampowered.com/app/{}", d.appid)); } else { hs.run_action("store", d.appid, (0.0, 0.0)); } self.edit = Some(d); }
@@ -5666,7 +5666,7 @@ impl Own {
                     (O::HltbApplied, Some(d)) => { if let Some(i) = h.data.load_edit(d.appid) { d.refresh_hltb(&i); } h.dirty = true; }
                     (O::HltbRescrape, Some(d)) => { h.start_sync(&self.ctx, sync::Kind::Hltb, vec![d.appid], "HLTB", None); }
                     (O::HltbNone, Some(d)) => {
-                        let r = rusqlite::Connection::open(h.data.db_path()).map_err(|e| e.to_string()).and_then(|c| pd_filter::hltb_ops::clear(&c, d.appid));
+                        let r = rusqlite::Connection::open(h.data.db_path()).map_err(|e| e.to_string()).and_then(|c| { let _ = c.busy_timeout(Duration::from_secs(10)); pd_filter::hltb_ops::clear(&c, d.appid) });
                         match r { Ok(()) => h.toast("HLTB match removed"), Err(e) => h.toast(format!("Could not clear it: {e}")) }
                     }
                     (O::Open(u), _) => { match u.strip_prefix("zest://steam-date/").and_then(|i| i.parse::<i64>().ok()) { Some(id) => h.steam_dates_run(&self.ctx.clone(), &[id], false), None => self.open_link(&u) } }
