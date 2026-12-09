@@ -841,7 +841,8 @@ pub fn bold(size: f32) -> egui::FontId { egui::FontId::new(size, egui::FontFamil
 #[cfg(test)]
 mod edit_tests {
     use super::*;
-    fn tmp() -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("zest_theme_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    // one folder per test thread: the tests run side by side and a shared folder was wiped under another test now and then
+    fn tmp() -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("zest_theme_{}_{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], "")); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
     #[test] fn the_cover_scaler_matches_images_own_resize() {
         // a noisy picture with smooth parts, scaled down (both ways round) and up; a flat color must stay exact
         let src = image::RgbImage::from_fn(640, 360, |x, y| image::Rgb([((x * 7 + y * 3) % 256) as u8, ((x / 3 + y) % 256) as u8, (((x ^ y) * 13) % 256) as u8]));
