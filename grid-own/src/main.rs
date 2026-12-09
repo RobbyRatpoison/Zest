@@ -3022,7 +3022,7 @@ impl Own {
                     let platforms: Vec<(String, String)> = hs.data.platforms_present().into_iter().map(|p| { let l = plat_label_of(&p); (p, l) }).collect();
                     self.modal = Some(Modal::HomeEdit(Box::new(home_edit_ui::HomeEditor::new(shelves, (hs.size.0 as i32, hs.size.1 as i32), (home::pie_slices(&hs.data, "completion_pie"), home::pie_slices(&hs.data, "achievement_pie")), filters, platforms))));
                 }
-                "playnite" => self.modal = Some(Modal::Playnite(Box::new(playnite_dialog::PlayniteDialog::new(hs.data.db_path(), hs.data.root_dir())))),
+                "playnite" => self.modal = Some(Modal::Playnite(Box::new(playnite_dialog::PlayniteDialog::new(hs.data.db_path())))),
                 "emulators" => self.modal = Some(Modal::Emulators(Box::new(emulators_dialog::EmulatorsDialog::new(&ui.ctx().clone(), hs.data.root_dir(), hs.data.db_path())))),
                 "community" => self.modal = Some(Modal::Community),
                 "whats_new" => self.modal = Some(Modal::WhatsNew { sections: pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG).into_iter().take(1).collect() }),   // test hook: the newest release's notes
@@ -3375,7 +3375,7 @@ impl Own {
                 match d.show(&ctx, accent) {
                     data_dialog::DataOut::None | data_dialog::DataOut::Restored => Some(Modal::Data(d)),
                     data_dialog::DataOut::Imported => { hs.dirty = true; Some(Modal::Data(d)) }
-                    data_dialog::DataOut::OpenPlaynite => Some(Modal::Playnite(Box::new(playnite_dialog::PlayniteDialog::new(hs.data.db_path(), hs.data.root_dir())))),
+                    data_dialog::DataOut::OpenPlaynite => Some(Modal::Playnite(Box::new(playnite_dialog::PlayniteDialog::new(hs.data.db_path())))),
                     data_dialog::DataOut::Close => None,
                     data_dialog::DataOut::SaveFilter(name, tree) => {
                         let mut saved = hs.data.state_json().get("saved_filters").and_then(|v| v.as_object()).cloned().unwrap_or_default();
@@ -6195,6 +6195,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     if !args.iter().any(|a| a == "--screenshot") {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
+        pd_filter::playnite::remove_old_undo(&root);
         pd_filter::art_leftovers::repair_once(&root, &home.map(|h| pd_filter::import_playdate::find_near(&h, near.as_deref())).unwrap_or_default());
         // once: details Epic games missed while Epic's store refused Zest
         pd_filter::sources::epic::queue_catch_up_once(&root);

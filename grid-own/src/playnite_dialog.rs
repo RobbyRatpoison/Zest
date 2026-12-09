@@ -1,5 +1,5 @@
 //! Data > Import from Playnite: choose a Playnite backup, see how its games matched this library, then pick what to bring in: dates and playtime (fill or overwrite),
-//! completion statuses through a mapping you can change, and categories as groups. The last import can be undone. The logic is `pd_filter::playnite`.
+//! completion statuses through a mapping you can change, and categories as groups. A backup made first is the way back. The logic is `pd_filter::playnite`.
 use crate::filter_dialog::FilterDialog;
 use crate::ui_kit::{self, Kind};
 use pd_filter::playnite::{self as pn, Backup, Matched, Merged, Options};
@@ -17,7 +17,7 @@ struct StatusRow { name: String, count: usize, to: String }
 struct CatRow { name: String, count: usize, on: bool, group: String }
 
 pub struct PlayniteDialog {
-    db: PathBuf, root: PathBuf,
+    db: PathBuf,
     rx_file: Option<Receiver<Option<PathBuf>>>, rx_scan: Option<Receiver<Result<Scan, String>>>,
     scan: Option<Scan>, file: String,
     dates: [bool; 3], overwrite: bool, skip_bulk: bool, bulk_n: usize, add_missing: bool,
@@ -26,8 +26,8 @@ pub struct PlayniteDialog {
 }
 
 impl PlayniteDialog {
-    pub fn new(db: PathBuf, root: PathBuf) -> Self {
-        let mut d = PlayniteDialog { db, root, rx_file: None, rx_scan: None, scan: None, file: String::new(), dates: [true, true, true], overwrite: false, skip_bulk: true, bulk_n: 10, add_missing: false, statuses: vec![], cats: vec![], msg: None };
+    pub fn new(db: PathBuf) -> Self {
+        let mut d = PlayniteDialog { db, rx_file: None, rx_scan: None, scan: None, file: String::new(), dates: [true, true, true], overwrite: false, skip_bulk: true, bulk_n: 10, add_missing: false, statuses: vec![], cats: vec![], msg: None };
         if let Some(p) = std::env::var_os("ZEST_PLAYNITE_ZIP") { d.start(PathBuf::from(p)); }   // headless checks
         d
     }
@@ -65,16 +65,12 @@ impl PlayniteDialog {
         let (mut close, mut changed) = (false, false);
         let mut added_out: Vec<(i64, String, bool)> = vec![];
         let o = ui_kit::modal_full(ctx, "playnite", "Import from Playnite", 40.0, |_, _| {}, |ui, r| {
-            ui.label(ui_kit::muted("Reads a Playnite backup (the zip from Playnite's Backup feature) and copies what you choose onto the games you already have. Games are only added if you tick the box that offers it, and the last import can be undone.", 0.82 * r));
+            ui.label(ui_kit::muted("Reads a Playnite backup (the zip from Playnite's Backup feature) and copies what you choose onto the games you already have. Games are only added if you tick the box that offers it. Make a backup first if you may want to go back.", 0.82 * r));
             ui.add_space(0.3 * r);
             ui.horizontal(|ui| {
                 if ui_kit::button(ui, "CHOOSE A BACKUP...", Kind::Plain, accent, r).clicked() && self.rx_file.is_none() && self.rx_scan.is_none() {
                     let (tx, rx) = channel(); self.rx_file = Some(rx);
                     std::thread::spawn(move || { let _ = tx.send(rfd::FileDialog::new().set_title("Choose a Playnite backup").add_filter("Zip", &["zip"]).pick_file()); });
-                }
-                if pn::has_undo(&self.root) && ui_kit::button(ui, "UNDO THE LAST IMPORT", Kind::Plain, accent, r).clicked() {
-                    self.msg = Some(match rusqlite::Connection::open(&self.db).map_err(|e| e.to_string()).and_then(|mut c| { c.busy_timeout(std::time::Duration::from_secs(10)).ok(); pn::undo(&mut c, &self.root) }) {
-                        Ok(n) => { changed = true; (format!("Undid the last import: {n} change(s) put back or removed."), true) } Err(e) => (e, false) });
                 }
             });
             if !self.file.is_empty() { ui.label(ui_kit::muted(self.file.clone(), 0.78 * r)); }
@@ -95,7 +91,7 @@ impl PlayniteDialog {
                     let text = p.add.iter().map(|n| format!("{} ({})", n.name, n.platform)).collect::<Vec<_>>().join("\n");
                     ui.ctx().copy_text(text);
                 }
-                ui.label(ui_kit::muted(format!("Left out: {} that look like demos, tests or tools, {} already in your blacklist, {} from other stores. Added games are filled in afterwards; the import can be undone and then removes them.", p.junk, p.blacklisted, p.other_store), 0.78 * r));
+                ui.label(ui_kit::muted(format!("Left out: {} that look like demos, tests or tools, {} already in your blacklist, {} from other stores. Added games are filled in afterwards.", p.junk, p.blacklisted, p.other_store), 0.78 * r));
             }
             ui.add_space(0.5 * r);
             ui.label(egui::RichText::new("Dates and playtime").color(ui_kit::TEXT()).strong().size(r));
@@ -136,7 +132,7 @@ impl PlayniteDialog {
                 let o = Options { date_added: self.dates[0], last_played: self.dates[1], playtime: self.dates[2], overwrite: self.overwrite, skip_bulk_dates: if self.skip_bulk { self.bulk_n } else { 0 },
                     status_map: self.statuses.iter().filter(|s| !s.to.is_empty()).map(|s| (s.name.trim().to_lowercase(), s.to.clone())).collect(),
                     groups: self.cats.iter().filter(|c| c.on && !c.group.trim().is_empty()).map(|c| (c.name.clone(), c.group.trim().to_string())).collect() };
-                self.msg = Some(match rusqlite::Connection::open(&self.db).map_err(|e| e.to_string()).and_then(|mut c| { c.busy_timeout(std::time::Duration::from_secs(10)).ok(); let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0); pn::import(&mut c, &self.root, &scan.backup, &scan.matched, &o, self.add_missing, now) }) {
+                self.msg = Some(match rusqlite::Connection::open(&self.db).map_err(|e| e.to_string()).and_then(|mut c| { c.busy_timeout(std::time::Duration::from_secs(10)).ok(); let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0); pn::import(&mut c, &scan.backup, &scan.matched, &o, self.add_missing, now) }) {
                     Ok((rep, added)) => { changed = true; added_out = added.iter().map(|a| (a.appid, a.name.clone(), a.platform == "steam")).collect(); (format!("Done: {}Date Added {}, Last Played {}, Playtime {}, status {}, grouped {}.{}", if rep.added > 0 { format!("added {} game(s), ", rep.added) } else { String::new() }, rep.date_added, rep.last_played, rep.playtime, rep.status, rep.grouped, if rep.skipped_bulk_dates > 0 { format!(" {} shared dates were ignored.", rep.skipped_bulk_dates) } else { String::new() }), true) }
                     Err(e) => (e, false) });
             }

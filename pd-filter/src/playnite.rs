@@ -1,10 +1,10 @@
 //! Import from Playnite (`imports.py`'s Playnite half, plus what its overhaul note asked for): read a Playnite backup zip (a LiteDB v4 reader for `library/games.db`,
 //! `completionstatuses.db` and `categories.db`), match its games to this library the way PlayDate does, then apply what the user chose: dates and playtime (fill or
-//! overwrite), completion statuses through an editable mapping, categories as groups. Everything an apply changes is written to `playnite_undo.json` first.
+//! overwrite), completion statuses through an editable mapping, categories as groups. A Zest backup made first is the way back.
 //! The Playnite field names for status and categories (`CompletionStatusId` / an embedded reference, `CategoryIds`) are read from Playnite's data model, not yet checked against a
 //! real backup (PlayDate never read them), so both the plain Guid and the reference-document shapes are accepted.
 use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -342,10 +342,10 @@ pub fn add_new_games(conn: &mut Connection, add: &[NewGame], now: i64) -> Result
     Ok(out)
 }
 
-/// The whole import: when `add_missing`, the games the library lacks are added first, then the chosen values are written for the matched and the added games alike, and the last import
-/// can be undone (the added games are removed again). Returns the report and the games added.
+/// The whole import: when `add_missing`, the games the library lacks are added first, then the chosen values are written for the matched and the added games alike.
+/// Returns the report and the games added.
 #[allow(clippy::too_many_arguments)]
-pub fn import(conn: &mut Connection, root: &Path, backup: &Backup, matched: &Matched, o: &Options, add_missing: bool, now: i64) -> Result<(Report, Vec<AddedGame>), String> {
+pub fn import(conn: &mut Connection, backup: &Backup, matched: &Matched, o: &Options, add_missing: bool, now: i64) -> Result<(Report, Vec<AddedGame>), String> {
     let mut merged = merge(backup, matched);
     let mut added = vec![];
     if add_missing {
@@ -354,98 +354,57 @@ pub fn import(conn: &mut Connection, root: &Path, backup: &Backup, matched: &Mat
         let extra = Matched { matches: added.iter().map(|a| Match { game: a.game, appid: a.appid, platform: a.platform.to_string(), by_id: true }).collect(), unmatched: vec![] };
         for (k, v) in merge(backup, &extra) { merged.insert(k, v); }
     }
-    let ids: Vec<i64> = added.iter().map(|a| a.appid).collect();
-    let mut rep = apply_added(conn, root, &merged, o, &ids)?;
+    let mut rep = apply(conn, &merged, o)?;
     rep.added = added.len();
     Ok((rep, added))
 }
 
-fn undo_path(root: &Path) -> std::path::PathBuf { root.join("playnite_undo.json") }
-pub fn has_undo(root: &Path) -> bool { undo_path(root).is_file() }
+/// The file an earlier Zest kept to undo the last import (that undo went by appid, which non-Steam games reuse, and was removed): deleted at start.
+pub fn remove_old_undo(root: &Path) { let _ = std::fs::remove_file(root.join("playnite_undo.json")); }
 
-/// Writes the chosen values for the matched games. The values every touched game had before go to `playnite_undo.json` first (one level: a second import replaces it).
-pub fn apply(conn: &mut Connection, root: &Path, merged: &BTreeMap<i64, Merged>, o: &Options) -> Result<Report, String> { apply_added(conn, root, merged, o, &[]) }
-
-/// `apply`, also recording the games an import added (`added`) so that undoing removes them.
-pub fn apply_added(conn: &mut Connection, root: &Path, merged: &BTreeMap<i64, Merged>, o: &Options, added: &[i64]) -> Result<Report, String> {
+/// Writes the chosen values for the matched games.
+pub fn apply(conn: &mut Connection, merged: &BTreeMap<i64, Merged>, o: &Options) -> Result<Report, String> {
     // dates shared by many games are a bulk import's, not a purchase date
     let mut per_day: HashMap<&str, usize> = HashMap::new();
     for m in merged.values() { if let Some(d) = &m.date_added { *per_day.entry(d.as_str()).or_default() += 1; } }
     let bulk = |d: &str| o.skip_bulk_dates > 0 && per_day.get(d).copied().unwrap_or(0) >= o.skip_bulk_dates;
     let mut rep = Report::default();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let mut undo = serde_json::Map::new();
     for (appid, m) in merged {
-        // the numbers are read as they are stored: older imports left '' (text) in some playtime cells, which a typed read refuses
-        let flex = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<Value> { Ok(match r.get_ref(i)? { rusqlite::types::ValueRef::Integer(n) => json!(n), rusqlite::types::ValueRef::Real(f) => json!(f as i64), rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)), _ => Value::Null }) };
-        let before = tx.query_row("SELECT date_added, last_played, playtime_forever, completion_status, `groups` FROM games WHERE appid = ?", [appid], |r| Ok(json!({
-            "date_added": flex(r, 0)?, "last_played": flex(r, 1)?, "playtime_forever": flex(r, 2)?,
-            "completion_status": r.get::<_, Option<String>>(3)?, "groups": r.get::<_, Option<String>>(4)? }))).map_err(|e| e.to_string())?;
-        let mut touched = false;
+        let groups_now: Option<String> = tx.query_row("SELECT `groups` FROM games WHERE appid = ?", [appid], |r| r.get(0)).map_err(|e| e.to_string())?;
         if o.date_added { if let Some(d) = &m.date_added {
             if bulk(d) { rep.skipped_bulk_dates += 1; }
             else if let Some(ts) = crate::date_to_ts(&Value::String(d.clone())) {
                 let n = if o.overwrite { tx.execute("UPDATE games SET date_added = ? WHERE appid = ?", params![ts, appid]) }
                         else { tx.execute("UPDATE games SET date_added = ? WHERE appid = ? AND (date_added IS NULL OR date_added = '' OR date_added = 0 OR typeof(date_added) = 'text' OR date_added > ?)", params![ts, appid, ts]) }.map_err(|e| e.to_string())?;
-                rep.date_added += n; touched |= n > 0;
+                rep.date_added += n;
             }
         } }
         if o.last_played { if let Some(v) = m.last_played {
             let n = tx.execute(&format!("UPDATE games SET last_played = ? WHERE appid = ?{}", if o.overwrite { "" } else { " AND (last_played IS NULL OR last_played = '' OR last_played = 0)" }), params![v, appid]).map_err(|e| e.to_string())?;
-            rep.last_played += n; touched |= n > 0;
+            rep.last_played += n;
         } }
         if o.playtime { if let Some(v) = m.playtime {
             let n = tx.execute(&format!("UPDATE games SET playtime_forever = ? WHERE appid = ?{}", if o.overwrite { "" } else { " AND (playtime_forever IS NULL OR playtime_forever = '' OR playtime_forever = 0)" }), params![v, appid]).map_err(|e| e.to_string())?;
-            rep.playtime += n; touched |= n > 0;
+            rep.playtime += n;
         } }
         if let Some(to) = m.status.as_ref().and_then(|s| o.status_map.get(&s.trim().to_lowercase())) {
             if *to != "Never Played" || false {
                 let n = tx.execute("UPDATE games SET completion_status = ? WHERE appid = ? AND (completion_status IS NULL OR completion_status = '' OR completion_status = 'Never Played')", params![to, appid]).map_err(|e| e.to_string())?;
-                rep.status += n; touched |= n > 0;
+                rep.status += n;
             }
         }
         let want: Vec<&String> = m.categories.iter().filter_map(|c| o.groups.get(c)).collect();
         if !want.is_empty() {
-            let cur: String = before["groups"].as_str().unwrap_or("").to_string();
+            let cur: String = groups_now.clone().unwrap_or_default();
             let mut list: Vec<String> = cur.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
             let n0 = list.len();
             for g in want { if !list.contains(g) { list.push(g.clone()); } }
-            if list.len() > n0 { tx.execute("UPDATE games SET `groups` = ? WHERE appid = ?", params![list.join(","), appid]).map_err(|e| e.to_string())?; rep.grouped += 1; touched = true; }
+            if list.len() > n0 { tx.execute("UPDATE games SET `groups` = ? WHERE appid = ?", params![list.join(","), appid]).map_err(|e| e.to_string())?; rep.grouped += 1; }
         }
-        if touched { undo.insert(appid.to_string(), before); }
-    }
-    if !undo.is_empty() || !added.is_empty() {
-        let body = json!({ "rows": undo, "added": added });
-        std::fs::write(undo_path(root), serde_json::to_string(&body).map_err(|e| e.to_string())?).map_err(|e| format!("Could not save the undo file: {e}"))?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(rep)
-}
-
-/// Puts back what the last apply changed. Returns the number of games restored.
-pub fn undo(conn: &mut Connection, root: &Path) -> Result<usize, String> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(undo_path(root)).map_err(|_| "There is nothing to undo.".to_string())?).map_err(|_| "The undo file is damaged.".to_string())?;
-    let rows = v.get("rows").and_then(|r| r.as_object()).ok_or("The undo file is damaged.")?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    for (appid, b) in rows {
-        let appid: i64 = appid.parse().map_err(|_| "The undo file is damaged.".to_string())?;
-        let s = |k: &str| b.get(k).and_then(|x| x.as_str()).map(String::from);
-        // a number goes back as a number, text (an old '') as text, null as null
-        let i = |k: &str| -> rusqlite::types::Value { match b.get(k) { Some(Value::Number(n)) => rusqlite::types::Value::Integer(n.as_i64().unwrap_or(0)), Some(Value::String(t)) => rusqlite::types::Value::Text(t.clone()), _ => rusqlite::types::Value::Null } };
-        tx.execute("UPDATE games SET date_added = ?, last_played = ?, playtime_forever = ?, completion_status = ?, `groups` = ? WHERE appid = ?", params![i("date_added"), i("last_played"), i("playtime_forever"), s("completion_status"), s("groups"), appid]).map_err(|e| e.to_string())?;
-    }
-    let mut removed = 0;
-    let mut gone: Vec<i64> = Vec::new();
-    for a in v.get("added").and_then(|a| a.as_array()).map(|a| a.as_slice()).unwrap_or(&[]).iter().filter_map(|a| a.as_i64()) {
-        let n = tx.execute("DELETE FROM games WHERE appid = ?", [a]).map_err(|e| e.to_string())?;
-        removed += n;
-        if n > 0 { gone.push(a); }
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    // the covers of the games the import added go with them (a normal delete does the same); games that were already there are never in this list
-    for a in gone { for sub in ["vertical", "horizontal", "icons"] { let _ = std::fs::remove_file(root.join("static/img/library").join(sub).join(format!("{a}.jpg"))); } }
-    let _ = std::fs::remove_file(undo_path(root));
-    Ok(rows.len() + removed)
 }
 
 #[cfg(test)]
@@ -503,7 +462,7 @@ mod tests {
         c.execute("INSERT INTO games (appid, platform, platform_id, name, completion_status) VALUES (730,'steam',NULL,'Counter-Strike 2','Never Played'), (-5,'gog','1207666073','The Witcher','Never Played'), (-6,'gog','999','Hades','Unfinished')", []).unwrap();
         (c, d)
     }
-    #[test] fn a_backup_is_read_matched_merged_and_applied_with_a_mapping_and_undone() {
+    #[test] fn a_backup_is_read_matched_merged_and_applied_with_a_mapping() {
         let (mut c, d) = library();
         let big = game("730", STEAM_PLUGIN_ID, "Counter-Strike 2", Some("2020-01-02"), Some(7200), Some(S_BEATEN), &[C_RPG], true, 9000);
         let wit = game("1207666073", GOG, "Witcher", Some("2021-03-04"), None, Some(S_PLAYED), &[], false, 0);
@@ -519,39 +478,35 @@ mod tests {
         let mut o = Options { date_added: true, playtime: true, last_played: true, ..Default::default() };
         for n in ["beaten", "played"] { o.status_map.insert(n.into(), default_status(n).unwrap().into()); }
         o.groups.insert("RPG".into(), "From Playnite: RPG".into());
-        let r = apply(&mut c, &d, &merged, &o).unwrap();
+        let r = apply(&mut c, &merged, &o).unwrap();
         assert_eq!((r.date_added, r.playtime, r.status, r.grouped), (2, 1, 2, 1), "{r:?}");
         fn row(c: &Connection, a: i64) -> (Option<i64>, Option<i64>, Option<String>, Option<String>) { c.query_row("SELECT date_added, playtime_forever, completion_status, `groups` FROM games WHERE appid = ?", [a], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).unwrap() }
         assert_eq!(row(&c, 730), (Some(1577923200), Some(120), Some("Beaten".into()), Some("From Playnite: RPG".into())));
         assert_eq!(row(&c, -5).2.as_deref(), Some("Unfinished")); assert_eq!(row(&c, -6).2.as_deref(), Some("Unfinished"), "a status already set is never replaced");
-        assert!(has_undo(&d)); assert_eq!(undo(&mut c, &d).unwrap(), 2);
-        assert_eq!(row(&c, 730), (None, None, Some("Never Played".into()), None)); assert!(!has_undo(&d));
+        assert!(!d.join("playnite_undo.json").exists(), "no undo file any more");
     }
-    #[test] fn an_empty_text_playtime_from_an_old_import_is_read_filled_and_put_back() {
-        let (mut c, d) = library();
+    #[test] fn an_empty_text_playtime_from_an_old_import_counts_as_blank() {
+        let (mut c, _d) = library();
         c.execute("UPDATE games SET playtime_forever = '', last_played = '' WHERE appid = 730", []).unwrap();
         let mut merged = BTreeMap::new();
         merged.insert(730, Merged { playtime: Some(120), last_played: Some(1_600_000_000), ..Default::default() });
         let o = Options { playtime: true, last_played: true, ..Default::default() };
-        let r = apply(&mut c, &d, &merged, &o).unwrap();
+        let r = apply(&mut c, &merged, &o).unwrap();
         assert_eq!((r.playtime, r.last_played), (1, 1), "an empty text cell counts as blank: {r:?}");
         let v: (i64, i64) = c.query_row("SELECT playtime_forever, last_played FROM games WHERE appid = 730", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(v, (120, 1_600_000_000));
-        undo(&mut c, &d).unwrap();
-        let back: (String, String) = c.query_row("SELECT typeof(playtime_forever) || ':' || playtime_forever, typeof(last_played) || ':' || last_played FROM games WHERE appid = 730", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!(back, ("text:".to_string(), "text:".to_string()), "put back exactly as it was");
     }
     #[test] fn dates_shared_by_many_games_are_skipped_on_request_and_blanks_only_fill() {
-        let (mut c, d) = library();
+        let (mut c, _d) = library();
         c.execute("UPDATE games SET date_added = 5 WHERE appid = 730", []).unwrap();
         let mut merged = BTreeMap::new();
         for a in [730, -5, -6] { merged.insert(a, Merged { date_added: Some("2020-01-02".into()), ..Default::default() }); }
         let o = Options { date_added: true, skip_bulk_dates: 3, ..Default::default() };
-        assert_eq!(apply(&mut c, &d, &merged, &o).unwrap().skipped_bulk_dates, 3);
+        assert_eq!(apply(&mut c, &merged, &o).unwrap().skipped_bulk_dates, 3);
         let o = Options { date_added: true, ..Default::default() };
-        let r = apply(&mut c, &d, &merged, &o).unwrap(); assert_eq!(r.date_added, 2, "730 already has an earlier date");
+        let r = apply(&mut c, &merged, &o).unwrap(); assert_eq!(r.date_added, 2, "730 already has an earlier date");
     }
-    #[test] fn games_the_library_lacks_are_added_from_steam_and_gog_skipping_junk_and_the_blacklist_and_undone() {
+    #[test] fn games_the_library_lacks_are_added_from_steam_and_gog_skipping_junk_and_the_blacklist() {
         let (mut c, d) = library();
         c.execute("INSERT INTO blacklist (appid, name, date_blacklisted) VALUES (111, 'Gone', '2026-01-01')", []).unwrap();
         c.execute("INSERT INTO blacklist (appid, name, date_blacklisted, platform_id, platform) VALUES (-50, 'Old GOG', '2026-01-01', 'blk1', 'gog')", []).unwrap();
@@ -573,7 +528,7 @@ mod tests {
         assert_eq!((plan.junk, plan.blacklisted, plan.other_store), (2, 2, 1), "{plan:?}");
         let mut o = Options { date_added: true, playtime: true, ..Default::default() };
         o.status_map.insert("played".into(), "Unfinished".into());
-        let (rep, added) = import(&mut c, &d, &b, &m, &o, true, 1_800_000_000).unwrap();
+        let (rep, added) = import(&mut c, &b, &m, &o, true, 1_800_000_000).unwrap();
         assert_eq!(rep.added, 2); assert_eq!(added.len(), 2);
         let st = added.iter().find(|a| a.platform == "steam").unwrap(); let gg = added.iter().find(|a| a.platform == "gog").unwrap();
         assert_eq!(st.appid, 222);
@@ -581,18 +536,18 @@ mod tests {
         assert_eq!((r.0.as_str(), r.1, r.2, r.3.as_deref()), ("It Takes Two", 1620259200, Some(100), Some("Unfinished")), "the added game takes the backup's date, playtime and status");
         let g: (String, Option<String>, i64) = c.query_row("SELECT platform, platform_id, date_added FROM games WHERE appid = ?", [gg.appid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!((g.0.as_str(), g.1.as_deref(), g.2), ("gog", Some("2093619782"), 1657238400)); assert!(gg.appid < 0);
-        // undoing puts the touched rows back and removes the added games
-        assert!(has_undo(&d)); assert_eq!(undo(&mut c, &d).unwrap(), 5, "Counter-Strike 2 and the two added games were touched, and the two added games are removed");
-        assert_eq!(c.query_row("SELECT COUNT(*) FROM games WHERE appid IN (222, ?)", [gg.appid], |r| r.get::<_, i64>(0)).unwrap(), 0);
         // without the tick nothing is added
-        let (rep2, added2) = import(&mut c, &d, &b, &m, &o, false, 1_800_000_000).unwrap();
+        let (rep2, added2) = import(&mut c, &b, &m, &o, false, 1_800_000_000).unwrap();
         assert_eq!((rep2.added, added2.len()), (0, 0));
     }
     /// A real backup against a COPY of a library, end to end, printing what happened: `ZEST_PN_ZIP=<zip> ZEST_PN_DB=<copy of games db> cargo test -p pd-filter real_backup -- --ignored --nocapture`.
     #[test] #[ignore] fn real_backup_on_a_copy() {
         let (Some(zip), Some(db)) = (std::env::var_os("ZEST_PN_ZIP"), std::env::var_os("ZEST_PN_DB")) else { return };
-        let db = std::path::PathBuf::from(db); let root = db.parent().unwrap().to_path_buf();
-        let mut c = Connection::open(&db).unwrap();
+        // every mode starts from its own copy of the given library, which is never written
+        let db = std::path::PathBuf::from(db);
+        let work = std::env::temp_dir().join(format!("zest_pn_real_{}.db", std::process::id()));
+        let fresh = || { std::fs::copy(&db, &work).unwrap(); Connection::open(&work).unwrap() };
+        let mut c = fresh();
         let snap = |c: &Connection| -> Vec<(i64, String)> { c.prepare("SELECT appid, COALESCE(name,'') || '|' || quote(date_added) || '|' || quote(last_played) || '|' || quote(playtime_forever) || '|' || quote(completion_status) || '|' || quote(`groups`) FROM games ORDER BY appid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect() };
         let diff = |a: &[(i64, String)], b: &[(i64, String)]| -> Vec<String> { let am: HashMap<i64, &String> = a.iter().map(|(k, v)| (*k, v)).collect(); let bm: HashMap<i64, &String> = b.iter().map(|(k, v)| (*k, v)).collect();
             let mut out = vec![]; for (k, v) in b { match am.get(k) { None => out.push(format!("+ {k} {v}")), Some(o) if *o != v => out.push(format!("~ {k}\n    was {o}\n    now {v}")), _ => {} } } for (k, v) in a { if !bm.contains_key(k) { out.push(format!("- {k} {v}")); } } out };
@@ -608,29 +563,28 @@ mod tests {
         let mut o = Options { date_added: true, last_played: true, playtime: true, skip_bulk_dates: 10, ..Default::default() };
         for n in ["not played", "played"] { o.status_map.insert(n.into(), default_status(n).unwrap().into()); }
         // 1. fill blanks
-        let (rep, _) = import(&mut c, &root, &b, &m, &o, false, 1_800_000_000).unwrap();
+        let (rep, _) = import(&mut c, &b, &m, &o, false, 1_800_000_000).unwrap();
         println!("\n== FILL: {rep:?}"); let after1 = snap(&c); let d1 = diff(&before, &after1);
         println!("{} rows changed; the six test games:", d1.len());
         for id in [405640i64, 241910, 474960, -2841, -2859, 439190] { if let Some(l) = d1.iter().find(|l| l.starts_with(&format!("~ {id}\n"))) { println!("{l}"); } else { println!("~ {id}: unchanged"); } }
         println!("first 12 other changes:"); for l in d1.iter().filter(|l| ![405640i64, 241910, 474960, -2841, -2859, 439190].iter().any(|id| l.starts_with(&format!("~ {id}\n")))).take(12) { println!("{l}"); }
-        let n = undo(&mut c, &root).unwrap(); let back1 = snap(&c);
-        println!("UNDO put back {n}; library identical to before: {}", back1 == before);
+        let mut c = fresh();
         // 1b. fill without ignoring shared dates
         let o1 = Options { skip_bulk_dates: 0, ..o.clone() };
-        let (rep, _) = import(&mut c, &root, &b, &m, &o1, false, 1_800_000_000).unwrap();
+        let (rep, _) = import(&mut c, &b, &m, &o1, false, 1_800_000_000).unwrap();
         println!("\n== FILL, shared dates kept: {rep:?}"); let d1b = diff(&before, &snap(&c)); println!("{} rows changed; the six test games:", d1b.len());
         for id in [405640i64, 241910, 474960, -2841, -2859, 439190] { if let Some(l) = d1b.iter().find(|l| l.starts_with(&format!("~ {id}\n"))) { println!("{l}"); } else { println!("~ {id}: unchanged"); } }
-        undo(&mut c, &root).unwrap(); assert!(snap(&c) == before);
+        let mut c = fresh();
         // 2. overwrite
         let o2 = Options { overwrite: true, ..o.clone() };
-        let (rep, _) = import(&mut c, &root, &b, &m, &o2, false, 1_800_000_000).unwrap();
+        let (rep, _) = import(&mut c, &b, &m, &o2, false, 1_800_000_000).unwrap();
         println!("\n== OVERWRITE: {rep:?}"); let d2 = diff(&before, &snap(&c)); println!("{} rows changed", d2.len());
-        let n = undo(&mut c, &root).unwrap(); println!("UNDO put back {n}; identical: {}", snap(&c) == before);
+        let mut c = fresh();
         // 3. add the missing games
-        let (rep, added) = import(&mut c, &root, &b, &m, &o, true, 1_800_000_000).unwrap();
+        let (rep, added) = import(&mut c, &b, &m, &o, true, 1_800_000_000).unwrap();
         println!("\n== FILL + ADD: {rep:?}, added {}", added.len());
         for a in added.iter().take(60) { println!("  + {} {} {}", a.platform, a.appid, a.name); }
-        let n = undo(&mut c, &root).unwrap(); println!("UNDO put back or removed {n}; identical: {}", snap(&c) == before);
+        drop(c); let _ = std::fs::remove_file(&work);
     }
     /// Writes a small backup for headless checks of the dialog: `ZEST_FIXTURE_OUT=<zip> ZEST_FIXTURE_APPIDS=730,440 cargo test -p pd-filter write_fixture -- --ignored`.
     #[test] #[ignore] fn write_fixture() {
