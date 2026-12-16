@@ -25,6 +25,7 @@ pub mod account;
 pub mod jobs;
 pub mod status;
 pub mod importer;
+pub mod blacklist;
 pub mod sources;
 pub mod sds;
 pub mod xbox_owned;

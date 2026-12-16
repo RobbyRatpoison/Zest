@@ -354,8 +354,7 @@ fn next_appid(c: &Connection) -> Result<i64, String> {
 }
 fn known_ids(c: &Connection, platform: &str) -> Result<(HashSet<String>, HashSet<String>), String> {
     let existing = c.prepare("SELECT platform_id FROM games WHERE platform = ?").and_then(|mut s| s.query_map([platform], |r| r.get::<_, Option<String>>(0)).map(|r| r.flatten().flatten().collect())).map_err(|e| e.to_string())?;
-    let black = c.prepare("SELECT platform_id FROM blacklist WHERE platform_id IS NOT NULL").and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|r| r.flatten().collect())).unwrap_or_default();
-    Ok((existing, black))
+    Ok((existing, crate::blacklist::store_ids(c, platform)))
 }
 fn insert(c: &Connection, platform: &str, name: &str, pid: &str, now: i64) -> Result<i64, String> {
     let appid = next_appid(c)?;
@@ -500,7 +499,7 @@ mod tests {
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE games (appid INTEGER PRIMARY KEY, name TEXT, platform TEXT, platform_id TEXT, date_added INTEGER, completion_status TEXT, installed INTEGER, art_fetched TEXT,
-            meta_fetched TEXT, cheevos_fetched TEXT, protondb_fetched TEXT, hltb_fetched TEXT); CREATE TABLE blacklist (appid INTEGER, platform_id TEXT);").unwrap(); c
+            meta_fetched TEXT, cheevos_fetched TEXT, protondb_fetched TEXT, hltb_fetched TEXT); CREATE TABLE blacklist (appid INTEGER, platform_id TEXT, platform TEXT);").unwrap(); c
     }
     #[test] fn the_exported_data_matches_python() {
         assert_eq!(platform_names().len(), 34); assert_eq!(known_list().len(), 50);
@@ -534,7 +533,7 @@ mod tests {
         for f in ["Super Game (USA) [!].sfc", "Other (Rev 1).smc", "readme.txt", "Black.sfc"] { std::fs::write(roms.join(f), b"x").unwrap(); }
         add_custom_emulator(&r, "Snes9x", "snes", "/bin/true", &[]).unwrap();
         update_emulator(&r, "custom_1", &Update { platform_dirs: Some([("snes".to_string(), vec![roms.to_string_lossy().to_string()])].into()), ..Default::default() }).unwrap();
-        let c = db(); c.execute("INSERT INTO blacklist VALUES (NULL, ?)", [roms.join("Black.sfc").to_string_lossy().to_string()]).unwrap();
+        let c = db(); c.execute("INSERT INTO blacklist VALUES (NULL, ?, 'snes')", [roms.join("Black.sfc").to_string_lossy().to_string()]).unwrap();
         let a = scan(&r, &c, Some(("custom_1", "snes")), 5, &|_| {}).unwrap();
         let mut names: Vec<_> = a.iter().map(|x| x.1.clone()).collect(); names.sort(); assert_eq!(names, vec!["Other", "Super Game"]);
         assert!(a.iter().all(|x| x.0 < 0)); assert!(scan(&r, &c, None, 6, &|_| {}).unwrap().is_empty(), "a second pass adds nothing");

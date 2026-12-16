@@ -177,7 +177,7 @@ impl HumbleSource {
     fn known_ids(&self) -> (HashSet<String>, HashSet<String>) {
         let Ok(c) = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Default::default() };
         let col = |sql: &str| -> HashSet<String> { c.prepare(sql).ok().map(|mut s| s.query_map([], |r| r.get::<_, Option<String>>(0)).map(|it| it.flatten().flatten().collect()).unwrap_or_default()).unwrap_or_default() };
-        (col("SELECT platform_id FROM games WHERE platform = 'humble'"), col("SELECT platform_id FROM blacklist WHERE platform_id IS NOT NULL"))
+        (col("SELECT platform_id FROM games WHERE platform = 'humble'"), crate::blacklist::store_ids(&c, "humble"))
     }
 }
 

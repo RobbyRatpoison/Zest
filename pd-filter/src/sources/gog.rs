@@ -319,7 +319,7 @@ impl GogSource {
     fn ids(&self) -> (HashSet<String>, HashSet<String>) {
         let Ok(c) = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Default::default() };
         let col = |sql: &str| -> HashSet<String> { c.prepare(sql).ok().map(|mut s| s.query_map([], |r| r.get::<_, Option<String>>(0)).map(|it| it.flatten().flatten().collect()).unwrap_or_default()).unwrap_or_default() };
-        (col("SELECT platform_id FROM games WHERE platform = 'gog'"), col("SELECT platform_id FROM blacklist WHERE platform_id IS NOT NULL"))
+        (col("SELECT platform_id FROM games WHERE platform = 'gog'"), crate::blacklist::store_ids(&c, "gog"))
     }
     /// Products the catalogue called something other than a game; remembered so the next sync does not ask again (delete `gog_nongames.json` to forget).
     fn nongames_path(&self) -> PathBuf { self.config_dir.join("gog_nongames.json") }

@@ -222,7 +222,7 @@ impl EaSource {
                     offers.insert(o); if !a.is_empty() { content.insert(a); } if !s.is_empty() { slugs.insert(s); }
                 }
             }
-            if let Ok(mut st) = c.prepare("SELECT platform_id FROM blacklist WHERE platform_id IS NOT NULL") { for b in st.query_map([], |r| r.get::<_, String>(0)).into_iter().flatten().flatten() { black.insert(b); } }
+            black = crate::blacklist::store_ids(&c, "ea_app");
         }
         (offers, content, slugs, black)
     }
@@ -413,7 +413,7 @@ mod tests {
 
     #[test] fn a_pasted_token_signs_in_and_sync_adds_new_games_once_with_dates_and_slugs() {
         let d = tmpdir("flow"); let db = d.join("games_1.db");
-        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE games (platform TEXT, platform_id TEXT, platform_appname TEXT, platform_slug TEXT); CREATE TABLE blacklist (platform_id TEXT); INSERT INTO games VALUES ('ea_app','OOLD','COLD','old');").unwrap();
+        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE games (platform TEXT, platform_id TEXT, platform_appname TEXT, platform_slug TEXT); CREATE TABLE blacklist (platform_id TEXT, platform TEXT); INSERT INTO games VALUES ('ea_app','OOLD','COLD','old');").unwrap();
         let s = EaSource::new(Arc::new(Fake), d.clone(), db);
         assert!(!s.auth_status().unwrap().connected && s.sync(&cx(&d), &mut |_| {}, &Cancel::new()).unwrap_err().contains("connect again"));
         assert!(s.auth_complete("two words").unwrap_err().contains("Could not extract") && s.auth_complete("error=login_required&x").unwrap_err().contains("not signed in"));

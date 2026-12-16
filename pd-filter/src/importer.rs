@@ -44,14 +44,29 @@ pub struct ImportStats { pub new_appids: Vec<i64>, pub added: usize, pub updated
     /// Records that named a game the store already had under another id (a second purchase of it): folded into the existing row instead of added.
     pub merged: usize }
 
-/// `_next_negative_appid`: the id for a new non-Steam game, below every game's and every blacklisted game's. A blacklist entry is keyed by its
-/// appid, so handing a blacklisted id to a new game would let blacklisting that one replace the old entry, and the old game would come back.
+/// `_next_negative_appid`: the id for a new non-Steam game. An id is never given out twice, even after its game is deleted: whatever was left behind under it (artwork, a blacklist
+/// entry) would attach to the wrong game. The lowest one given out is kept in `id_floor`; the games and the blacklist are still looked at, since an older Zest does not keep it.
 pub fn next_appid(c: &Connection) -> rusqlite::Result<i64> {
-    let games: Option<i64> = c.query_row("SELECT MIN(appid) FROM games WHERE appid < 0", [], |r| r.get(0))?;
-    // a library without a blacklist table (tests, a very old file) has nothing to avoid
-    let listed: Option<i64> = c.query_row("SELECT MIN(appid) FROM blacklist WHERE appid < 0", [], |r| r.get(0)).unwrap_or(None);
-    Ok(games.into_iter().chain(listed).min().map_or(-1, |m| m - 1))
+    let id = lowest_id(c)?.map_or(-1, |m| m - 1);
+    set_floor(c, id)?;
+    Ok(id)
 }
+
+/// The lowest non-Steam id ever given out, as far as this library knows.
+fn lowest_id(c: &Connection) -> rusqlite::Result<Option<i64>> {
+    let games: Option<i64> = c.query_row("SELECT MIN(appid) FROM games WHERE appid < 0", [], |r| r.get(0))?;
+    // a library without these tables (tests, a very old file) has nothing to avoid
+    let listed: Option<i64> = c.query_row("SELECT MIN(appid) FROM blacklist WHERE appid < 0", [], |r| r.get(0)).unwrap_or(None);
+    let floor: Option<i64> = c.query_row("SELECT MIN(lowest) FROM id_floor WHERE lowest < 0", [], |r| r.get(0)).unwrap_or(None);
+    Ok(games.into_iter().chain(listed).chain(floor).min())
+}
+fn set_floor(c: &Connection, lowest: i64) -> rusqlite::Result<()> {
+    c.execute("CREATE TABLE IF NOT EXISTS id_floor (id INTEGER PRIMARY KEY CHECK (id = 1), lowest INTEGER NOT NULL)", [])?;
+    c.execute("INSERT INTO id_floor (id, lowest) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET lowest = MIN(lowest, excluded.lowest)", [lowest])?;
+    Ok(())
+}
+/// Starts keeping `id_floor` in a library that does not have it yet, so a game deleted before the next one is added still counts.
+pub fn remember_lowest_id(c: &Connection) -> rusqlite::Result<()> { set_floor(c, lowest_id(c)?.unwrap_or(0)) }
 
 /// Imports `records` for `platform` in one transaction. A game already in the library (same platform and id) keeps its name, status, groups and everything
 /// the user or a scrape set; a source refreshes only what it owns (playtime, last played, install state, links) and fills blank metadata. `now` stamps
@@ -215,6 +230,17 @@ mod tests {
         let st = import(&mut c, "gog", &[rec("junk", "Junk Demo"), rec("new", "New")], 2).unwrap();
         assert_eq!((st.added, st.skipped_blacklisted), (1, 1));
         assert_eq!(st.new_appids, [junk - 1], "the blacklisted id stays its own");
+    }
+    #[test] fn a_deleted_games_id_is_never_handed_out_again() {
+        let mut c = db();
+        let first = import(&mut c, "gog", &[rec("a", "A"), rec("b", "B")], 1).unwrap().new_appids;
+        c.execute("DELETE FROM games WHERE appid < 0", []).unwrap();
+        assert_eq!(import(&mut c, "gog", &[rec("c", "C")], 2).unwrap().new_appids, [first[1] - 1]);
+        // a library from before the floor was kept: noted at startup, then its last game is deleted
+        let mut c = db(); c.execute("INSERT INTO games (appid, name, platform, platform_id) VALUES (-40, 'Old', 'gog', 'old')", []).unwrap();
+        remember_lowest_id(&c).unwrap(); c.execute("DELETE FROM games WHERE appid = -40", []).unwrap();
+        assert_eq!(import(&mut c, "gog", &[rec("n", "N")], 3).unwrap().new_appids, [-41]);
+        let c = db(); remember_lowest_id(&c).unwrap(); assert_eq!(next_appid(&c).unwrap(), -1, "a library with only Steam games starts at -1");
     }
     #[test] fn a_known_game_is_refreshed_not_replaced() {
         let mut c = db();

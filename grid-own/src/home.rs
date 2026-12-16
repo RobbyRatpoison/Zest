@@ -496,7 +496,7 @@ impl HomeData {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
         c.execute("DELETE FROM games WHERE appid = ?", [appid]).map_err(|e| e.to_string())?;
         if blacklist {
-            c.execute("INSERT OR REPLACE INTO blacklist (appid, name, date_blacklisted, platform_id, platform) VALUES (?, ?, date('now','localtime'), ?, ?)", rusqlite::params![appid, name, platform_id, platform]).map_err(|e| e.to_string())?;
+            pd_filter::blacklist::add(&c, appid, &name, platform.as_deref(), platform_id.as_deref()).map_err(|e| e.to_string())?;
         }
         let _ = pd_filter::dupes::on_delete(&c, appid, &self.priority());
         for sub in ["vertical", "horizontal", "icons"] { let _ = std::fs::remove_file(self.root.join("static/img/library").join(sub).join(format!("{appid}.jpg"))); }
@@ -654,7 +654,7 @@ impl HomeData {
     pub fn unblacklist(&mut self, appid: i64) -> Result<(), String> {
         let c = rusqlite::Connection::open(&self.db).map_err(|e| e.to_string())?;
         c.busy_timeout(std::time::Duration::from_secs(10)).ok();
-        c.execute("DELETE FROM blacklist WHERE appid = ?", [appid]).map(|_| ()).map_err(|e| e.to_string())
+        pd_filter::blacklist::remove(&c, appid).map_err(|e| e.to_string())
     }
 
     /// `_get_unique_csv_column`: every distinct value in a comma-separated column (tags, groups, genres, categories), sorted ignoring case.
