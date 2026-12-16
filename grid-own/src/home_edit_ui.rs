@@ -459,8 +459,8 @@ impl HomeEditor {
                     if ui_kit::pill(ui, "WIDGET", widget, accent, 0.7 * r).clicked() && !widget { edits.push(Edit::Kind(sid.clone(), Some("clock"))); }
                     if let Some(cur) = widget_kind(&sh) {
                         let name = |k: &str| match k { "clock" => "Clock", "completion_pie" => "Completion chart", "achievement_pie" => "Achievement chart", _ => k }.to_string();
-                        egui::ComboBox::from_id_salt(("he_widget", sid.as_str())).selected_text(name(cur)).width(9.0 * r).show_ui(ui, |ui| {
-                            for k in ["clock", "completion_pie", "achievement_pie"] { if ui.selectable_label(cur == k, name(k)).clicked() && cur != k { edits.push(Edit::Kind(sid.clone(), Some(k))); } }
+                        ui_kit::combo_box(("he_widget", sid.as_str())).selected_text(name(cur)).width(9.0 * r).show_ui(ui, |ui| {
+                            for k in ["clock", "completion_pie", "achievement_pie"] { if ui_kit::list_item(ui, cur == k, name(k)).clicked() && cur != k { edits.push(Edit::Kind(sid.clone(), Some(k))); } }
                         });
                         if cur == "clock" {
                             // the clock's own settings, saved on the shelf like its other keys (clock_24h defaults on, clock_seconds off, clock_date on)
@@ -482,11 +482,11 @@ impl HomeEditor {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(ui_kit::muted("Filter", 0.8 * r));
                         let cur = self.filters.iter().find(|(k, _)| *k == key).map_or(key.clone(), |(_, l)| l.clone());
-                        egui::ComboBox::from_id_salt(("he_filter", sid.as_str())).selected_text(cur).width(11.0 * r).show_ui(ui, |ui| {
+                        ui_kit::combo_box(("he_filter", sid.as_str())).selected_text(cur).width(11.0 * r).show_ui(ui, |ui| {
                             let s = ui_kit::combo_search(ui, egui::Id::new(("he_filter", sid.as_str())), self.filters.len(), r);
                             let mut n = 0;
                             for (k, l) in self.filters.iter().filter(|(_, l)| s.matches(l)) {
-                                let hit = ui.selectable_label(*k == key, l).clicked() || (s.enter && n == 0);
+                                let hit = ui_kit::list_item(ui, *k == key, l).clicked() || (s.enter && n == 0);
                                 n += 1;
                                 if hit { if *k != key { edits.push(Edit::Filter(sid.clone(), k.clone())); } if s.enter { ui.close(); } }
                             }
@@ -494,11 +494,11 @@ impl HomeEditor {
                         });
                         ui.label(ui_kit::muted("Sorted by", 0.8 * r));
                         let cur = if col == "RANDOM()" { "Shuffle".to_string() } else { crate::settings_dialog::SHELF_SORTS.iter().find(|(k, _)| *k == col).map_or(col.clone(), |(_, l)| l.to_string()) };
-                        egui::ComboBox::from_id_salt(("he_sort", sid.as_str())).selected_text(cur).width(11.0 * r).show_ui(ui, |ui| {
+                        ui_kit::combo_box(("he_sort", sid.as_str())).selected_text(cur).width(11.0 * r).show_ui(ui, |ui| {
                             let s = ui_kit::combo_search(ui, egui::Id::new(("he_sort", sid.as_str())), crate::settings_dialog::SHELF_SORTS.len(), r);
                             let mut n = 0;
                             for (k, l) in crate::settings_dialog::SHELF_SORTS.iter().filter(|(_, l)| s.matches(l)) {
-                                let hit = ui.selectable_label(col == *k, *l).clicked() || (s.enter && n == 0);
+                                let hit = ui_kit::list_item(ui, col == *k, *l).clicked() || (s.enter && n == 0);
                                 n += 1;
                                 if hit { if col != *k { edits.push(Edit::Set(sid.clone(), "sort_col", json!(k))); } if s.enter { ui.close(); } }
                             }

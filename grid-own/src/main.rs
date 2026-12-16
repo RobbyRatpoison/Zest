@@ -1386,12 +1386,16 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
+enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
-/// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools and Community Tools lists, Settings).
+/// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools, Community Tools and Help lists, Settings).
 const MENU: [(&str, &str); 7] = [("game_sources", "Game Sources \u{203A}"), ("library_tools", "Library Tools \u{203A}"), ("community", "Community Tools \u{203A}"), ("data", "Backup, Import & Export"),
-    ("settings", "Settings \u{203A}"), ("tutorial", "Tutorial"), ("update", "Check for Updates")];
+    ("settings", "Settings \u{203A}"), ("help", "Help \u{203A}"), ("update", "Check for Updates")];
+/// Help: (menu key, title, what it does).
+const HELP: [(&str, &str, &str); 3] = [("tutorial", "Tutorial", "A tour of everything Zest does"),
+    ("send_log", "Send Log to Developer", "Sends Zest's log (never your sign-ins or keys) so a problem can be looked into"),
+    ("discord", "Discord \u{2197}", "The community server: questions, ideas and bug reports")];
 /// Library Tools: (menu key, title, what it does).
 const LIBRARY_TOOLS: [(&str, &str, &str); 4] = [("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),
     ("blacklist", "Blacklist & Junk Finder", "Remove soundtracks, demos and tools; bring back removed games"), ("hltb", "HowLongToBeat Matches", "Confirm or fix which HowLongToBeat page each game uses"),
@@ -2492,11 +2496,11 @@ impl Own {
                 label(ui, "Sort by");
                 let show_order = sort != "random";
                 let order_w = if show_order { 3.0 * r + ui.spacing().item_spacing.x } else { 0.0 };
-                egui::ComboBox::from_id_salt("view_sort").width(ui.available_width() - order_w).selected_text(combo_text(SORTS.iter().find(|s| s.0 == sort).map_or(sort.as_str(), |s| s.1), r)).show_ui(ui, |ui| {
+                ui_kit::combo_box("view_sort").width(ui.available_width() - order_w).selected_text(combo_text(SORTS.iter().find(|s| s.0 == sort).map_or(sort.as_str(), |s| s.1), r)).show_ui(ui, |ui| {
                     let s = ui_kit::combo_search(ui, egui::Id::new("view_sort"), SORTS.len(), r);
                     let mut n = 0;
                     for (k, l) in SORTS.iter().filter(|(_, l)| s.matches(l)) {
-                        let hit = ui.selectable_label(sort == *k, *l).clicked() || (s.enter && n == 0);
+                        let hit = ui_kit::list_item(ui, sort == *k, *l).clicked() || (s.enter && n == 0);
                         n += 1;
                         if hit { if sort != *k { order = pd_filter::query::default_sort_order(k).to_string(); }   // each sort starts in its usual order (names up, hours and dates down), as in PlayDate
                             sort = k.to_string(); if s.enter { ui.close(); } }
@@ -2514,8 +2518,8 @@ impl Own {
             ui.horizontal(|ui| {
                 label(ui, "Group by");
                 let gw = (edge.get() - ui.cursor().min.x - GROUP_COMBO_TRIM * r).max(8.0 * r);
-                egui::ComboBox::from_id_salt("view_group").width(gw).selected_text(combo_text(GROUPS.iter().find(|g| g.0 == group).map_or("None", |g| g.1), r)).show_ui(ui, |ui| {
-                    for (k, l) in GROUPS { ui.selectable_value(&mut group, k.to_string(), l); }
+                ui_kit::combo_box("view_group").width(gw).selected_text(combo_text(GROUPS.iter().find(|g| g.0 == group).map_or("None", |g| g.1), r)).show_ui(ui, |ui| {
+                    for (k, l) in GROUPS { if ui_kit::list_item(ui, group == *k, l).clicked() { group = k.to_string(); } }
                 });
             });
             ui.add_space(1.25 * r - ui.spacing().item_spacing.y);
@@ -2580,8 +2584,6 @@ impl Own {
                     if ui_kit::menu_item(ui, label, ui_kit::TEXT(), false, r) { chosen = Some(*key); }
                     if matches!(i, 2 | 4) { ui_kit::menu_sep(ui, r); }
                 }
-                ui_kit::menu_sep(ui, r);
-                if ui_kit::menu_item(ui, "Discord \u{2197}", ui_kit::TEXT(), false, r) { chosen = Some("discord"); }
                 });
             });
         });
@@ -3040,6 +3042,7 @@ impl Own {
                 "community" => self.modal = Some(Modal::Community),
                 "whats_new" => self.modal = Some(Modal::WhatsNew { sections: pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG).into_iter().take(1).collect() }),   // test hook: the newest release's notes
                 "library_tools" => self.modal = Some(Modal::LibraryTools),
+                "help" => self.modal = Some(Modal::Help),
                 "junk" => self.modal = Some(Modal::Junk(Box::new(junk_dialog::JunkDialog::new(&ui.ctx().clone(), hs.data.db_path(), hs.data.root_dir())))),
                 "blacklist" => self.modal = Some(Modal::Blacklist { entries: hs.data.blacklist(), query: String::new() }),
                 "duplicates" => self.modal = Some(Modal::Duplicates { items: hs.data.dup_suggestions().into_iter().map(|s| (s, false)).collect(), tab: 0, order: hs.data.priority_platforms(), hide: hs.data.state_bool("hide_duplicates", true), status: None }),
@@ -3097,7 +3100,6 @@ impl Own {
                     settings_dialog::SettingsOut::None => Some(Modal::Settings(d)),
                     settings_dialog::SettingsOut::Close => None,
                     settings_dialog::SettingsOut::PlayIntro { sound, choice } => { self.play_intro = Some((sound, choice)); Some(Modal::Settings(d)) }
-                    settings_dialog::SettingsOut::Menu(k) => { self.menu_action = Some(k); None }
                     settings_dialog::SettingsOut::Appearance(a) => {
                         use appearance::AppearanceOut as A;
                         match a {
@@ -3256,6 +3258,19 @@ impl Own {
                     }
                 });
                 if let Some(k) = pick { self.menu_action = Some(k); None } else if out.closed { None } else { Some(Modal::LibraryTools) }
+            }
+            Modal::Help => {
+                // the same kind of list as Library Tools: each row opens its dialog in this window's place (Discord opens the browser and leaves the list open)
+                let mut pick = None;
+                let out = ui_kit::modal(&ctx, "help", "Help", 26.0, |ui, r| {
+                    ui.spacing_mut().item_spacing.y = 0.25 * r;
+                    for (key, title, what) in HELP {
+                        if ui_kit::settings_row(ui, title, r, false).clicked() { pick = Some(key); }
+                        ui.label(ui_kit::muted(what, 0.78 * r));
+                        ui.add_space(0.5 * r);
+                    }
+                });
+                match pick { Some("discord") => { self.menu_action = Some("discord"); Some(Modal::Help) } Some(k) => { self.menu_action = Some(k); None } None if out.closed => None, None => Some(Modal::Help) }
             }
             Modal::Community => {
                 // Play or Pay: the thread's answer, then the group edits on the library
@@ -4178,9 +4193,14 @@ impl Own {
                 if p.layer.is_none() {
                     if p.wait > 0 { p.wait -= 1; self.ctx.request_repaint(); }
                     else {
+                        let list = ui_kit::open_list_layer(&self.ctx);   // a drop-down says which layer is its list: under a dialog over a dialog there are other Foreground layers
                         let first = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter_map(|o| self.ctx.read_response(o))
-                            .filter(|r| r.layer_id != p.from_layer && r.layer_id.order == egui::Order::Foreground && r.id != p.from)
+                            .filter(|r| r.layer_id != p.from_layer && r.layer_id.order == egui::Order::Foreground && r.id != p.from && list.map_or(true, |l| r.layer_id == l))
                             .min_by(|x, y| (x.rect.center().y, x.rect.center().x).partial_cmp(&(y.rect.center().y, y.rect.center().x)).unwrap_or(std::cmp::Ordering::Equal));   // the top row's leftmost: a color grid starts at its first
+                        // a list that has a current choice starts on it
+                        let current = self.ctx.data(|d| d.get_temp::<(u64, egui::Id)>(egui::Id::new(ui_kit::LIST_CURRENT))).filter(|c| self.ctx.cumulative_frame_nr().saturating_sub(c.0) <= 2)
+                            .and_then(|c| self.ctx.read_response(c.1)).filter(|c| first.as_ref().map_or(false, |f| f.layer_id == c.layer_id));
+                        let first = current.or(first);
                         if let Some(r) = first { p.layer = Some(r.layer_id); enter = Some((r.id, r.layer_id)); }
                     }
                 }
@@ -4194,7 +4214,8 @@ impl Own {
                 // the list has scrolled to its start (or end): its controls are registered now, so the first (last) of them is the one that was meant
                 if let Some((view, _, _)) = Self::scroll_areas_in(&self.ctx, layer).into_iter().find(|(_, _, i)| *i == area) {
                     let best = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter_map(|o| self.ctx.read_response(o)).filter(|r| r.layer_id == layer && view.contains(r.rect.center()))
-                        .min_by(|x, y| { let (a, b) = (x.rect.center().y, y.rect.center().y); (if top { a.partial_cmp(&b) } else { b.partial_cmp(&a) }).unwrap_or(std::cmp::Ordering::Equal) });
+                        .min_by(|x, y| { let (a, b) = (x.rect.center().y, y.rect.center().y); if (a - b).abs() < 1.0 { return x.rect.min.x.total_cmp(&y.rect.min.x); }   // side by side: the left one
+                            (if top { a.partial_cmp(&b) } else { b.partial_cmp(&a) }).unwrap_or(std::cmp::Ordering::Equal) });
                     if std::env::var_os("ZEST_PAD_DEBUG").is_some() { eprintln!("pad_wrap take: top={top} view={view:?} best={:?} offset={:?}", best.as_ref().map(|r| r.rect), egui::scroll_area::State::load(&self.ctx, area).map(|s| s.offset)); }
                     if let Some(r) = best { let rid = r.id; self.ctx.memory_mut(|m| m.request_focus(rid)); self.ctx.request_repaint(); }
                 }
@@ -4434,7 +4455,14 @@ impl Own {
             }
             if on_slider {
                 if !self.pad_adjust {
-                    match n { Nav::Confirm => { if pressed { self.pad_adjust = true; } continue; } Nav::Left | Nav::Right => { if pressed { self.pad_move = Some(if n == Nav::Left { egui::FocusDirection::Left } else { egui::FocusDirection::Right }); } continue; } _ => {} }
+                    match n { Nav::Confirm => { if pressed { self.pad_adjust = true; } continue; } Nav::Left | Nav::Right => {
+                        if pressed {
+                            // a column (Settings' page) first, as for every other control: Left leaves for the list even when nothing there is level with the slider
+                            if let Some(to) = if self.pad_show { self.pad_column_step(n) } else { None } { self.ctx.memory_mut(|m| m.request_focus(to)); self.ctx.request_repaint(); }
+                            else { self.pad_move = Some(if n == Nav::Left { egui::FocusDirection::Left } else { egui::FocusDirection::Right }); }
+                        }
+                        continue;
+                    } _ => {} }
                 } else {
                     match n { Nav::Confirm | Nav::Back => { if pressed { self.pad_adjust = false; } continue; } Nav::Up | Nav::Down => { if pressed { self.pad_adjust = false; } } _ => {} }
                 }
@@ -4451,9 +4479,13 @@ impl Own {
                     if self.pad_first_in_dialog(false, &close_xs) { continue; }
                 }
             }
-            // a dialog with a column of its own (Edit: the artwork) is entered, walked and left by its own rules
-            if pressed && self.pad_show && !self.pad_typing && !self.menu_open && !self.pad_free() && !egui::Popup::is_any_open(&self.ctx) {
-                if let Some(to) = self.pad_column_step(n) { self.ctx.memory_mut(|m| m.request_focus(to)); self.ctx.request_repaint(); continue; }
+            // an open drop-down list moves among its own entries only
+            if pressed && self.pad_show && !self.pad_typing {
+                if let Some(to) = self.pad_popup_step(n) { self.ctx.memory_mut(|m| m.request_focus(to)); self.ctx.request_repaint(); continue; }
+            }
+            // a dialog with a column of its own (Edit: the artwork, Settings' page) is entered, walked and left by its own rules; not while a slider is being adjusted, whose Left / Right change its value
+            if pressed && self.pad_show && (!self.pad_typing || (matches!(n, Nav::Up | Nav::Down) && !in_multiline)) && !self.pad_adjust && !self.menu_open && !self.pad_free() && !egui::Popup::is_any_open(&self.ctx) {
+                if let Some(to) = self.pad_column_step(n) { self.pad_typing = false; self.ctx.memory_mut(|m| m.request_focus(to)); self.ctx.request_repaint(); continue; }
             }
             if text_id.is_some() && !self.menu_open {
                 fn tap(raw: &mut egui::RawInput, k: egui::Key, mods: egui::Modifiers) { for pr in [true, false] { raw.events.push(egui::Event::Key { key: k, physical_key: Some(k), pressed: pr, repeat: false, modifiers: mods }); } }
@@ -4604,13 +4636,50 @@ impl Own {
         if let Some(r) = first { let id = r.id; self.ctx.memory_mut(|m| m.request_focus(id)); self.ctx.request_repaint(); true } else { false }
     }
 
+    /// Where a direction goes inside the drop-down list (or color grid) the pad opened: to its next entry, scrolled out of view or not, and from the last one round to the first. None when the
+    /// focus is not in such a list. egui's own search ignores layers, so it took the page's controls lying behind the list for the next entry, and the list wrapped long before its end.
+    fn pad_popup_step(&self, n: gamepad::Nav) -> Option<egui::Id> {
+        use gamepad::Nav;
+        if !matches!(n, Nav::Up | Nav::Down | Nav::Left | Nav::Right) || !egui::Popup::is_any_open(&self.ctx) { return None; }
+        let layer = self.pad_popup.as_ref()?.layer?;
+        let cur = self.ctx.read_response(self.ctx.memory(|m| m.focused())?).filter(|r| r.layer_id == layer)?;
+        let xywh = |r: egui::Rect| [r.min.x, r.min.y, r.width(), r.height()];
+        let others: Vec<egui::Response> = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter(|o| *o != cur.id).filter_map(|o| self.ctx.read_response(o))
+            .filter(|r| r.layer_id == layer && r.sense.is_focusable() && r.rect.is_positive()).collect();
+        let rects: Vec<[f32; 4]> = others.iter().map(|r| xywh(r.rect)).collect();
+        Some(padnav::list_step(xywh(cur.rect), &rects, n).map_or(cur.id, |i| others[i].id))
+    }
+
     fn pad_column_step(&self, n: gamepad::Nav) -> Option<egui::Id> {
         let (seen, layer, area) = self.ctx.data(|d| d.get_temp::<(u64, egui::LayerId, egui::Rect)>(egui::Id::new("zest_pad_column")))?;
         if self.ctx.cumulative_frame_nr().saturating_sub(seen) > 2 { return None; }
         let cur = self.ctx.read_response(self.ctx.memory(|m| m.focused())?).filter(|r| r.layer_id == layer)?;
         let xywh = |r: egui::Rect| [r.min.x, r.min.y, r.width(), r.height()];
+        // a control above the page's top edge is the page's when it is in the scrolled list (the dialog's close cross is not)
+        let areas = Self::scroll_areas_in(&self.ctx, layer);
+        let scrolled = |r: egui::Rect| areas.iter().any(|(_, content, _)| content.contains(r.center()));
         let others: Vec<egui::Response> = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter(|o| *o != cur.id).filter_map(|o| self.ctx.read_response(o))
             .filter(|r| r.layer_id == layer && r.sense.is_focusable()).collect();
+        // Settings: its page (not the list of groups) has rules of its own
+        let page = self.ctx.data(|d| d.get_temp::<(u64, Option<egui::Id>)>(egui::Id::new(ui_kit::PAD_PAGE))).filter(|p| self.ctx.cumulative_frame_nr().saturating_sub(p.0) <= 2);
+        if let Some((_, back)) = page.filter(|_| cur.rect.center().x >= area.min.x) {
+            let items: Vec<&egui::Response> = others.iter().filter(|o| area.x_range().contains(o.rect.center().x) && o.rect.is_positive() && (o.rect.center().y >= area.min.y || scrolled(o.rect))).collect();
+            let rects: Vec<[f32; 4]> = items.iter().map(|r| xywh(r.rect)).collect();
+            let lanes: Vec<[f32; 4]> = self.ctx.data(|d| d.get_temp::<(u64, Vec<egui::Rect>)>(egui::Id::new(ui_kit::PAD_LANES))).filter(|l| self.ctx.cumulative_frame_nr().saturating_sub(l.0) <= 2).map(|l| l.1.into_iter().map(xywh).collect()).unwrap_or_default();
+            // BACK, or the dialog's close cross over the page
+            let head = Some(cur.id) == back || (cur.rect.center().y < area.min.y && !scrolled(cur.rect));
+            match padnav::page_step(xywh(cur.rect), head, &rects, items.iter().position(|o| Some(o.id) == back), &lanes, n) {
+                padnav::Step::To(i) => return Some(items[i].id),
+                padnav::Step::Stay => return Some(cur.id),
+                padnav::Step::Usual => {}
+            }
+        }
+        // the list of groups: Up / Down stay in it and go round (Up from the first group fell into the page, wherever that was scrolled to)
+        if page.is_some() && cur.rect.center().x < area.min.x && matches!(n, gamepad::Nav::Up | gamepad::Nav::Down) {
+            let groups: Vec<&egui::Response> = others.iter().filter(|o| o.rect.center().x < area.min.x && o.rect.is_positive()).collect();
+            let rects: Vec<[f32; 4]> = groups.iter().map(|r| xywh(r.rect)).collect();
+            return Some(padnav::list_step(xywh(cur.rect), &rects, n).map_or(cur.id, |i| groups[i].id));
+        }
         let rects: Vec<[f32; 4]> = others.iter().map(|r| xywh(r.rect)).collect();
         padnav::column_step(xywh(cur.rect), &rects, xywh(area), n).map(|i| others[i].id)
     }
@@ -4683,20 +4752,25 @@ impl Own {
             let areas = Self::scroll_areas_in(ctx, resp.layer_id);
             let here = resp.rect.center();
             // the innermost list (smallest content) that holds this control
-            if let Some((_, content, _)) = areas.iter().filter(|(_, c, _)| c.contains(here)).min_by(|a, b| (a.1.width() * a.1.height()).partial_cmp(&(b.1.width() * b.1.height())).unwrap_or(std::cmp::Ordering::Equal)) {
+            let back = ctx.data(|d| d.get_temp::<(u64, Option<egui::Id>)>(egui::Id::new(ui_kit::PAD_PAGE))).and_then(|p| p.1);   // it lies over a scrolled page, not in it
+            if let Some((view, content, area_id)) = areas.iter().filter(|(_, c, _)| c.contains(here)).min_by(|a, b| (a.1.width() * a.1.height()).partial_cmp(&(b.1.width() * b.1.height())).unwrap_or(std::cmp::Ordering::Equal)) {
                 let (mut first, mut last) = (true, true);
                 for other in ctx.memory(|m| m.focusable_ids()) {
-                    if other == id { continue; }
+                    if other == id || Some(other) == back { continue; }
                     let Some(o) = ctx.read_response(other) else { continue };
-                    if o.layer_id != resp.layer_id || !o.rect.is_positive() || !content.contains(o.rect.center()) { continue; }
-                    if o.rect.center().y < here.y - 1.0 { first = false; }
-                    if o.rect.center().y > here.y + 1.0 { last = false; }
+                    if o.layer_id != resp.layer_id || !o.sense.is_focusable() || !o.rect.is_positive() || !content.contains(o.rect.center()) { continue; }   // a plain text is listed too, but is no control
+                    if o.rect.max.y < resp.rect.min.y + 1.0 { first = false; }   // a row above, not a control beside this one that sits a little higher
+                    if o.rect.min.y > resp.rect.max.y - 1.0 { last = false; }
                 }
                 // only when the control really sits at that end of the list: a list that builds just the rows on screen shows its top visible row as "first" wherever it is scrolled to
                 let near = 12.0 * ui_kit::rem(ctx);
                 let at_start = resp.rect.min.y - content.min.y < near;
                 let at_end = content.max.y - resp.rect.max.y < near;
-                if first != last && if first { at_start } else { at_end } { resp.scroll_to_edge(first); ctx.request_repaint(); }
+                if first != last && if first { at_start } else { at_end } {
+                    // the list itself is moved: a scroll asked for here, after the list was drawn, never reached it (`scroll_to_edge`)
+                    if let Some(mut st) = egui::scroll_area::State::load(ctx, *area_id) { st.jump_y(if first { 0.0 } else { (content.height() - view.height()).max(0.0) }); st.store(ctx, *area_id); }
+                    ctx.request_repaint();
+                }
             }
         }
         let accent = egui::Color32::from_rgb(self.theme.accent.0, self.theme.accent.1, self.theme.accent.2);
@@ -6285,7 +6359,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     if let Some(id) = arg("--card-menu").and_then(|v| v.parse::<i64>().ok()) { if let Some(h) = app.home.as_mut() { h.menu = Some((id, egui::pos2(300.0, 260.0))); } app.pad_show = true; }   // test hook: the card context menu, as if opened by the pad
     if let Some(id) = arg("--edit").and_then(|v| v.parse::<i64>().ok()) { app.edit_arg = Some((id, arg("--edit-tab").as_deref() == Some("info"))); }
     if arg("--modal").as_deref() == Some("pagywosg") { app.pag_open = true; }   // test hook: the PAGYWOSG builder has no menu entry of its own
-    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }
+    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "help", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app
 }

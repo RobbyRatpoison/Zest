@@ -23,7 +23,7 @@ impl Group {
     const ALL: [Group; 9] = [Group::Account, Group::Appearance, Group::Cards, Group::Mouse, Group::Startup, Group::Sound, Group::Library, Group::Gamepad, Group::Tuning];   // updates: the menu's Check for Updates (it has both switches)
     fn title(self) -> &'static str { match self { Group::Account => "Account", Group::Appearance => "Appearance", Group::Cards => "Game Cards", Group::Mouse => "Mouse & Tooltip", Group::Startup => "Startup", Group::Sound => "Sound", Group::Library => "Completion & Art", Group::Gamepad => "Gamepad", Group::Tuning => "Pick 6 Tuning" } }
     /// The line under the group's name in the list.
-    fn blurb(self) -> &'static str { match self { Group::Account => "Steam account and keys", Group::Appearance => "Theme, background, UI scale", Group::Cards => "Outlines, badges, corners", Group::Mouse => "Mouse buttons, card tooltip", Group::Startup => "First page and the intro", Group::Sound => "Sound effects and volume", Group::Library => "Completion sync, art order", Group::Gamepad => "Buttons, stick feel, test", Group::Tuning => "Similarity, reviews, Pick 6" } }
+    fn blurb(self) -> &'static str { match self { Group::Account => "Steam account and API keys", Group::Appearance => "Themes, background, UI scale", Group::Cards => "Outlines, badges, corners", Group::Mouse => "Mouse buttons, card tooltip", Group::Startup => "First page and the intro", Group::Sound => "Sound effects and volume", Group::Library => "Completion sync, art order", Group::Gamepad => "Buttons, stick feel, test", Group::Tuning => "Similarity, reviews, Pick 6" } }
     /// The group a tab belongs to (Settings opened on a tab by a test hook).
     fn of(tab: Tab) -> Group { match tab { Tab::Accounts => Group::Account, Tab::Library | Tab::Art => Group::Library, Tab::Outlines | Tab::Badges | Tab::Cards => Group::Cards, Tab::Mouse => Group::Mouse, Tab::Gamepad => Group::Gamepad, Tab::Appearance => Group::Appearance, Tab::Tuning => Group::Tuning, Tab::Startup => Group::Startup, Tab::Sound => Group::Sound } }
     fn tabs(self) -> &'static [(Tab, &'static str)] { match self {
@@ -157,6 +157,8 @@ pub struct SettingsDialog {
     accts: Vec<(Account, bool)>, remove_ask: Option<String>,
     appearance: crate::appearance::Appearance,
     /// Tag pins being edited (`tag_similarity_overrides`), the library to preview them on, the tag typed for a new pin, and the last preview.
+    /// The close cross was pressed and something had to be reported first: closes at the next frame.
+    closing: bool,
     badges: Value, art_prefs: Value, art_plats: Vec<(String, String, bool)>, art_edit: Option<usize>, /// The store picked in the ART row (an index in `art_plats`).
     art_pick: usize, pins: serde_json::Map<String, Value>, saved_pins: serde_json::Map<String, Value>, tag_vocab: Option<Vec<String>>, db: Option<PathBuf>, pin_input: String, preview: Option<(String, pd_filter::tagaffinity::Lists)>,
 }
@@ -168,9 +170,6 @@ pub enum SettingsOut {
     Apply { updates: Vec<(String, Value)>, tags: bool, reviews: bool, section: Option<&'static str> },
     /// The theme, background or scale changed; the app reloads it.
     Appearance(crate::appearance::AppearanceOut),
-    /// Close Settings and open the Home page editor.
-    /// Close Settings and open another dialog from the hamburger menu (`update`, `data`).
-    Menu(&'static str),
 }
 
 impl SettingsDialog {
@@ -198,7 +197,7 @@ impl SettingsDialog {
         let startup = state.get("startup_page").and_then(|v| v.as_str()).filter(|p| matches!(*p, "home" | "library" | "pick")).unwrap_or("home").to_string();
         let kr = state.get("keyring_fallback").and_then(|v| v.as_str()).unwrap_or("ask").to_string();
         let pins = pd_filter::tagaffinity::normalize_overrides(state.get("tag_similarity_overrides").unwrap_or(&Value::Null)).as_object().cloned().unwrap_or_default();
-        SettingsDialog { art_pick: 0, card_radius: crate::card_radius_in(state) as f32, group: None, saved_vals: vals.clone(), outlines: with_builtins(state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines)), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, enter_page: 0, focus_in_page: false, shown_sub: None, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, tip_pages, tip_fields, startup, horizontal_fill: state.get("horizontal_fill").and_then(|v| v.as_bool()).unwrap_or(false), intro: state.get("intro").and_then(|v| v.as_bool()).unwrap_or(false), intro_sound: state.get("intro_sound").and_then(|v| v.as_bool()).unwrap_or(true), sfx: state.get("sfx").and_then(|v| v.as_bool()).unwrap_or(false), sfx_volume: state.get("sfx_volume").and_then(|v| v.as_u64()).unwrap_or(crate::sfx::DEFAULT_VOLUME).min(100) as f32, sfx_off: state.get("sfx_off").and_then(|v| v.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()), sfx_rx: None, sfx_error: None, kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false,  form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, Ok("startup") => Tab::Startup, Ok("sound") => Tab::Sound, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
+        SettingsDialog { closing: false, art_pick: 0, card_radius: crate::card_radius_in(state) as f32, group: None, saved_vals: vals.clone(), outlines: with_builtins(state.get("card_outlines").filter(|v| v.is_object()).cloned().unwrap_or_else(default_outlines)), saved_filters: state.get("saved_filters").and_then(|v| v.as_object()).map(|m| { let mut v: Vec<(String, String)> = m.iter().filter_map(|(name, sf)| Some((sf.get("id")?.as_str()?.to_string(), name.clone()))).collect(); v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())); v }).unwrap_or_default(), co_form: None, pad_on: state.get("gamepad_enabled").and_then(|v| v.as_bool()).unwrap_or(true), pad_nums: [state.get("gamepad_deadzone").and_then(|v| v.as_f64()).unwrap_or(35.0).clamp(0.0, 90.0), state.get("gamepad_repeat_initial_ms").and_then(|v| v.as_f64()).unwrap_or(400.0).clamp(50.0, 2000.0), state.get("gamepad_repeat_rate_ms").and_then(|v| v.as_f64()).unwrap_or(150.0).clamp(20.0, 1000.0)], badges_dirty: false, pad_labels: crate::gamepad::parse_labels(state), names_open: false, pad_assign: crate::gamepad::assignments(&crate::gamepad::parse_remaps(state)), pad_capture: None, pad_msg: None, sdl_text: crate::gamepad::parse_sdl_mappings(state).join("\n"), sdl_msg: None, pad_swap_xy: state.get("gamepad_swap_xy").and_then(|v| v.as_bool()).unwrap_or(false), focused_once: false, focus_tab: false, enter_page: 0, focus_in_page: false, shown_sub: None, edit_button: state.get("edit_button").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({ "corner": "top_right", "pages": { "library": true, "home": false, "pick6": false } })), icon_rx: None, icon_msg: None, icon_prev: HashMap::new(), badges: state.get("card_badges").filter(|v| v.is_object()).cloned().unwrap_or_else(default_badges), art_prefs: state.get("art_source_prefs").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})), art_plats: Vec::new(), art_edit: std::env::var_os("ZEST_ART_EDIT").map(|_| 0), saved_pins: pins.clone(), tag_vocab: None, pins, db: None, pin_input: String::new(), preview: None, mouse, tip_pages, tip_fields, startup, horizontal_fill: state.get("horizontal_fill").and_then(|v| v.as_bool()).unwrap_or(false), intro: state.get("intro").and_then(|v| v.as_bool()).unwrap_or(false), intro_sound: state.get("intro_sound").and_then(|v| v.as_bool()).unwrap_or(true), sfx: state.get("sfx").and_then(|v| v.as_bool()).unwrap_or(false), sfx_volume: state.get("sfx_volume").and_then(|v| v.as_u64()).unwrap_or(crate::sfx::DEFAULT_VOLUME).min(100) as f32, sfx_off: state.get("sfx_off").and_then(|v| v.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()), sfx_rx: None, sfx_error: None, kr, sgdb: account::sgdb_key(&dir).unwrap_or_default(), sg_name: account::sg_username(&dir), show_sgdb: false, tune_sec: None, app_sub: None, pad_sub: None, flat: false,  form: crate::account_form::AccountForm::from_account(a), dir, status: None, tab: match std::env::var("ZEST_SETTINGS_TAB").as_deref() { Ok("library") => Tab::Library, Ok("art") => Tab::Art, Ok("outlines") => Tab::Outlines, Ok("badges") => Tab::Badges, Ok("mouse") => Tab::Mouse, Ok("gamepad") => Tab::Gamepad, Ok("appearance") => Tab::Appearance, Ok("tuning") => Tab::Tuning, Ok("startup") => Tab::Startup, Ok("sound") => Tab::Sound, _ => Tab::Accounts }, vals, flags, tune_status: HashMap::new(), accts: account::list_accounts(&dir_for_accts), remove_ask: None, appearance: crate::appearance::Appearance::new(dir_for_accts.clone(), state.get("ui_scale").and_then(|v| v.as_u64()).unwrap_or(100) as u32) }
     }
     /// The stores of the library as (platform, label, has its own art), for the Artwork Sources lists.
     pub fn with_art_platforms(mut self, p: Vec<(String, String, bool)>) -> Self { self.art_plats = p; self }
@@ -258,7 +257,7 @@ impl SettingsDialog {
         ui.label(egui::RichText::new("EACH SOUND").size(0.72 * r).color(ui_kit::MUTED()));
         for s in Sound::ALL {
             let own = sfx::custom_file(&self.dir, s).is_file();
-            ui.push_id(s.key(), |ui| ui.horizontal(|ui| {
+            ui.push_id(s.key(), |ui| ui_kit::field_row(ui, 0.78 * r, |ui| {
                 ui.allocate_ui_with_layout(egui::vec2(11.0 * r, 2.4 * r), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_min_width(11.0 * r);
                     ui.spacing_mut().item_spacing.y = 0.1 * r;
@@ -308,6 +307,7 @@ impl SettingsDialog {
         if self.group.is_none() && std::env::var_os("ZEST_APPEARANCE").is_some() { self.group = Some(Group::Appearance); self.tab = Tab::Appearance; }
         // test hook for screenshots: open the Theme Editor at once
         if self.group.is_none() && std::env::var_os("ZEST_THEME_EDITOR").is_some() { self.group = Some(Group::Appearance); self.tab = Tab::Appearance; self.app_sub = Some(AppSub::Editor); }
+        if self.closing { return (SettingsOut::Close, None); }
         let accent = ui_kit::accent();
         let mut open_url = None;
         let mut save = false;
@@ -316,7 +316,6 @@ impl SettingsDialog {
         let group = *self.group.get_or_insert_with(|| Group::of(self.tab));
         let sub_title: Option<&'static str> = match (group, self.tune_sec, self.app_sub, self.pad_sub) { (Group::Tuning, Some(i), _, _) => Some(SECTIONS[i].title), (Group::Appearance | Group::Cards, _, Some(a), _) => Some(a.title()), (Group::Gamepad, _, _, Some(1)) => Some("Gamepad Controls"), (Group::Gamepad, _, _, Some(_)) => Some("Gamepad Setup"), _ => None };
         let mut pick: Option<Group> = None;
-        let mut send_log = false;
         let mut back = false;
         let mut pad_pick = false;   // the group was opened with the pad: its page takes the focus once drawn
         let mut page_rect = None;
@@ -340,8 +339,6 @@ impl SettingsDialog {
                     if g == group { sel_row = Some(resp.id); }
                     if resp.clicked() { pad_pick = resp.has_focus(); if g != group || sub_title.is_some() { pick = Some(g); } else if pad_pick { self.enter_page = 1; } }
                 }
-                ui.add_space(0.6 * r);
-                if ui_kit::button(ui, "SEND LOG", Kind::Plain, accent, 0.8 * r).on_hover_text("Sends Zest's log to the developer (never your sign-ins or keys) so a problem can be looked into").clicked() { send_log = true; }
             });
             let (rule, _) = ui.allocate_exact_size(egui::vec2(1.0, h), egui::Sense::hover());
             ui.painter().rect_filled(rule, 0.0, ui_kit::RULE());
@@ -354,7 +351,10 @@ impl SettingsDialog {
             let column = (ui.ctx().cumulative_frame_nr(), ui.layer_id(), ui.max_rect());   // read before taking the data lock (the frame number takes the same lock)
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("zest_pad_column"), column));
             ui.horizontal(|ui| {
-                if sub_title.is_some() && ui_kit::button(ui, "\u{2039} BACK", Kind::Plain, accent, 0.8 * r).clicked() { back = true; }
+                let mut back_id = None;
+                if sub_title.is_some() { let b = ui_kit::button(ui, "\u{2039} BACK", Kind::Plain, accent, 0.8 * r); back_id = Some(b.id); if b.clicked() { back = true; } }
+                let frame = ui.ctx().cumulative_frame_nr();
+                ui.ctx().data_mut(|d| d.insert_temp::<(u64, Option<egui::Id>)>(egui::Id::new(ui_kit::PAD_PAGE), (frame, back_id)));
                 ui.label(egui::RichText::new(sub_title.unwrap_or(group.title())).font(crate::theme::bold(1.05 * r)).color(ui_kit::heading()));
             });
             ui.add_space(0.3 * r);
@@ -531,7 +531,7 @@ impl SettingsDialog {
                     ui.separator();
                     ui.label(ui_kit::muted("SteamGridDB Key (optional, shared across accounts)", 0.8 * r));
                     ui.label(ui_kit::muted("Used for higher quality artwork when Steam's is missing, and for the cover picker.", 0.78 * r));
-                    ui.horizontal(|ui| {
+                    ui_kit::field_row(ui, r, |ui| {
                         let w = (ui.available_width() - 7.0 * r).max(4.0 * r);
                         ui.add(egui::TextEdit::singleline(&mut self.sgdb).password(!self.show_sgdb).desired_width(w).font(egui::FontId::proportional(0.95 * r)));
                         if ui_kit::button(ui, if self.show_sgdb { "HIDE" } else { "SHOW" }, Kind::Plain, accent, r).clicked() { self.show_sgdb = !self.show_sgdb; }
@@ -604,9 +604,9 @@ impl SettingsDialog {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(egui::vec2(20.0 * r, 1.6 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_width(20.0 * r); ui.label(egui::RichText::new(format!("{}, {}", b.label(), c.label())).size(0.88 * r).color(ui_kit::TEXT())); });
                             let text = act.as_deref().map(card_actions::action_label).unwrap_or("(no rule)");
-                            egui::ComboBox::from_id_salt(("mouse_rule", i)).width(16.0 * r).height(24.0 * r).selected_text(egui::RichText::new(text).size(0.88 * r).color(ui_kit::TEXT())).show_ui(ui, |ui| {
-                                if ui.selectable_label(act.is_none(), "(no rule)").clicked() && act.is_some() { *act = None; changed = true; }
-                                for a in card_actions::ACTIONS { if ui.selectable_label(act.as_deref() == Some(*a), card_actions::action_label(a)).clicked() && act.as_deref() != Some(*a) { *act = Some(a.to_string()); changed = true; } }
+                            ui_kit::combo_box(("mouse_rule", i)).width(16.0 * r).height(24.0 * r).selected_text(egui::RichText::new(text).size(0.88 * r).color(ui_kit::TEXT())).show_ui(ui, |ui| {
+                                if ui_kit::list_item(ui, act.is_none(), "(no rule)").clicked() && act.is_some() { *act = None; changed = true; }
+                                for a in card_actions::ACTIONS { if ui_kit::list_item(ui, act.as_deref() == Some(*a), card_actions::action_label(a)).clicked() && act.as_deref() != Some(*a) { *act = Some(a.to_string()); changed = true; } }
                             });
                         });
                     }
@@ -692,7 +692,6 @@ impl SettingsDialog {
             });   // the page column
             });   // the two columns
         }, |_, _| {});
-        if send_log { return (SettingsOut::Menu("send_log"), None); }
         if save { self.save(); }
         if let Some(u) = self.art_edit_dialog(ctx) { out = SettingsOut::Apply { updates: vec![("art_source_prefs".to_string(), u)], tags: false, reviews: false, section: None }; }
         let closed = res.closed && !art_open;
@@ -714,6 +713,16 @@ impl SettingsDialog {
                 if std::env::var_os("ZEST_PAD_DEBUG").is_some() { eprintln!("settings enter_page: frame {} group {} page {p:?} first {:?}", ctx.cumulative_frame_nr(), group.title(), first.as_ref().map(|f| f.rect)); }
                 if let Some(f) = first { ctx.memory_mut(|m| m.request_focus(f.id)); ctx.request_repaint(); }
             }
+        }
+        // the close cross closes all of Settings, from anywhere in it (Esc and B go back a step at a time). What leaving the page still has to report (the Theme Editor's dropped draft, a
+        // change made by the same click) goes out first, and Settings closes at the next frame.
+        if res.by_x && !art_open {
+            let left = self.leave_sub();
+            crate::gamepad::set_test(false);
+            let out = if matches!(out, SettingsOut::None) { left.unwrap_or(SettingsOut::None) } else { out };
+            if matches!(out, SettingsOut::None) { return (SettingsOut::Close, open_url); }
+            self.closing = true; ctx.request_repaint();
+            return (out, open_url);
         }
         // a group picked in the list, BACK, or Esc / B / the cross inside a group's own dialog: leave that dialog (unsaved Tuning sliders and the Theme Editor's draft are dropped)
         if let Some(g) = pick {
@@ -1406,8 +1415,8 @@ impl SettingsDialog {
         let res = ui_kit::modal_footer(ctx, "art_edit", "Art Order", 30.0, |ui, r| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Store").size(0.88 * r).color(ui_kit::TEXT()));
-                egui::ComboBox::from_id_salt("art_store_pick").width(ui.available_width()).selected_text(names[i].clone()).show_ui(ui, |ui| {
-                    for (n, t) in names.iter().enumerate() { ui.selectable_value(&mut pick, n, t.clone()); }
+                ui_kit::combo_box("art_store_pick").width(ui.available_width()).selected_text(names[i].clone()).show_ui(ui, |ui| {
+                    for (n, t) in names.iter().enumerate() { if ui_kit::list_item(ui, pick == n, t.clone()).clicked() { pick = n; } }
                 });
             });
             ui.add_space(0.3 * r);
@@ -1490,6 +1499,7 @@ impl SettingsDialog {
                         if cross(ui) { act = Some((e.tag.clone(), if e.pinned { None } else { Some("ignore") })); }
                     });
                 }
+                ui_kit::pad_lane(ui);
             }
         });
         if !lists.ignored.is_empty() {

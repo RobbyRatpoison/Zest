@@ -136,11 +136,11 @@ impl EditDialog {
             ui_kit::style_dropdown(ui, r);
             ui.spacing_mut().interact_size.y = 2.6 * r;
             { let v = ui.visuals_mut(); for x in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] { x.weak_bg_fill = crate::ui_kit::INPUT(); x.bg_fill = crate::ui_kit::INPUT(); x.bg_stroke = Stroke::new(1.0_f32, crate::ui_kit::EDGE()); } }
-            egui::ComboBox::from_id_salt(id).width(w - 0.3 * r).selected_text(RichText::new(current).size(0.95 * r).color(TEXT())).show_ui(ui, |ui| {
+            ui_kit::combo_box(id).width(w - 0.3 * r).selected_text(RichText::new(current).size(0.95 * r).color(TEXT())).show_ui(ui, |ui| {
                 let s = ui_kit::combo_search(ui, egui::Id::new(id), options.len(), r);
                 let mut n = 0;
                 for o in options.iter().filter(|o| s.matches(o)) {
-                    let hit = ui.selectable_label(*o == current, *o).clicked() || (s.enter && n == 0);
+                    let hit = ui_kit::list_item(ui, *o == current, *o).clicked() || (s.enter && n == 0);
                     n += 1;
                     if hit { pick = Some(o.to_string()); if s.enter { ui.close(); } }
                 }

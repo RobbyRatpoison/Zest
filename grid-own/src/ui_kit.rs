@@ -137,7 +137,8 @@ fn show_snapshot(ctx: &egui::Context, id: &str, title: &str) {
 }
 
 /// What a dialog frame reports back.
-pub struct ModalOut<R> { pub closed: bool, #[allow(dead_code)] pub inner: Option<R> }
+/// `closed`: by Esc / B, a click outside or the close cross; `by_x`: it was the cross.
+pub struct ModalOut<R> { pub closed: bool, pub by_x: bool, #[allow(dead_code)] pub inner: Option<R> }
 
 /// A centred dialog over a dimmed screen, as the web's `.modal-content`: surface fill, accent border with a soft glow, a header with the title
 /// and a close cross, a body, and an optional footer row. The scrim takes every click, Esc or a click outside the dialog closes it.
@@ -172,6 +173,7 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
     ctx.memory_mut(|m| m.set_modal_layer(egui::LayerId::new(scrim_order, egui::Id::new((id, "scrim")))));
     let width = (width_rem * r).min(screen.width() - 2.0 * r);
     let mut inner = None;
+    let mut by_x = false;
     let hidden = settle_hidden(ctx, &format!("{id}|{title}"));
     if hidden { show_snapshot(ctx, id, title); }
     let area = egui::Area::new(egui::Id::new((id, "dialog"))).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
@@ -200,7 +202,7 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
                 let hot = x_resp.hovered();
                 ui.painter().text(x_rect.center(), Align2::CENTER_CENTER, "\u{2715}", FontId::proportional(1.3 * r), if hot { Color32::WHITE } else { MUTED() });
                 if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                if x_resp.clicked() { closed = true; crate::sfx::want(crate::sfx::Sound::Back); }
+                if x_resp.clicked() { closed = true; by_x = true; crate::sfx::want(crate::sfx::Sound::Back); }
                 let hr = Rect::from_min_max(Pos2::new(bar.min.x + 1.5 * r, mid - 1.4 * r), Pos2::new(x_rect.min.x - 0.6 * r, mid + 1.4 * r));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(hr).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| header_right(ui, r));
                 ui.painter().line_segment([Pos2::new(bar.min.x, bar.max.y), Pos2::new(bar.max.x, bar.max.y)], Stroke::new(1.0_f32, RULE()));
@@ -228,7 +230,8 @@ pub fn modal_full<R>(ctx: &egui::Context, id: &str, title: &str, width_rem: f32,
     settle_update(ctx, &format!("{id}|{title}"), area.response.rect.size());
     if !hidden { remember_snapshot(ctx, id, title); }
     if scrim_order == egui::Order::Foreground { ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, egui::Id::new((id, "dialog")))); }
-    ModalOut { closed, inner }
+    if scrim_order == egui::Order::Foreground { raise_open_list(ctx, egui::LayerId::new(egui::Order::Foreground, egui::Id::new((id, "dialog")))); }
+    ModalOut { closed, by_x, inner }
 }
 
 /// A footer or toolbar button as the web's `.nav-btn`: surface fill, faint white border, bold uppercase text; `fill` overrides for Apply (green).
@@ -285,8 +288,57 @@ pub fn style_dropdown(ui: &mut Ui, r: f32) {
     }
 }
 
+/// A drop-down whose open list has the theme's colors: egui draws the list from its own dark style (grey, with a blue row for the current choice), not from the style of the dialog it is in.
+/// Its entries are `list_item`s.
+pub fn combo_box(id: impl std::hash::Hash) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id).popup_style(egui::style::StyleModifier::from(|s: &mut egui::Style| {
+        let v = &mut s.visuals;
+        v.window_fill = PANEL(); v.window_stroke = Stroke::new(1.0_f32, EDGE()); v.extreme_bg_color = INPUT();
+        v.selection.bg_fill = PANEL().lerp_to_gamma(accent(), 0.3); v.selection.stroke = Stroke::new(1.0_f32, bright());   // the current choice: the accent, faint, as the chosen group in Settings
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, RULE()); v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT());
+        for (w, fill) in [(&mut v.widgets.inactive, INPUT()), (&mut v.widgets.hovered, HOVER()), (&mut v.widgets.active, HOVER()), (&mut v.widgets.open, HOVER())] {
+            w.weak_bg_fill = fill; w.bg_fill = fill; w.bg_stroke = Stroke::NONE; w.fg_stroke = Stroke::new(1.0_f32, TEXT()); w.expansion = 0.0;
+        }
+    }))
+}
+/// One entry of a `combo_box` list. The current choice notes itself, so a list opened with the pad starts on it (`LIST_CURRENT`: frame, entry).
+pub fn list_item<'a>(ui: &mut Ui, current: bool, text: impl egui::IntoAtoms<'a>) -> egui::Response {
+    note_open_list(ui);
+    let resp = ui.selectable_label(current, text);
+    if current { let frame = ui.ctx().cumulative_frame_nr(); ui.ctx().data_mut(|d| d.insert_temp::<(u64, egui::Id)>(egui::Id::new(LIST_CURRENT), (frame, resp.id))); }
+    resp
+}
+pub const LIST_CURRENT: &str = "zest_list_current";
+/// The layer of the drop-down list being drawn (frame, layer).
+const LIST_LAYER: &str = "zest_list_layer";
+fn note_open_list(ui: &Ui) { let n = (ui.ctx().cumulative_frame_nr(), ui.layer_id()); ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(LIST_LAYER), n)); }
+/// The layer of the drop-down list on screen (drawn this frame or just before it).
+pub fn open_list_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
+    let now = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<(u64, egui::LayerId)>(egui::Id::new(LIST_LAYER))).filter(|l| now.saturating_sub(l.0) <= 1).map(|l| l.1)
+}
+/// A dialog over another dialog (`STACKED`) moves itself to the top every frame, which put it over its own open drop-down list (Art Order's stores): the list goes back over it.
+/// As a sublayer of the dialog, not with `move_to_top`: layers that all ask for the top keep the order they had, and a list that was closed is left under the dialog, so it came up behind it from
+/// the second opening on.
+fn raise_open_list(ctx: &egui::Context, dialog: egui::LayerId) { if let Some(l) = open_list_layer(ctx).filter(|l| *l != dialog && l.order == dialog.order) { ctx.set_sublayer(dialog, l); } }
+
 /// The page's pill button, painted by hand so hovering never changes its size. `primary` = accent fill, `danger` = red.
 pub fn button(ui: &mut Ui, text: &str, kind: Kind, accent: Color32, r: f32) -> egui::Response { button_h(ui, text, kind, accent, r, if kind == Kind::Primary { 3.3 } else { 3.1 }) }
+
+/// A text box with a button beside it, centered on each other: the row starts as tall as the button (`ui.horizontal` starts at a line of text and grows, which leaves the box at the top).
+/// The pad also needs them level: Left / Right only go to controls on the same row.
+pub fn field_row<R>(ui: &mut Ui, r: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 3.1 * r), egui::Layout::left_to_right(egui::Align::Center), add).inner
+}
+
+/// Marks what was drawn in `ui` as one of a page's side-by-side columns for the pad (`padnav::page_step`): Up / Down stay in it. Called after the column's controls are drawn.
+pub fn pad_lane(ui: &Ui) {
+    let (frame, rect) = (ui.ctx().cumulative_frame_nr(), ui.min_rect());
+    ui.ctx().data_mut(|d| { let e = d.get_temp_mut_or_insert_with::<(u64, Vec<Rect>)>(egui::Id::new(PAD_LANES), || (frame, Vec::new())); if e.0 != frame { *e = (frame, Vec::new()); } e.1.push(rect); });
+}
+pub const PAD_LANES: &str = "zest_pad_lanes";
+/// Set by Settings every frame: (frame, the page's BACK button when it has one). Its page is walked by `padnav::page_step`.
+pub const PAD_PAGE: &str = "zest_pad_page";
 
 /// A small square toggle with a triangle (collapsible cards): about as tall as the line of text beside it.
 pub fn chevron(ui: &mut Ui, open: bool, r: f32) -> egui::Response {
@@ -541,7 +593,8 @@ pub fn dialog_shell_footer<R>(ctx: &egui::Context, id: &str, width_rem: f32, clo
     });
     settle_update(ctx, id, area.response.rect.size());
     if scrim_order == egui::Order::Foreground { ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, egui::Id::new((id, "dialog")))); }
-    ModalOut { closed, inner }
+    if scrim_order == egui::Order::Foreground { raise_open_list(ctx, egui::LayerId::new(egui::Order::Foreground, egui::Id::new((id, "dialog")))); }
+    ModalOut { closed, by_x: false, inner }
 }
 
 /// A small `.nav-btn` sized to its text (header buttons): `h` tall, `fill` as in `nav_button`.
@@ -646,6 +699,7 @@ pub fn combo_search(ui: &mut Ui, id: egui::Id, count: usize, r: f32) -> ComboSea
     let opened = ui.ctx().data(|d| d.get_temp::<u64>(opened_id)).unwrap_or(now);
     let fresh = now <= opened + 1;
     let mut q: String = ui.ctx().data(|d| d.get_temp::<String>(qid)).unwrap_or_default();
+    note_open_list(ui);
     let resp = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search...").desired_width(ui.available_width().max(8.0 * r)));
     if fresh { resp.request_focus(); }
     if std::env::var_os("ZEST_PAD_DEBUG").is_some() { eprintln!("combo_search: fresh={fresh} focus={} q={q:?} events={}", resp.has_focus(), ui.input(|i| i.events.len())); }

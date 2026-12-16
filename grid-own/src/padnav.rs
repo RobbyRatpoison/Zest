@@ -75,9 +75,143 @@ pub fn column_step(cur: [f32; 4], others: &[[f32; 4]], column: [f32; 4], dir: Na
     }
 }
 
+/// Where a press inside a page goes: to a control (an index into the controls given), nowhere, or wherever the usual rules say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step { To(usize), Stay, Usual }
+
+/// A page of controls (Settings), some of them in side-by-side columns (`lanes`: the Theme Editor's colors and its preview side). Up / Down go to the next row of the column the
+/// control is in, and in that row to the control under (over) it: a hex box to the next hex box, a reset to the next reset. Only past the end of its column does a press reach controls
+/// outside every column, and it never falls into the column beside it; Left / Right go there. Past the page's end it goes round (the usual rules went to a group in the list). `back` is the page's BACK button (an index into `items`): it lies over
+/// the scrolled page, so it is the last choice. Rects are (x, y, w, h); controls scrolled out of view count too.
+///
+/// `head`: this control stands over the scrolled page (BACK, the dialog's close cross). Down from it goes to the page's very first row, scrolled out of view or not (from the cross to BACK
+/// first, when there is one); by position it was the first row on screen.
+pub fn page_step(cur: [f32; 4], head: bool, items: &[[f32; 4]], back: Option<usize>, lanes: &[[f32; 4]], dir: Nav) -> Step {
+    let mid = |r: &[f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    let lane_of = |r: &[f32; 4]| { let (x, y) = mid(r); lanes.iter().position(|l| x >= l[0] && x <= l[0] + l[2] && y >= l[1] && y <= l[1] + l[3]) };
+    let same_row = |a: &[f32; 4], b: &[f32; 4]| (mid(a).1 - mid(b).1).abs() < a[3].min(b[3]) / 2.0;
+    let gap = |r: &[f32; 4]| (r[0] - (cur[0] + cur[2])).max(cur[0] - (r[0] + r[2])).max(0.0);
+    let (cx, mut cy) = mid(&cur);
+    if head {
+        match (dir, back) {
+            (Nav::Up, _) => cy = items.iter().map(|r| mid(r).1).fold(cy, f32::max) + 1.0e5,   // round to the page's last row
+            (Nav::Down, Some(b)) => return Step::To(b),
+            (Nav::Down, None) => cy = items.iter().map(|r| mid(r).1).fold(cy, f32::min) - 1.0e5,   // as if it stood over the whole page
+            _ => {}
+        }
+    }
+    let less = |a: (f32, f32), b: (f32, f32)| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
+    let here = if head { None } else { lane_of(&cur) };
+    let lane = |i: usize| if Some(i) == back { None } else { lane_of(&items[i]) };
+    match dir {
+        Nav::Up | Nav::Down => {
+            let beyond: Vec<usize> = (0..items.len()).filter(|&i| Some(i) != back && (head || !same_row(&items[i], &cur)) && if dir == Nav::Down { mid(&items[i]).1 > cy } else { mid(&items[i]).1 < cy }).collect();
+            let dy = |i: usize| (mid(&items[i]).1 - cy).abs();
+            // the nearest row, and in it the control nearest sideways; several as near (a wide control over a row of small ones): the one starting closest to where this one starts
+            let pick = |among: &[usize]| -> Option<usize> {
+                let near = *among.iter().min_by(|&&a, &&b| dy(a).total_cmp(&dy(b)))?;
+                among.iter().copied().filter(|&i| i == near || same_row(&items[i], &items[near])).min_by(|&a, &b| less((gap(&items[a]), (items[a][0] - cur[0]).abs()), (gap(&items[b]), (items[b][0] - cur[0]).abs())))
+            };
+            let found = match here {
+                Some(l) => pick(&beyond.iter().copied().filter(|&i| lane(i) == Some(l)).collect::<Vec<_>>()).or_else(|| pick(&beyond.iter().copied().filter(|&i| lane(i).is_none()).collect::<Vec<_>>())),
+                // from outside the columns into them: the column under this control, not the one whose first control happens to be higher
+                None => match beyond.iter().copied().min_by(|&a, &b| dy(a).total_cmp(&dy(b))) {
+                    Some(n) if lane(n).is_some() => {
+                        let side = |l: &[f32; 4]| (gap(l), (l[0] - cur[0]).abs());
+                        let l = (0..lanes.len()).filter(|&l| beyond.iter().any(|&i| lane(i) == Some(l))).min_by(|&a, &b| less(side(&lanes[a]), side(&lanes[b])));
+                        pick(&beyond.iter().copied().filter(|&i| lane(i) == l).collect::<Vec<_>>())
+                    }
+                    _ => pick(&beyond),
+                },
+            };
+            match (found, back) { (Some(i), _) => Step::To(i),
+                // past the page's end: round to its top (BACK, or the first row) or, from the first row of a page without BACK, to its last
+                (None, Some(b)) => Step::To(b),
+                (None, None) if head || items.iter().all(|r| same_row(r, &cur)) => Step::Stay,
+                (None, None) => page_step(cur, true, items, None, lanes, dir) }
+        }
+        Nav::Left | Nav::Right => {
+            let ahead = |r: &[f32; 4]| if dir == Nav::Right { mid(r).0 > cx } else { mid(r).0 < cx };
+            let Some(l) = here else { return Step::Usual };
+            if (0..items.len()).any(|i| lane(i) == Some(l) && same_row(&items[i], &cur) && ahead(&items[i])) { return Step::Usual; }
+            (0..items.len()).filter(|&i| lane(i).map_or(false, |o| o != l) && ahead(&items[i])).min_by(|&a, &b| less((dy_of(&items[a], cy), gap(&items[a])), (dy_of(&items[b], cy), gap(&items[b])))).map_or(Step::Usual, Step::To)
+        }
+        _ => Step::Usual,
+    }
+}
+/// A drop-down list or a small grid of swatches: the next entry that way. Up / Down past the end go round to the other end (the entry in line with this one), Left / Right stay in the row.
+/// `None`: nowhere to go.
+pub fn list_step(cur: [f32; 4], items: &[[f32; 4]], dir: Nav) -> Option<usize> {
+    let mid = |r: &[f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    let (cx, cy) = mid(&cur);
+    match dir {
+        Nav::Up | Nav::Down => match page_step(cur, false, items, None, &[], dir) {
+            Step::To(i) => Some(i),
+            _ => {
+                // as if the press came from just outside the other end
+                let ys = || items.iter().map(|r| mid(r).1).chain([cy]);
+                let y = if dir == Nav::Down { ys().fold(f32::INFINITY, f32::min) } else { ys().fold(f32::NEG_INFINITY, f32::max) };
+                if y == cy { return None; }
+                let from = [cur[0], y - cur[3] / 2.0 + if dir == Nav::Down { -2.0 * cur[3] } else { 2.0 * cur[3] }, cur[2], cur[3]];
+                match page_step(from, false, items, None, &[], dir) { Step::To(i) => Some(i), _ => None }
+            }
+        },
+        Nav::Left | Nav::Right => items.iter().enumerate().filter(|(_, r)| (mid(r).1 - cy).abs() < r[3].min(cur[3]) / 2.0 && if dir == Nav::Right { mid(r).0 > cx } else { mid(r).0 < cx })
+            .min_by(|a, b| (mid(a.1).0 - cx).abs().total_cmp(&(mid(b.1).0 - cx).abs())).map(|x| x.0),
+        _ => None,
+    }
+}
+fn dy_of(r: &[f32; 4], y: f32) -> f32 { (r[1] + r[3] / 2.0 - y).abs() }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_page_with_two_columns_is_walked_one_column_at_a_time() {
+        // BACK on top; left: two rows of swatch, hex box, reset, then a lone header; right: a pill level with the first row and a button between the rows; a wide button under both
+        let items = [[10.0, 0.0, 60.0, 20.0],
+            [10.0, 50.0, 40.0, 18.0], [150.0, 48.0, 60.0, 22.0], [230.0, 50.0, 12.0, 18.0],
+            [10.0, 90.0, 40.0, 18.0], [150.0, 88.0, 60.0, 22.0], [230.0, 90.0, 12.0, 18.0],
+            [10.0, 130.0, 70.0, 12.0], [300.0, 40.0, 50.0, 18.0], [300.0, 75.0, 80.0, 20.0], [10.0, 200.0, 400.0, 20.0]];
+        let lanes = [[10.0, 40.0, 240.0, 110.0], [290.0, 35.0, 200.0, 110.0]];
+        let go = |i: usize, dir| { let others: Vec<usize> = (0..items.len()).filter(|&o| o != i).collect(); let rects: Vec<[f32; 4]> = others.iter().map(|&o| items[o]).collect();
+            match page_step(items[i], i == 0, &rects, others.iter().position(|&o| o == 0), &lanes, dir) { Step::To(n) => Some(others[n]), Step::Stay => Some(i), Step::Usual => None } };
+        assert_eq!(go(10, Nav::Down), Some(0));   // round to BACK
+        assert_eq!(go(0, Nav::Up), Some(10));
+        // scrolled down: BACK and the close cross still lead to the first row, now above them
+        let scrolled: Vec<[f32; 4]> = items[1..].iter().map(|r| [r[0], r[1] - 120.0, r[2], r[3]]).collect();
+        let up: Vec<[f32; 4]> = lanes.iter().map(|r| [r[0], r[1] - 120.0, r[2], r[3]]).collect();
+        assert_eq!(page_step(items[0], true, &scrolled, None, &up, Nav::Down), Step::To(0));
+        let cross = [480.0, -40.0, 20.0, 20.0];
+        assert_eq!(page_step(cross, true, &[scrolled[0], items[0]], Some(1), &up, Nav::Down), Step::To(1));
+        assert_eq!(go(0, Nav::Down), Some(1));   // BACK -> the first swatch, not the pill that is higher up on the right
+        assert_eq!(go(1, Nav::Up), Some(0));
+        for i in 1..4 { assert_eq!(go(i, Nav::Down), Some(i + 3)); assert_eq!(go(i + 3, Nav::Up), Some(i)); }   // swatch to swatch, hex to hex, reset to reset
+        assert_eq!(go(5, Nav::Down), Some(7));
+        assert_eq!(go(7, Nav::Down), Some(10));   // past the column: what lies under both
+        assert_eq!(go(9, Nav::Down), Some(10));
+        assert_eq!(go(8, Nav::Down), Some(9));
+        assert_eq!(go(2, Nav::Right), None);   // the reset beside it: the usual rules
+        assert_eq!(go(3, Nav::Right), Some(8));   // into the other column
+        assert_eq!(go(9, Nav::Left), Some(6));
+        assert_eq!(go(1, Nav::Left), None);   // out to the list
+    }
+    #[test]
+    fn a_drop_down_list_is_walked_to_its_end_and_round() {
+        let items: Vec<[f32; 4]> = (0..12).map(|i| [0.0, 20.0 * i as f32, 100.0, 18.0]).collect();
+        let go = |i: usize, dir| { let mut rest = items.clone(); let cur = rest.remove(i); list_step(cur, &rest, dir).map(|n| if n >= i { n + 1 } else { n }) };
+        for i in 0..12 { assert_eq!(go(i, Nav::Down), Some((i + 1) % 12)); assert_eq!(go(i, Nav::Up), Some((i + 11) % 12)); assert_eq!(go(i, Nav::Left), None); }
+        assert_eq!(list_step(items[0], &[], Nav::Down), None);
+    }
+    #[test]
+    fn down_from_a_wide_control_takes_the_first_of_the_row() {
+        // Appearance: Theme Editor over the UI scale slider and its RESET
+        let (wide, slider, reset) = ([0.0, 0.0, 500.0, 30.0], [0.0, 60.0, 90.0, 18.0], [130.0, 60.0, 40.0, 18.0]);
+        assert_eq!(page_step(wide, false, &[reset, slider], None, &[], Nav::Down), Step::To(1));
+        assert_eq!(page_step(slider, false, &[reset, wide], None, &[], Nav::Down), Step::To(1));   // the end of the page: round to its first control
+        assert_eq!(page_step(wide, false, &[reset, slider], None, &[], Nav::Up), Step::To(1));
+        assert_eq!(page_step(slider, false, &[reset], None, &[], Nav::Down), Step::Stay);
+    }
     #[test]
     fn a_side_column_is_entered_walked_and_left() {
         // left: two rows of fields; right: a tab, then two buttons far below it

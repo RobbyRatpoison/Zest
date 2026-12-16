@@ -79,7 +79,7 @@ impl AccountForm {
         ui.label(ui_kit::muted("Label (nickname)", 0.8 * r));
         ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(f32::INFINITY).font(egui::FontId::proportional(0.95 * r)));
         ui.label(ui_kit::muted("Steam ID (the 17 digit number of your profile)", 0.8 * r));
-        ui.horizontal(|ui| {
+        ui_kit::field_row(ui, r, |ui| {
             let w = (ui.available_width() - 7.0 * r).max(4.0 * r);
             ui.add(egui::TextEdit::singleline(&mut self.steam_id).desired_width(w).font(egui::FontId::proportional(0.95 * r)));
             if ui_kit::button(ui, "DETECT", Kind::Plain, accent, r).clicked() { self.detect(false); }
@@ -88,7 +88,7 @@ impl AccountForm {
         for d in &self.detected { if ui_kit::button(ui, &format!("{}  ({})", d.name, d.steam_id), Kind::Plain, accent, r).clicked() { chosen = Some(d.clone()); } }
         if let Some(d) = chosen { self.steam_id = d.steam_id; if self.label.is_empty() { self.label = d.name; } self.detected.clear(); self.status = Some(("Chosen.".into(), true)); }
         ui.horizontal(|ui| { ui.label(ui_kit::muted("Steam API key", 0.8 * r)); ui.label(ui_kit::muted("(recommended, it lets a sync read your achievements and playtime)", 0.75 * r)); });
-        ui.horizontal(|ui| {
+        ui_kit::field_row(ui, r, |ui| {
             let w = (ui.available_width() - 7.0 * r).max(4.0 * r);
             ui.add(egui::TextEdit::singleline(&mut self.api_key).password(!self.show_key).desired_width(w).font(egui::FontId::proportional(0.95 * r)));
             if ui_kit::button(ui, if self.show_key { "HIDE" } else { "SHOW" }, Kind::Plain, accent, r).clicked() { self.show_key = !self.show_key; }

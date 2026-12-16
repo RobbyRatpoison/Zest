@@ -127,11 +127,11 @@ impl FilterDialog {
             ui_kit::style_dropdown(ui, r);
             ui.spacing_mut().interact_size.y = 2.6 * r;
             { let v = ui.visuals_mut(); for x in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] { x.weak_bg_fill = crate::ui_kit::INPUT(); x.bg_fill = crate::ui_kit::INPUT(); x.bg_stroke = Stroke::new(1.0_f32, crate::ui_kit::EDGE()); } }
-            egui::ComboBox::from_id_salt(id).width(w - 0.3 * r).height(22.0 * r).selected_text(RichText::new(text).size(0.95 * r).color(TEXT())).show_ui(ui, |ui| {
+            ui_kit::combo_box(id).width(w - 0.3 * r).height(22.0 * r).selected_text(RichText::new(text).size(0.95 * r).color(TEXT())).show_ui(ui, |ui| {
                 let s = ui_kit::combo_search(ui, id, options.len(), r);
                 let mut n = 0;
                 for (v, l) in options.iter().filter(|(_, l)| s.matches(l)) {
-                    let hit = ui.selectable_label(l == text, l).clicked() || (s.enter && n == 0);
+                    let hit = ui_kit::list_item(ui, l == text, l).clicked() || (s.enter && n == 0);
                     n += 1;
                     if hit { pick = Some(v.clone()); if s.enter { ui.close(); } }
                 }

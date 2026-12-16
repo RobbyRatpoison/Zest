@@ -138,12 +138,12 @@ impl EmulatorsDialog {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.custom_name).hint_text("Name").desired_width(10.0 * r));
                     ui_kit::style_dropdown(ui, r);
-                    egui::ComboBox::from_id_salt("emu_custom_system").selected_text(RichText::new(emu::platform_label(&self.custom_system)).size(0.9 * r)).height(18.0 * r).show_ui(ui, |ui| {
+                    ui_kit::combo_box("emu_custom_system").selected_text(RichText::new(emu::platform_label(&self.custom_system)).size(0.9 * r)).height(18.0 * r).show_ui(ui, |ui| {
                         let names = emu::platform_names();
                         let s = ui_kit::combo_search(ui, egui::Id::new("emu_custom_system"), names.len(), r);
                         let mut n = 0;
                         for (id, label) in names.iter().filter(|(_, l)| s.matches(l)) {
-                            let hit = ui.selectable_label(self.custom_system == *id, label).clicked() || (s.enter && n == 0);
+                            let hit = ui_kit::list_item(ui, self.custom_system == *id, label).clicked() || (s.enter && n == 0);
                             n += 1;
                             if hit { self.custom_system = id.clone(); if s.enter { ui.close(); } }
                         }

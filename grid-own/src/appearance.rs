@@ -201,12 +201,14 @@ impl Appearance {
                     let cur = if raw.is_empty() { now.effective(key).map(|c| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)).unwrap_or_default() } else { raw.clone() };
                     let applied = self.applied_val(key);
                     let mut new_hex: Option<String> = None;
-                    ui.horizontal(|ui| {
+                    // every row has the same cells, so the hex boxes and the resets stand in columns: swatch, name (takes what is left), hex, "auto", reset
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 2.6 * r), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let c = rgb(&cur).unwrap_or(egui::Color32::from_rgb(0x80, 0, 0x80));
                         let mut arr = [c.r(), c.g(), c.b()];
                         if ui.color_edit_button_srgb(&mut arr).changed() { new_hex = Some(format!("#{:02x}{:02x}{:02x}", arr[0], arr[1], arr[2])); }
-                        let label_w = (ui.available_width() - 9.5 * r).max(6.0 * r);
+                        let label_w = (ui.available_width() - 9.2 * r - 4.0 * ui.spacing().item_spacing.x).max(6.0 * r);
                         ui.allocate_ui_with_layout(egui::vec2(label_w, 2.6 * r), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_min_width(label_w);
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.add(egui::Label::new(egui::RichText::new(*label).size(0.88 * r).strong().color(ui_kit::TEXT())).truncate());
                             ui.add(egui::Label::new(egui::RichText::new(*desc).size(0.68 * r).color(ui_kit::MUTED())).truncate());
@@ -222,12 +224,14 @@ impl Appearance {
                             self.hex_buf.insert(key.to_string(), buf);
                         }
                         let dim = raw.eq_ignore_ascii_case(&applied);
-                        if raw.is_empty() { ui.label(egui::RichText::new("auto").size(0.62 * r).color(ui_kit::MUTED())); }
+                        let (auto, _) = ui.allocate_exact_size(egui::vec2(1.5 * r, r), egui::Sense::hover());
+                        if raw.is_empty() { ui.painter().text(auto.center(), egui::Align2::CENTER_CENTER, "auto", egui::FontId::proportional(0.62 * r), ui_kit::MUTED()); }
                         let reset = ui.add(egui::Label::new(egui::RichText::new("\u{21BA}").size(0.95 * r).color(if dim { ui_kit::MUTED().gamma_multiply(0.35) } else { ui_kit::TEXT() })).selectable(false).sense(egui::Sense::click()));
                         if reset.clicked() && !dim { new_hex = Some(applied.clone()); self.hex_buf.remove(*key); }
                     });
                     if let Some(h) = new_hex { self.set(key, h); changed = true; }
                 }
+                ui_kit::pad_lane(ui);
             }
             // ── right: preview, startup intro, save, theme file ──
             {
@@ -256,6 +260,7 @@ impl Appearance {
                     if ui_kit::button(ui, "IMPORT THEME", Kind::Plain, accent, r).clicked() { self.pick("import", None); }
                 });
                 if let Some((m, ok)) = &self.status { ui.label(egui::RichText::new(m).size(0.78 * r).color(if *ok { ui_kit::positive() } else { ui_kit::text_danger() })); }
+                ui_kit::pad_lane(ui);
             }
         });
         self.tab = tab;
