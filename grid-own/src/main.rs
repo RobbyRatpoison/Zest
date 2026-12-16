@@ -14,6 +14,7 @@ mod ui_kit;
 mod edit_dialog;
 mod filter_model;
 mod filter_dialog;
+mod library_clicks;
 mod bulk_dialog;
 mod pagywosg_dialog;
 mod pad_drawing;

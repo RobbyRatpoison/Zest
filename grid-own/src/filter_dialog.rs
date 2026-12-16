@@ -2,6 +2,7 @@
 //! Not in this version: the Advanced tab (nested groups, expressions, custom SQL), comparing one column with another, and the Saved Filter field.
 //! A filter that needs those is left untouched unless the user changes something.
 
+use crate::library_clicks::LibraryClicks;
 use crate::filter_model::{self as m, FromTree, Kind, Opts, Row};
 use crate::ui_kit::{self, MUTED, TEXT};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
@@ -32,6 +33,7 @@ pub struct FilterDialog {
     or: bool,
     rows: Vec<Row>,
     hidden: Vec<String>,
+    library_clicks: LibraryClicks,
     platforms: Vec<String>,
     saved: serde_json::Map<String, Value>,
     selected: String,
@@ -59,7 +61,7 @@ fn unique_index(col: &str) -> usize { match col { "tags" => 0, "groups" => 1, "g
 impl FilterDialog {
     pub fn new(tree: Option<&Value>, saved: Value, hidden: Vec<String>, platforms: Vec<String>, uniques: [Vec<String>; 4], search: &str) -> FilterDialog {
         let saved = saved.as_object().cloned().unwrap_or_default();
-        let mut d = FilterDialog { or: false, rows: Vec::new(), hidden, platforms, saved, selected: String::new(), loaded_name: None, loaded_tree: None, loaded_quick: None, unsupported: None, want_pag: false, show_sql: false, sub: None, uniques, salt: 0, adv_mode: false, adv: m::Group::default(), custom_sql: String::new(), sql_open: false, cleared: false };
+        let mut d = FilterDialog { or: false, rows: Vec::new(), hidden, library_clicks: LibraryClicks::default(), platforms, saved, selected: String::new(), loaded_name: None, loaded_tree: None, loaded_quick: None, unsupported: None, want_pag: false, show_sql: false, sub: None, uniques, salt: 0, adv_mode: false, adv: m::Group::default(), custom_sql: String::new(), sql_open: false, cleared: false };
         // the search box's words are a "Game Title contains" row here, as on the web page (a saved filter or nothing at all still gets one)
         let none = json!({"type": "group", "logic": "AND", "items": []});
         let Some(tree) = tree.or_else(|| (!search.trim().is_empty()).then_some(&none)) else { return d };
@@ -320,7 +322,7 @@ impl FilterDialog {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Libraries").size(0.82 * r).color(MUTED()));
                     let all_on = me.hidden.iter().all(|h| !me.platforms.contains(h));
-                    if ui_kit::nav_button_sized(ui, if all_on { "None" } else { "All" }, 2.0 * r, r * 0.78, None).clicked() { me.hidden = if all_on { me.platforms.clone() } else { Vec::new() }; }
+                    if ui_kit::nav_button_sized(ui, if all_on { "None" } else { "All" }, 2.0 * r, r * 0.78, None).clicked() { me.hidden = if all_on { me.platforms.clone() } else { Vec::new() }; me.library_clicks.forget(); }
                     for p in me.platforms.clone() {
                         let on = !me.hidden.contains(&p);
                         let label = crate::home::platform_label(&p);
@@ -332,7 +334,7 @@ impl FilterDialog {
                         if on { ui.painter().text(Pos2::new(rect.min.x + 1.1 * r, rect.center().y), Align2::CENTER_CENTER, "\u{2713}", FontId::proportional(0.9 * r), accent); }
                         ui.painter().galley(Pos2::new(rect.min.x + 2.0 * r, rect.center().y - g.size().y / 2.0), g, if on { Color32::WHITE } else { Color32::from_white_alpha(115) });
                         if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                        if resp.clicked() { if on { me.hidden.push(p.clone()); } else { me.hidden.retain(|h| *h != p); } }
+                        if resp.clicked() { me.hidden = me.library_clicks.press("", &me.platforms, &me.hidden, &p, std::time::Instant::now()); }
                     }
                 });
             },

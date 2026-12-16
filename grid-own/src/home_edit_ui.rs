@@ -43,7 +43,7 @@ enum PadDrag { Height { id: String, vh: f32 }, Cols { a: String, b: String, shar
 
 pub struct HomeEditor {
     /// What the shelf settings offer: filters (key, label) and the platforms in the library (key, label).
-    filters: Vec<(String, String)>, platforms: Vec<(String, String)>,
+    filters: Vec<(String, String)>, platforms: Vec<(String, String)>, library_clicks: crate::library_clicks::LibraryClicks,
     work: Vec<Value>, sel: Option<String>, drag: Option<Drag>, split: Option<SplitPick>, delete_ask: Option<String>, reset_ask: bool,
     /// The shelf priority panel while it is open: shelf ids in priority order (top claims a duplicate game first) and whether each takes part in de-duplication.
     prio: Option<Vec<(String, bool)>>, /// The shelf under the pointer in the priority list: its box is lit on the map.
@@ -63,7 +63,7 @@ enum Edit {
     /// Games (None) or a widget (Some(clock | completion_pie | achievement_pie)) on a shelf.
     Kind(String, Option<&'static str>),
     OpenPrio, ApplyPrio(Vec<(String, bool)>),
-    Hide(String), Show(String), Fill(String, bool), Set(String, &'static str, Value), Filter(String, String), Platform(String, String, bool), Delete(String), Unsplit(String), OpenSplit(String), OpenMove(String), NewRow { id: String, before: Option<String> }, Select(String), Add,
+    Hide(String), Show(String), Fill(String, bool), Set(String, &'static str, Value), Filter(String, String), Platform(String, String), Delete(String), Unsplit(String), OpenSplit(String), OpenMove(String), NewRow { id: String, before: Option<String> }, Select(String), Add,
     Reorder(String, String), MoveRow(String, String), DropSplit { dragged: String, target: String, before: Option<String> },
 }
 
@@ -107,7 +107,7 @@ impl HomeEditor {
     pub fn new(shelves: Vec<Value>, window: (i32, i32), pies: (Vec<(f32, u32)>, Vec<(f32, u32)>), filters: Vec<(String, String)>, platforms: Vec<(String, String)>) -> HomeEditor {
         let mut shelves = shelves;
         he::normalize_all(&mut shelves);   // a row whose shelves disagree about fill or height (an earlier join could leave that) is made to agree with its first shelf, which is what the page reads
-        HomeEditor { filters, platforms, work: shelves, sel: std::env::var("ZEST_EDIT_SELECT").ok(), drag: None, split: None, delete_ask: None, reset_ask: false, prio: None, prio_hover: None, pad_drag: None, hl: None, hl_foc: None, pad_wins: false, window: (window.0.max(400), window.1.max(300)), pies }
+        HomeEditor { filters, platforms, library_clicks: Default::default(), work: shelves, sel: std::env::var("ZEST_EDIT_SELECT").ok(), drag: None, split: None, delete_ask: None, reset_ask: false, prio: None, prio_hover: None, pad_drag: None, hl: None, hl_foc: None, pad_wins: false, window: (window.0.max(400), window.1.max(300)), pies }
     }
     /// The pad is resizing a bar: the page hands every direction and A/B here instead of moving focus.
     pub fn pad_dragging(&self) -> bool { self.pad_drag.is_some() }
@@ -180,10 +180,10 @@ impl HomeEditor {
                     }
                 },
                 Edit::Filter(id, k) => if let Some(i) = self.idx(&id) { self.work[i]["filter_key"] = json!(k); self.work[i]["preset"] = json!(k); self.work[i]["custom_sql"] = Value::Null; },
-                Edit::Platform(id, p, shown) => if let Some(i) = self.idx(&id) {
-                    let mut hid: Vec<String> = self.work[i].get("hidden_platforms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                    hid.retain(|x| *x != p); if !shown { hid.push(p); }
-                    self.work[i]["hidden_platforms"] = json!(hid);
+                Edit::Platform(id, p) => if let Some(i) = self.idx(&id) {
+                    let hid: Vec<String> = self.work[i].get("hidden_platforms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    let all: Vec<String> = self.platforms.iter().map(|(k, _)| k.clone()).collect();
+                    self.work[i]["hidden_platforms"] = json!(self.library_clicks.press(&id, &all, &hid, &p, std::time::Instant::now()));
                 },
                 Edit::Fill(id, on) => for k in he::row_of(&self.work, &id) {
                     // a row that fills keeps only a small minimum (10 vh) so it can give way; the height it had is kept and comes back when Fill is turned off
@@ -509,7 +509,7 @@ impl HomeEditor {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(ui_kit::muted("Platforms", 0.8 * r));
                         let hidden: Vec<String> = sh.get("hidden_platforms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                        for (k, l) in &self.platforms { let shown = !hidden.contains(k); if ui_kit::pill(ui, l, shown, accent, 0.7 * r).clicked() { edits.push(Edit::Platform(sid.clone(), k.clone(), !shown)); } }
+                        for (k, l) in &self.platforms { let shown = !hidden.contains(k); if ui_kit::pill(ui, l, shown, accent, 0.7 * r).clicked() { edits.push(Edit::Platform(sid.clone(), k.clone())); } }
                         ui.add_space(0.6 * r);
                         let dedup = sh.get("dedup").map_or(true, |v| v.as_bool().unwrap_or(true));
                         if ui.checkbox(&mut { dedup }, egui::RichText::new("Skip games claimed by higher-priority shelves").color(ui_kit::TEXT()).size(0.85 * r)).on_hover_text("Takes part in shelf priority: a game that also qualifies for a higher-priority shelf is left off this one. Untick to show every game this shelf qualifies for. Change the order with SHELF PRIORITY...").clicked() { edits.push(Edit::Set(sid.clone(), "dedup", json!(!dedup))); }
