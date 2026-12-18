@@ -22,7 +22,7 @@ pub struct Shelf { pub id: String, pub label: String, pub shuffle: bool, pub wid
     pub show_title: bool, /// Clock widget only: 24 hour time (the default), seconds shown (off), date shown (on).
     pub clock: ClockFmt, pub games: Vec<(i64, String)> }
 pub enum Row { Single(usize), Split { shelves: Vec<usize>, row_height: f32 } }
-pub struct HomeData { pub shelves: Vec<Shelf>, pub rows: Vec<Row>, pub completion: BTreeMap<String, i64>, pub achievements: BTreeMap<String, i64>, conn: rusqlite::Connection, state: Value, info: HashMap<i64, GameInfo>, pub account_id: Option<String>, db: PathBuf, root: PathBuf, pub outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub pick_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub home_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, /** goes up each time the outline tables are made again (a cache of drawn cards compares it) */ pub outlines_gen: u64, pub badges: Arc<HashMap<i64, BadgeData>>, pub badge_cfg: Option<Arc<BadgeCfg>>, pub badge_cfg_home: Option<Arc<BadgeCfg>>, pub badge_cfg_pick: Option<Arc<BadgeCfg>>, pag_cache: std::sync::Mutex<Option<Option<Arc<pd_filter::pagywosg_filter::Spec>>>>, pag_live: std::sync::Mutex<Option<Arc<pd_filter::pagywosg_filter::Spec>>> }
+pub struct HomeData { pub shelves: Vec<Shelf>, pub rows: Vec<Row>, pub completion: BTreeMap<String, i64>, pub achievements: BTreeMap<String, i64>, conn: rusqlite::Connection, state: Value, info: HashMap<i64, GameInfo>, pub account_id: Option<String>, db: PathBuf, root: PathBuf, pub outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub pick_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub home_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, /** goes up each time the outline tables are made again (a cache of drawn cards compares it) */ pub outlines_gen: u64, pub badges: Arc<HashMap<i64, BadgeData>>, /** every game's store, whatever the badges show (the list view's stand-in icons) */ pub platforms: Arc<HashMap<i64, String>>, pub badge_cfg: Option<Arc<BadgeCfg>>, pub badge_cfg_home: Option<Arc<BadgeCfg>>, pub badge_cfg_pick: Option<Arc<BadgeCfg>>, pag_cache: std::sync::Mutex<Option<Option<Arc<pd_filter::pagywosg_filter::Spec>>>>, pag_live: std::sync::Mutex<Option<Arc<pd_filter::pagywosg_filter::Spec>>> }
 
 fn json_truthy(v: &Value) -> bool {
     match v { Value::Null => false, Value::Bool(b) => *b, Value::Number(n) => n.as_f64().map_or(true, |f| f != 0.0), Value::String(s) => !s.is_empty(), Value::Array(a) => !a.is_empty(), Value::Object(o) => !o.is_empty() }
@@ -400,6 +400,11 @@ impl HomeData {
         self.badge_cfg = self.badge_cfg_for("library");
         self.badge_cfg_home = self.badge_cfg_for("home");
         self.badge_cfg_pick = self.badge_cfg_for("pick6");
+        let mut plats = HashMap::new();
+        if let Ok(mut st) = self.conn.prepare("SELECT appid, platform FROM games") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "steam".into())))) { plats.extend(rows.flatten()); }
+        }
+        self.platforms = Arc::new(plats);
         if self.badge_cfg.is_none() && self.badge_cfg_home.is_none() && self.badge_cfg_pick.is_none() { return; }
         let num = |r: &rusqlite::Row, i: usize| -> f64 { match r.get_ref(i) { Ok(rusqlite::types::ValueRef::Integer(n)) => n as f64, Ok(rusqlite::types::ValueRef::Real(f)) => f, Ok(rusqlite::types::ValueRef::Text(t)) => std::str::from_utf8(t).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0), _ => 0.0 } };
         let opt = |r: &rusqlite::Row, i: usize| -> Option<f64> { match r.get_ref(i) { Ok(rusqlite::types::ValueRef::Null) | Err(_) => None, _ => Some(num(r, i)) } };
@@ -957,7 +962,7 @@ pub fn load(root: &Path) -> Result<HomeData, String> {
         HomeRow::Split { shelves: ids, row_height } => Row::Split { shelves: ids.iter().map(|i| index[i]).collect(), row_height: row_height.unwrap_or(30) as f32 },
     }).collect();
     let (completion, achievements) = widget_counts(&conn);
-    let mut d = HomeData { shelves, rows, completion, achievements, conn, state, info, account_id, db: db.clone(), root: root.to_path_buf(), outlines: Arc::new(HashMap::new()), pick_outlines: Arc::new(HashMap::new()), home_outlines: Arc::new(HashMap::new()), outlines_gen: 0, badges: Arc::new(HashMap::new()), badge_cfg: None, badge_cfg_home: None, badge_cfg_pick: None, pag_cache: Default::default(), pag_live: Default::default() };
+    let mut d = HomeData { shelves, rows, completion, achievements, conn, state, info, account_id, db: db.clone(), root: root.to_path_buf(), outlines: Arc::new(HashMap::new()), pick_outlines: Arc::new(HashMap::new()), home_outlines: Arc::new(HashMap::new()), outlines_gen: 0, badges: Arc::new(HashMap::new()), platforms: Arc::new(HashMap::new()), badge_cfg: None, badge_cfg_home: None, badge_cfg_pick: None, pag_cache: Default::default(), pag_live: Default::default() };
     d.compute_outlines();
     d.compute_badges();
     let linked = d.dup_examine_new();
