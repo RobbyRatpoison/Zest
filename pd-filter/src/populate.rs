@@ -16,8 +16,8 @@ pub struct Candidate { pub appid: i64, pub name: String, pub playtime_forever: i
 pub struct NewGame { /// The date Steam's licenses list gave, when it had one (else the insert's `now`, until the Help page gives the real one).
     pub date_added: Option<i64>, pub appid: i64, pub name: String, pub playtime_forever: i64, pub last_played: Option<i64>, pub icon_hash: String, pub status: &'static str, pub installed: bool }
 
-/// Phase 1b: the list walked from its end (so the newest purchase is added first), minus what the library already has, what was removed on purpose and what `appinfo.vdf` says is
-/// not a game (an app Steam does not describe is taken as a game).
+/// Phase 1b: the list walked from its end (so the newest purchase is added first), minus what the library already has, what was removed on purpose and what Steam's app info says is
+/// not a game (`kind`: an app with no type there is taken as a game; `run` first asks the store about those, `screen_untyped`).
 pub fn new_games(cands: &[Candidate], existing: &HashSet<i64>, blacklisted: &HashSet<i64>, kind: &dyn Fn(i64) -> Option<String>, installed: &HashSet<i64>) -> Vec<NewGame> {
     cands.iter().rev().filter(|c| !existing.contains(&c.appid) && !blacklisted.contains(&c.appid) && kind(c.appid).map_or(true, |k| k.eq_ignore_ascii_case("game")))
         .map(|c| { let pt = c.playtime_forever.max(0); NewGame { date_added: None, appid: c.appid, name: c.name.clone(), playtime_forever: pt, last_played: c.last_played, icon_hash: c.icon_hash.clone(),
@@ -58,6 +58,30 @@ pub fn store_extras(cookie: &str, cands: &[Candidate], appinfo: &HashMap<i64, sl
     if !settled.is_empty() { crate::steamowned::save_checked(checked_file, &settled, now); }
     crate::net::log(&format!("owned apps: the store lists {} apps; {} more games than the Web API ({} apps had no type, {} looked up now)", owned.len(), extra.len(), unknown.len(), to_ask.len()));
     extra
+}
+
+/// Owned apps found not to be games by `screen_untyped` (next to the library, `{appid: unix time}`, kept `steamowned::CHECKED_DAYS` days).
+pub const NONGAMES_FILE: &str = "steam_nongames.json";
+
+/// Owned apps Steam's app info cache gives no type for are not taken as games on trust: when Steam changed that cache in December 2026 nothing had a type, and
+/// benchmarks, game makers and demos came in. A few are each asked of the store (`steamowned::resolve_unknown`); returns the ones to hold back: not a game, or no
+/// answer yet (asked again at the next sync). Many (more than `MAX_UNKNOWN_LOOKUPS`) means a machine without a Steam client: those are taken as games, as before.
+pub fn screen_untyped(ids: &[i64], http: &dyn crate::net::Http, nongames_file: &Path, now: i64) -> HashSet<i64> {
+    if ids.is_empty() { return HashSet::new(); }
+    let known: HashSet<i64> = crate::steamowned::load_checked(nongames_file, now);
+    let ask: Vec<i64> = ids.iter().filter(|id| !known.contains(id)).copied().collect();
+    let mut held: HashSet<i64> = ids.iter().filter(|id| known.contains(id)).copied().collect();
+    if ask.len() > crate::steamowned::MAX_UNKNOWN_LOOKUPS {
+        crate::net::log(&format!("populate: {} owned apps have no type in Steam's app info; too many to ask the store, taken as games", ask.len()));
+        return held;
+    }
+    let (kept, settled) = crate::steamowned::resolve_unknown(http, &ask);
+    let games: HashSet<i64> = kept.iter().map(|c| c.appid).collect();
+    let not_games: Vec<i64> = settled.into_iter().filter(|id| !games.contains(id)).collect();
+    if !not_games.is_empty() { crate::steamowned::save_checked(nongames_file, &not_games, now); }
+    held.extend(ask.iter().filter(|id| !games.contains(id)));
+    crate::net::log(&format!("populate: {} owned apps had no type in Steam's app info; the store called {} of {} asked games, {} held back", ids.len(), games.len(), ask.len(), held.len()));
+    held
 }
 
 /// New games wait with `date_added = 0` ("no date": sorts last, groups under no year) until the store's licenses list gives the real one, so none shows at the front of a recently-added
@@ -115,7 +139,9 @@ pub fn run(db: &Path, steam: &Steam, steam_root: Option<&Path>, steam_id: &str, 
     let ids = |sql: &str| -> HashSet<i64> { conn.prepare(sql).ok().map(|mut s| s.query_map([], |r| r.get::<_, i64>(0)).map(|r| r.flatten().collect()).unwrap_or_default()).unwrap_or_default() };
     let (existing, black) = (ids("SELECT appid FROM games"), ids("SELECT appid FROM blacklist"));
     let installed: HashSet<i64> = steam_root.map(|r| sl::installed_appids(&sl::manifests(r)).into_iter().collect()).unwrap_or_default();
-    let kind = |id: i64| appinfo.get(&id).map(|a| a.kind.clone());
+    let untyped: Vec<i64> = cands.iter().map(|c| c.appid).filter(|id| !existing.contains(id) && !black.contains(id) && appinfo.get(id).map_or(true, |a| a.kind.is_empty())).collect();
+    let held = screen_untyped(&untyped, &http, &db.with_file_name(NONGAMES_FILE), now);
+    let kind = |id: i64| if held.contains(&id) { Some("not a game".to_string()) } else { appinfo.get(&id).map(|a| a.kind.clone()) };
     let mut fresh = new_games(&cands, &existing, &black, &kind, &installed);
     if cookie.is_some() { for g in fresh.iter_mut() { g.date_added = Some(0); } }
     insert_placeholders(&mut conn, &fresh, now).map_err(|e| e.to_string())?;
@@ -163,6 +189,24 @@ mod tests {
         assert_eq!(out.iter().map(|g| g.appid).collect::<Vec<_>>(), vec![6, 5, 1], "reversed, an app with no appinfo entry counts as a game");
         let g5 = &out[1]; assert_eq!((g5.status, g5.installed, g5.playtime_forever), ("Unfinished", true, 120));
         assert_eq!((out[0].status, out[0].installed), ("Never Played", false));
+    }
+    #[test] fn untyped_apps_are_asked_of_the_store_and_only_games_come_in() {
+        struct Store; impl crate::net::Http for Store { fn get(&self, u: &str, _h: &[(&str, &str)], _t: std::time::Duration) -> Result<crate::net::Response, crate::net::NetError> {
+            let id: i64 = u.split("appids=").nth(1).unwrap().split('&').next().unwrap().parse().unwrap();
+            let (kind, name) = match id { 1 => ("game", "A Game"), 2 => ("demo", "A Demo"), _ => return Ok(crate::net::Response { status: 500, retry_after: None, body: String::new() }) };
+            Ok(crate::net::Response { status: 200, retry_after: None, body: format!(r#"{{"{id}":{{"success":true,"data":{{"type":"{kind}","name":"{name}","steam_appid":{id}}}}}}}"#) }) } }
+        let dir = std::env::temp_dir().join(format!("zest_untyped_{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(NONGAMES_FILE);
+        // 1 a game, 2 a demo (remembered), 3 no answer (held back, not remembered)
+        assert_eq!(screen_untyped(&[1, 2, 3], &Store, &f, 1000), [2, 3].into_iter().collect());
+        assert_eq!(crate::steamowned::load_checked(&f, 1000), [2].into_iter().collect());
+        // the demo is not asked again
+        struct Never; impl crate::net::Http for Never { fn get(&self, _u: &str, _h: &[(&str, &str)], _t: std::time::Duration) -> Result<crate::net::Response, crate::net::NetError> { panic!("asked") } }
+        assert_eq!(screen_untyped(&[2], &Never, &f, 2000), [2].into_iter().collect());
+        // too many to ask (no Steam client): taken as games, as before
+        let many: Vec<i64> = (100..100 + crate::steamowned::MAX_UNKNOWN_LOOKUPS as i64 + 1).collect();
+        assert!(screen_untyped(&many, &Never, &f, 2000).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test] fn pending_games_get_their_license_date_or_today_and_the_unmatched_are_reported() {
         struct Site; impl crate::net::Http for Site { fn get(&self, _u: &str, _h: &[(&str, &str)], _t: std::time::Duration) -> Result<crate::net::Response, crate::net::NetError> {

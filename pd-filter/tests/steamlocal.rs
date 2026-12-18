@@ -60,6 +60,66 @@ fn appinfo_bad_files_give_nothing_and_a_corrupt_record_does_not_break_the_rest()
     assert!(r.contains_key(&440) && !r.contains_key(&666));
 }
 
+/// A file of the sharded cache (`appinfo/appinfo_XX.vdf`) as Steam writes it since December 2026: header, 80-byte index entries, key table, data.
+fn shard(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let (mut index, mut data) = (Vec::new(), Vec::new());
+    for (appid, vdf) in records {
+        let rec = [vec![7u8; 20], vdf.clone()].concat();
+        let mut e = Vec::new();
+        for v in [*appid, data.len() as u32, rec.len() as u32, 0x40] { e.extend(v.to_le_bytes()); }
+        e.resize(80, 0); index.extend(e); data.extend(rec);
+    }
+    let keys: Vec<u8> = KEYS.iter().flat_map(|k| k.bytes().chain([0])).collect();
+    let mut out = Vec::new();
+    for v in [0x0756_442Au32, 1, 0, 256, records.len() as u32, index.len() as u32, KEYS.len() as u32, keys.len() as u32, data.len() as u32] { out.extend(v.to_le_bytes()); }
+    out.extend([9u8; 8]);
+    [out, index, keys, data].concat()
+}
+
+#[test]
+fn appinfo_shards_of_the_newer_client() {
+    let s = shard(&[(464170, vdf_bytes("VRMark", "Tool", None)), (440, vdf_bytes("Half-Life", "game", Some(1191988800)))]);
+    let r = parse_appinfo_shard(&s);
+    assert_eq!((r[&464170].name.as_str(), r[&464170].kind.as_str()), ("VRMark", "Tool"));
+    assert_eq!((r[&440].kind.as_str(), r[&440].steam_release_date), ("game", Some(1191988800)));
+    // the old parser does not take a shard, nor the new one the old file
+    assert!(parse_appinfo(&s).is_empty());
+    assert!(parse_appinfo_shard(&file(&[record(440, &vdf_bytes("Half-Life", "game", None))])).is_empty());
+    // sizes that do not add up, a truncated file, a damaged record
+    assert!(parse_appinfo_shard(&s[..s.len() - 1]).is_empty());
+    assert!(parse_appinfo_shard(&s[..20]).is_empty());
+    let r = parse_appinfo_shard(&shard(&[(666, vec![0xff; 30]), (440, vdf_bytes("Half-Life", "game", None))]));
+    assert!(r.contains_key(&440) && !r.contains_key(&666));
+}
+
+#[test]
+fn appinfo_is_read_from_the_folder_and_the_old_file() {
+    let root = tmp("appinfo-shards");
+    std::fs::create_dir_all(root.join("appcache/appinfo")).unwrap();
+    // only the folder (as after the December 2026 client update)
+    std::fs::write(root.join("appcache/appinfo/appinfo_00.vdf"), shard(&[(464170, vdf_bytes("VRMark", "Tool", None))])).unwrap();
+    std::fs::write(root.join("appcache/appinfo/appinfo_f4.vdf"), shard(&[(440, vdf_bytes("Half-Life", "game", None))])).unwrap();
+    std::fs::write(root.join("appcache/appinfo/readme.txt"), b"not a shard").unwrap();
+    let r = read_appinfo(&root);
+    assert_eq!(r.len(), 2); assert_eq!(r[&464170].kind, "Tool");
+    // an old file left beside the folder: the folder wins where both know an app
+    std::fs::write(root.join("appcache/appinfo.vdf"), file(&[record(440, &vdf_bytes("Old Name", "game", None)), record(10, &vdf_bytes("Counter-Strike", "game", None))])).unwrap();
+    let r = read_appinfo(&root);
+    assert_eq!((r.len(), r[&440].name.as_str(), r[&10].name.as_str()), (3, "Half-Life", "Counter-Strike"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The real app info cache under `ZEST_STEAM_ROOT`: prints what it read. `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn real_appinfo_shards() {
+    let Ok(root) = std::env::var("ZEST_STEAM_ROOT") else { return };
+    let r = read_appinfo(std::path::Path::new(&root));
+    let typed = r.values().filter(|a| !a.kind.is_empty()).count();
+    println!("{} apps, {typed} typed; 464170 = {:?}", r.len(), r.get(&464170));
+    assert!(r.len() > 100);
+}
+
 #[test]
 fn appinfo_reads_past_value_types_it_does_not_keep() {
     // a float, a wide string and a 64-bit number before `name` must not stop the block (the Python gave up at the first unknown type)

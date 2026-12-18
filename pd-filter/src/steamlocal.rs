@@ -1,5 +1,5 @@
 //! Steam's local files (a port of the Steam parts of `utils.py`): finding Steam, accounts, `localconfig.vdf` playtime, collections, `appmanifest_*.acf`
-//! (installed games and names), the binary `appinfo.vdf` cache, the install sync and recording a launch. Decisions in NATIVE_UI_PLAN.md section 14:
+//! (installed games and names), the binary app info cache (`appinfo.vdf`, or the `appinfo/` folder of newer clients), the install sync and recording a launch. Decisions in NATIVE_UI_PLAN.md section 14:
 //! a game is installed when its manifest says it is fully installed (`StateFlags` bit 4), tools are kept out where games are *added* (appinfo type), not
 //! at the installed check, and a launch is recorded only for an installed game.
 use rusqlite::{params, Connection, Result};
@@ -295,21 +295,64 @@ fn skip_dict(d: &[u8], o: &mut usize, keys: usize) -> Option<()> {
     }
 }
 
-/// `parse_appinfo` on the file's bytes: `{appid: AppInfo}`. Reads only `appinfo/common` of each record (everything else is skipped without being kept).
-/// Empty on a wrong magic or a file too short to hold the header; a damaged record is skipped, the others are kept.
+/// The key ids `appinfo/common` is read by, from a file's key table (a key id is an index into it).
+struct AppKeys { count: usize, appinfo: usize, common: usize, name: Option<usize>, kind: Option<usize>, srd: Option<usize>, ord: Option<usize> }
+impl AppKeys {
+    fn new(keys: &[&[u8]]) -> Option<AppKeys> {
+        let id = |name: &str| keys.iter().position(|k| *k == name.as_bytes());
+        Some(AppKeys { count: keys.len(), appinfo: id("appinfo")?, common: id("common")?, name: id("name"), kind: id("type"), srd: id("steam_release_date"), ord: id("original_release_date") })
+    }
+    /// The bytes that open a record's VDF: a dict (0x00) named `appinfo`.
+    fn opener(&self) -> [u8; 5] { let mut o = [0u8; 5]; o[1..].copy_from_slice(&(self.appinfo as u32).to_le_bytes()); o }
+}
+
+/// `appinfo/common` of one record, its VDF starting at `o` (just past the `appinfo` opener). None when it holds neither a name nor a type.
+fn read_common(d: &[u8], mut o: usize, k: &AppKeys) -> Option<AppInfo> {
+    let mut info = AppInfo::default();
+    // appinfo's entries: walk until the `common` dict, skipping the rest (a damaged record keeps what was read before the damage)
+    let _ = (|| -> Option<()> {
+        loop {
+            let t = *d.get(o)?; o += 1;
+            if t == 0x08 { return Some(()); }
+            let kid = rd_u32(d, o)? as usize; o += 4;
+            if kid >= k.count { return None; }
+            if t == 0x00 && kid == k.common {
+                loop {
+                    let t2 = *d.get(o)?; o += 1;
+                    if t2 == 0x08 { return Some(()); }
+                    let k2 = rd_u32(d, o)? as usize; o += 4;
+                    if k2 >= k.count { return None; }
+                    if t2 == 0x00 { skip_dict(d, &mut o, k.count)?; continue; }
+                    match read_scalar(d, &mut o, t2)? {
+                        Bin::Str(s) if Some(k2) == k.name => info.name = s,
+                        Bin::Str(s) if Some(k2) == k.kind => info.kind = s,
+                        Bin::Int(v) if Some(k2) == k.srd => info.steam_release_date = Some(v),
+                        Bin::Int(v) if Some(k2) == k.ord => info.original_release_date = Some(v),
+                        Bin::Str(s) if Some(k2) == k.srd => info.steam_release_date = s.trim().parse().ok(),
+                        Bin::Str(s) if Some(k2) == k.ord => info.original_release_date = s.trim().parse().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            if t == 0x00 { skip_dict(d, &mut o, k.count)?; } else { read_scalar(d, &mut o, t)?; }
+        }
+    })();
+    (!info.name.is_empty() || !info.kind.is_empty()).then_some(info)
+}
+
+/// `parse_appinfo` on the bytes of the single-file cache (`appcache/appinfo.vdf`, Steam clients before December 2026): `{appid: AppInfo}`. Reads only `appinfo/common`
+/// of each record (everything else is skipped without being kept). Empty on a wrong magic or a file too short to hold the header; a damaged record is skipped, the others are kept.
 pub fn parse_appinfo(d: &[u8]) -> HashMap<i64, AppInfo> {
     let mut result = HashMap::new();
     if d.len() < 16 || rd_u32(d, 0) != Some(APPINFO_MAGIC) { return result; }
     let kt = rd_u32(d, 8).unwrap_or(u32::MAX) as usize;
     if kt >= d.len() { return result; }
-    // the key table: strings after a 4-byte marker; a key id is an index into it
+    // the key table: strings after a 4-byte marker
     let mut keys: Vec<&[u8]> = Vec::new();
     let mut p = kt + 4;
     while p < d.len() { let Some(e) = d[p..].iter().position(|b| *b == 0) else { break }; keys.push(&d[p..p + e]); p += e + 1; }
-    let key_id = |name: &str| keys.iter().position(|k| *k == name.as_bytes());
-    let (Some(k_appinfo), Some(k_common)) = (key_id("appinfo"), key_id("common")) else { return result };
-    let (k_name, k_type, k_srd, k_ord) = (key_id("name"), key_id("type"), key_id("steam_release_date"), key_id("original_release_date"));
-    let mut opener = vec![0u8]; opener.extend((k_appinfo as u32).to_le_bytes());
+    let Some(k) = AppKeys::new(&keys) else { return result };
+    let opener = k.opener();
     let mut rec = 16;
     while rec + 8 <= kt {
         let (appid, size) = (rd_u32(d, rec).unwrap(), rd_u32(d, rec + 4).unwrap() as usize);
@@ -319,49 +362,58 @@ pub fn parse_appinfo(d: &[u8]) -> HashMap<i64, AppInfo> {
         // the VDF follows the fixed 60-byte metadata; if the opener is not there, look for it as the Python did
         let start = if rec + 8 + 60 < next && d.get(rec + 8 + 60..).map_or(false, |t| t.starts_with(&opener)) { Some(rec + 8 + 60) }
             else { (rec + 48..(rec + 128).min(next)).find(|i| d.get(*i..).map_or(false, |t| t.starts_with(&opener))) };
-        if let Some(mut o) = start {
-            o += 5;   // the appinfo dict's opener: type + key id
-            let mut info = AppInfo::default();
-            let mut found = false;
-            // appinfo's entries: walk until the `common` dict, skipping the rest
-            let ok = (|| -> Option<()> {
-                loop {
-                    let t = *d.get(o)?; o += 1;
-                    if t == 0x08 { return Some(()); }
-                    let kid = rd_u32(d, o)? as usize; o += 4;
-                    if kid >= keys.len() { return None; }
-                    if t == 0x00 && kid == k_common {
-                        loop {
-                            let t2 = *d.get(o)?; o += 1;
-                            if t2 == 0x08 { break; }
-                            let k2 = rd_u32(d, o)? as usize; o += 4;
-                            if k2 >= keys.len() { return None; }
-                            if t2 == 0x00 { skip_dict(d, &mut o, keys.len())?; continue; }
-                            match read_scalar(d, &mut o, t2)? {
-                                Bin::Str(s) if Some(k2) == k_name => { info.name = s; found = true; }
-                                Bin::Str(s) if Some(k2) == k_type => { info.kind = s; found = true; }
-                                Bin::Int(v) if Some(k2) == k_srd => info.steam_release_date = Some(v),
-                                Bin::Int(v) if Some(k2) == k_ord => info.original_release_date = Some(v),
-                                Bin::Str(s) if Some(k2) == k_srd => info.steam_release_date = s.trim().parse().ok(),
-                                Bin::Str(s) if Some(k2) == k_ord => info.original_release_date = s.trim().parse().ok(),
-                                _ => {}
-                            }
-                        }
-                        return Some(());
-                    }
-                    if t == 0x00 { skip_dict(d, &mut o, keys.len())?; } else { read_scalar(d, &mut o, t)?; }
-                }
-            })();
-            let _ = (ok, found);
-            if !info.name.is_empty() || !info.kind.is_empty() { result.insert(appid as i64, info); }
-        }
+        if let Some(info) = start.and_then(|o| read_common(&d[..next], o + opener.len(), &k)) { result.insert(appid as i64, info); }
         rec = next;
     }
     result
 }
 
-/// Read and parse `appcache/appinfo.vdf` under a Steam root (the file is read once and dropped).
-pub fn read_appinfo(root: &Path) -> HashMap<i64, AppInfo> { std::fs::read(root.join("appcache/appinfo.vdf")).map(|d| parse_appinfo(&d)).unwrap_or_default() }
+const APPINFO_SHARD_MAGIC: u32 = 0x0756_442A;
+/// Header of a shard: magic, universe, 0, shard count, record count, index bytes, key count, key table bytes, data bytes, then 8 bytes not used here.
+const SHARD_HEADER: usize = 44;
+
+/// One file of the sharded cache (`appcache/appinfo/appinfo_XX.vdf`, Steam clients from December 2026; 256 of them). After the header come an index of
+/// 80-byte entries (appid, offset into the data, size, ...), the key table (`key count` strings) and the data; a record is a 20-byte hash then the same
+/// binary VDF as the single file. Empty on a wrong magic or sizes that do not add up; a damaged record is skipped.
+pub fn parse_appinfo_shard(d: &[u8]) -> HashMap<i64, AppInfo> {
+    let mut result = HashMap::new();
+    if d.len() < SHARD_HEADER || rd_u32(d, 0) != Some(APPINFO_SHARD_MAGIC) { return result; }
+    let h = |i: usize| rd_u32(d, i * 4).unwrap_or(0) as usize;
+    let (count, index_len, key_count, keys_len, data_len) = (h(4), h(5), h(6), h(7), h(8));
+    if count == 0 || index_len < count * 12 { return result; }
+    let Some(keys_at) = SHARD_HEADER.checked_add(index_len) else { return result };
+    let Some(data_at) = keys_at.checked_add(keys_len) else { return result };
+    if data_at.checked_add(data_len) != Some(d.len()) { return result; }
+    let keys: Vec<&[u8]> = d[keys_at..data_at].split(|b| *b == 0).take(key_count).collect();
+    let Some(k) = AppKeys::new(&keys) else { return result };
+    let (opener, entry) = (k.opener(), index_len / count);
+    for i in 0..count {
+        let e = SHARD_HEADER + i * entry;
+        let (Some(appid), Some(off), Some(size)) = (rd_u32(d, e), rd_u32(d, e + 4), rd_u32(d, e + 8)) else { break };
+        let (start, end) = (data_at + off as usize, data_at + off as usize + size as usize);
+        if end > d.len() { continue; }
+        let rec = &d[start..end];
+        // the VDF follows the 20-byte hash; looked for a little further in case that grows
+        let Some(o) = (0..rec.len().min(64)).find(|j| rec[*j..].starts_with(&opener)) else { continue };
+        if let Some(info) = read_common(rec, o + opener.len(), &k) { result.insert(appid as i64, info); }
+    }
+    result
+}
+
+/// Read and parse Steam's app info cache under a Steam root: the single `appcache/appinfo.vdf`, and the sharded `appcache/appinfo/` folder that replaced it
+/// (where both are there, the folder wins). Each file is read once and dropped. Empty when neither can be read.
+pub fn read_appinfo(root: &Path) -> HashMap<i64, AppInfo> {
+    let mut all = std::fs::read(root.join("appcache/appinfo.vdf")).map(|d| parse_appinfo(&d)).unwrap_or_default();
+    if let Ok(dir) = std::fs::read_dir(root.join("appcache/appinfo")) {
+        for f in dir.flatten() {
+            let name = f.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with("appinfo_") && name.ends_with(".vdf")) { continue; }
+            if let Ok(d) = std::fs::read(f.path()) { all.extend(parse_appinfo_shard(&d)); }
+        }
+    }
+    all
+}
 
 // ---------------------------------------------------------------- database
 
