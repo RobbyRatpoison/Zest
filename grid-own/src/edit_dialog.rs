@@ -43,7 +43,7 @@ pub struct EditDialog {
     pub db: Option<std::path::PathBuf>,
     pub root: std::path::PathBuf,   // the data folder, for the horizontal and icon pictures
     art_kind: usize,
-    art_tex: [Option<egui::TextureHandle>; 3],
+    art_tex: [Option<egui::TextureHandle>; 4],
     art_url: String,
     art_url_open: bool,
     hide_desc: bool,   // the list view's pane shows the description above the form
@@ -64,7 +64,7 @@ fn numeric(s: &mut String, decimals: bool) {
 impl EditDialog {
     pub fn new(appid: i64, info: EditInfo, start_on_info: bool) -> EditDialog {
         let hrs = info.fields.playtime_mins.parse::<f64>().map(|m| format!("{:.1}", m / 60.0)).unwrap_or_default();
-        EditDialog { staged: Vec::new(), hltb_act: None, exe_rx: None, appid, old: info.fields.clone(), f: info.fields.clone(), info, tab: if start_on_info { Tab::Info } else { Tab::Stats }, hrs, pill_in: Default::default(), texture: None, root: Default::default(), art_kind: 0, art_tex: [None, None, None], art_url: String::new(), art_url_open: false, status: None, dup: Default::default(), dup_query: String::new(), dup_results: Vec::new(), dup_query_done: String::new(), account_id: None, pending_open: None, hltb_pick: None, db: None, hide_desc: false, quals: None, store_text: None }
+        EditDialog { staged: Vec::new(), hltb_act: None, exe_rx: None, appid, old: info.fields.clone(), f: info.fields.clone(), info, tab: if start_on_info { Tab::Info } else { Tab::Stats }, hrs, pill_in: Default::default(), texture: None, root: Default::default(), art_kind: 0, art_tex: Default::default(), art_url: String::new(), art_url_open: false, status: None, dup: Default::default(), dup_query: String::new(), dup_results: Vec::new(), dup_query_done: String::new(), account_id: None, pending_open: None, hltb_pick: None, db: None, hide_desc: false, quals: None, store_text: None }
     }
 
     /// The game's title as typed in the form (the SteamGridDB picker searches by it).
@@ -93,7 +93,7 @@ impl EditDialog {
     pub fn is_steam(&self) -> bool { self.info.platform == "steam" }
     /// The art tab shown: 0 vertical, 1 horizontal, 2 icon.
     pub fn art_kind(&self) -> usize { self.art_kind }
-    pub fn set_art_kind(&mut self, k: usize) { self.art_kind = k.min(2); }
+    pub fn set_art_kind(&mut self, k: usize) { self.art_kind = k.min(3); }
     /// SteamGridDB's page for this game with no API key: a Steam game by its id, anything else by a search for its name (a store game has no Steam id to look up).
     pub fn sgdb_page(&self) -> String {
         if self.is_steam() { format!("https://www.steamgriddb.com/steam/{}", self.appid) }
@@ -669,7 +669,7 @@ impl EditDialog {
 
     fn art_panel(&mut self, ui: &mut Ui, w: f32, r: f32, out: &mut EditOut) {
         let accent = ui_kit::accent();
-        const KINDS: [&str; 3] = ["VERTICAL", "HORIZONTAL", "ICON"];
+        const KINDS: [&str; 4] = ["VERTICAL", "HORIZONTAL", "ICON", "WIDE"];
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.4 * r;
             for (i, label) in KINDS.iter().enumerate() {
@@ -685,16 +685,18 @@ impl EditDialog {
         let k = self.art_kind;
         if k > 0 { self.art_texture(ui.ctx(), k); }
         // the picture, in the card's own shape (icons square)
-        let h = match k { 0 => w * 1.5, 1 => w * 353.0 / 616.0, _ => w.min(12.0 * r) };
+        let h = match k { 0 => w * 1.5, 1 => w * 353.0 / 616.0, 3 => w * 620.0 / 1920.0, _ => w.min(12.0 * r) };
         let pw = if k == 2 { h } else { w };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(pw, h), Sense::hover());
         ui.painter().rect_filled(rect, (0.25 * r) as u8, crate::ui_kit::INPUT());
         let tex = if k == 0 { self.texture.as_ref() } else { self.art_tex[k].as_ref() };
-        if let Some(t) = tex { ui.painter().image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE); }
+        // wide art comes in several shapes (a store's is often 16:9): shown whole, the others fill the card's shape
+        let at = match tex { Some(t) if k == 3 => { let s = t.size_vec2(); Rect::from_center_size(rect.center(), s * (rect.width() / s.x).min(rect.height() / s.y)) } _ => rect };
+        if let Some(t) = tex { ui.painter().image(t.id(), at, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE); }
         let src = match self.info.art_sources[k].as_str() {
             "capsule_2x" => "Steam 2x Capsule", "capsule" => "Steam Capsule", "capsule_2x_steam" => "Steam 2x Capsule (matched by name)", "capsule_steam" => "Steam Capsule (matched by name)",
             "sgdb_grid" => "SteamGridDB Grid", "header" => "Steam Header", "header_steam" => "Steam Header (matched by name)", "sgdb_grid_wide" => "SteamGridDB Wide",
-            "steam" => "Steam", "sgdb_icon" => "SteamGridDB Icon", "sgdb_icon_steam" => "SteamGridDB Icon (matched by name)", "custom" => "Custom", "missing" => "Missing",
+            "steam" => "Steam", "sgdb_icon" => "SteamGridDB Icon", "sgdb_icon_steam" => "SteamGridDB Icon (matched by name)", "sgdb_hero" => "SteamGridDB Hero", "none" => "None (cleared)", "custom" => "Custom", "missing" => "Missing",
             "store" => "Store (the library's own art)", "" => "\u{2014}", o => o,
         }.to_string();
         // the stored file's pixel size (header only, re-read at most once a second so a re-scrape or crop shows up)
@@ -709,11 +711,11 @@ impl EditDialog {
         let src = match &staged_here { Some(st) if st.cleared => "none".to_string(), Some(st) => match st.source.as_str() { "custom" => "Custom".to_string(), o => { let t = o.to_string(); t } }, None => src };
         let unsaved = if staged_here.is_some() { "   (new: SAVE keeps it, CLOSE drops it)" } else { "" };
         ui.label(ui_kit::muted(match dims { Some((w, h)) => format!("Source: {src}   {w} x {h} px{unsaved}"), None => format!("Source: {src}{unsaved}") }, 0.72 * r));
-        let kinds = ["vertical", "horizontal", "icon"];
+        let kinds = ["vertical", "horizontal", "icon", "hero"];
         ui.horizontal_wrapped(|ui| {
             if ui_kit::nav_button_sized(ui, "RE-SCRAPE", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtRescrape(k); }
             if self.info.platform != "steam" && ui_kit::nav_button_sized(ui, "FROM STEAM", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtFromSteam(k); }
-            if ui_kit::nav_button_sized(ui, "CROP", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtCrop(k); }
+            if k != 3 && ui_kit::nav_button_sized(ui, "CROP", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtCrop(k); }
             if ui_kit::nav_button_sized(ui, "SHOW FILE", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::Open(format!("file://cover/{}/{}", kinds[k], self.appid)); }
             if ui_kit::nav_button_sized(ui, "CUSTOM URL", 2.7 * r, r * 0.8, None).clicked() { self.art_url_open = !self.art_url_open; }
             if ui_kit::nav_button_sized(ui, "BROWSE SGDB \u{2197}", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtBrowse(k); }
@@ -731,7 +733,7 @@ impl EditDialog {
 
     /// After an art change: drop the pictures so they are read again.
     pub fn art_changed(&mut self) {
-        self.staged = crate::artstore::staged(&self.root, self.appid); self.texture = None; self.art_tex = [None, None, None];
+        self.staged = crate::artstore::staged(&self.root, self.appid); self.texture = None; self.art_tex = Default::default();
         pd_filter::net::log(&format!("edit dialog {}: art changed, staged now: {}", self.appid, self.staged.iter().map(|s| format!("{} from {}{}", s.kind.name(), s.source, if s.cleared { " (cleared)" } else { "" })).collect::<Vec<_>>().join(", ")));
     }
 }

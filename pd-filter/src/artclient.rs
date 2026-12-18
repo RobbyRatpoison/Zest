@@ -8,11 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Kind { Vertical, Horizontal, Icon }
+/// `Hero`: the wide picture across the top of the list view's details page.
+pub enum Kind { Vertical, Horizontal, Icon, Hero }
 impl Kind {
-    pub fn name(&self) -> &'static str { match self { Kind::Vertical => "vertical", Kind::Horizontal => "horizontal", Kind::Icon => "icon" } }
-    pub fn parse(s: &str) -> Option<Kind> { match s { "vertical" => Some(Kind::Vertical), "horizontal" => Some(Kind::Horizontal), "icon" => Some(Kind::Icon), _ => None } }
-    fn target(&self) -> f64 { match self { Kind::Vertical => 2.0 / 3.0, Kind::Horizontal => 616.0 / 353.0, Kind::Icon => 1.0 } }
+    pub fn name(&self) -> &'static str { match self { Kind::Vertical => "vertical", Kind::Horizontal => "horizontal", Kind::Icon => "icon", Kind::Hero => "hero" } }
+    pub fn parse(s: &str) -> Option<Kind> { match s { "vertical" => Some(Kind::Vertical), "horizontal" => Some(Kind::Horizontal), "icon" => Some(Kind::Icon), "hero" => Some(Kind::Hero), _ => None } }
+    fn target(&self) -> f64 { match self { Kind::Vertical => 2.0 / 3.0, Kind::Horizontal => 616.0 / 353.0, Kind::Icon => 1.0, Kind::Hero => 1920.0 / 620.0 } }
+    /// Cards have a shape a cover should fit; icons and wide art are used as they come.
+    fn shaped(&self) -> bool { matches!(self, Kind::Vertical | Kind::Horizontal) }
 }
 
 /// The app's side: writing a cover (JPEG, edge colors, database) and looking at what is stored.
@@ -106,7 +109,7 @@ impl Art {
                 let d = if w != 0 && h != 0 { ((w as f64 / h as f64 - kind.target()).abs() / kind.target() * 1000.0).round_ties_even() / 1000.0 } else { f64::INFINITY };
                 let raw = if w != 0 && h != 0 { (w as f64 / h as f64 - kind.target()).abs() / kind.target() } else { f64::INFINITY };
                 let s = |k: &str| i.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                (d, SgdbOption { url: s("url"), thumb: s("thumb"), width: w, height: h, fits: kind == Kind::Icon || raw < 0.05 })
+                (d, SgdbOption { url: s("url"), thumb: s("thumb"), width: w, height: h, fits: !kind.shaped() || raw < 0.05 })
             }).collect();
         opts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));   // stable, like Python's
         opts.into_iter().map(|(_, o)| o).collect()
@@ -114,7 +117,7 @@ impl Art {
 
     /// `fetch_sgdb_options` / `fetch_sgdb_options_by_id`: what the picker lists. `by_game` = a SteamGridDB game id, else the Steam appid.
     pub fn sgdb_options(&self, id: i64, by_game: bool, kind: Kind) -> Vec<SgdbOption> {
-        let (grid_or_icon, q) = match kind { Kind::Vertical => ("grids", ""), Kind::Horizontal => ("grids", "?dimensions=460x215,920x430"), Kind::Icon => ("icons", "") };
+        let (grid_or_icon, q) = match kind { Kind::Vertical => ("grids", ""), Kind::Horizontal => ("grids", "?dimensions=460x215,920x430"), Kind::Icon => ("icons", ""), Kind::Hero => ("heroes", "") };
         let ep = format!("{grid_or_icon}/{}/{id}{q}", if by_game { "game" } else { "steam" });
         self.sgdb_data(&ep).map(|d| Self::options_from(&d, kind)).unwrap_or_default()
     }
@@ -204,8 +207,23 @@ impl Art {
                     }
                 }
             }
+            Kind::Hero => {
+                if source != "sgdb" && appid > 0 {
+                    let assets = assets.unwrap_or_else(|| self.steam_assets(appid));
+                    for u in Self::hero_urls(appid, &assets) { if self.fetch_save(&u, kind, appid, 10) { return "steam".into(); } }
+                }
+                if source != "steam" && self.sgdb_key.is_some() && (appid > 0 || sgdb_id.is_some()) {
+                    let ep = match sgdb_id { Some(id) => format!("heroes/game/{id}"), None => format!("heroes/steam/{appid}") };
+                    if let Some(d) = self.sgdb_data(&ep) { if self.sgdb_download_best(&d, kind, appid) { return "sgdb_hero".into(); } }
+                }
+            }
         }
         "missing".into()
+    }
+
+    /// Where a Steam game's wide art may be, best first.
+    fn hero_urls(appid: i64, assets: &HashMap<String, String>) -> Vec<String> {
+        ["library_hero_2x", "library_hero"].iter().filter_map(|k| assets.get(*k).cloned()).chain([format!("{CDN}/{appid}/library_hero.jpg")]).chain(assets.get("raw_page_background").cloned()).collect()
     }
 
     /// `download_from_steam`: Steam game `steam_appid`'s art of `kind`, saved as `appid`'s own. "steam" or "missing".
@@ -214,6 +232,7 @@ impl Art {
             Kind::Icon => { if icon_hash.is_empty() { return "missing".into(); } let b = format!("https://media.steampowered.com/steamcommunity/public/images/apps/{steam_appid}"); vec![Some(format!("{b}/{icon_hash}_2x.jpg")), Some(format!("{b}/{icon_hash}.jpg"))] }
             Kind::Vertical => { let a = self.steam_assets(steam_appid); vec![a.get("library_capsule_2x").cloned(), a.get("library_capsule").cloned(), Some(format!("{CDN}/{steam_appid}/library_600x900_2x.jpg")), Some(format!("{CDN}/{steam_appid}/library_600x900.jpg"))] }
             Kind::Horizontal => { let a = self.steam_assets(steam_appid); vec![a.get("header_image").or_else(|| a.get("main_capsule")).cloned(), Some(format!("{CDN}/{steam_appid}/header.jpg"))] }
+            Kind::Hero => Self::hero_urls(steam_appid, &self.steam_assets(steam_appid)).into_iter().map(Some).collect(),
         };
         for u in urls.into_iter().flatten() { if self.fetch_save(&u, kind, appid, 8) { return "steam".into(); } }
         "missing".into()
@@ -241,7 +260,7 @@ impl Art {
             }
             self.run_source(kind, appid, &assets, src, sgdb_id, name, icon_hash)
         };
-        if prefer_fit && kind != Kind::Icon {
+        if prefer_fit && kind.shaped() {
             let mut fallback: Option<(String, Vec<u8>)> = None;
             for src in order {
                 let tag = attempt(src);

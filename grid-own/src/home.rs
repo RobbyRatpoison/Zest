@@ -499,7 +499,7 @@ impl HomeData {
             pd_filter::blacklist::add(&c, appid, &name, platform.as_deref(), platform_id.as_deref()).map_err(|e| e.to_string())?;
         }
         let _ = pd_filter::dupes::on_delete(&c, appid, &self.priority());
-        for sub in ["vertical", "horizontal", "icons"] { let _ = std::fs::remove_file(self.root.join("static/img/library").join(sub).join(format!("{appid}.jpg"))); }
+        for sub in ["vertical", "horizontal", "icons", "hero"] { let _ = std::fs::remove_file(self.root.join("static/img/library").join(sub).join(format!("{appid}.jpg"))); }
         if let Some(g) = self.info.remove(&appid) { if let Some(n) = self.completion.get_mut(&g.status) { *n -= 1; } }
         for s in &mut self.shelves { s.games.retain(|(id, _)| *id != appid); }
         Ok(())
@@ -774,12 +774,13 @@ impl HomeData {
 
     /// `clear_artwork`: delete the cover file and forget its source (the edge colors too, so the card does not keep a backdrop for a cover that is gone).
     pub fn clear_art(&self, appid: i64, kind: &str) -> Result<(), String> {
-        let (dir, col, edge) = match kind { "vertical" => ("vertical", "vertical_art_source", Some("edge_vertical = NULL, vertical_art_w = NULL, vertical_art_q = NULL, vertical_art_h")), "horizontal" => ("horizontal", "horizontal_art_source", Some("edge_horizontal = NULL, horizontal_art_w = NULL, horizontal_art_q = NULL, horizontal_art_h")), "icon" => ("icons", "icon_source", None), _ => return Err("unknown art type".into()) };
+        let (dir, col, edge) = match kind { "vertical" => ("vertical", "vertical_art_source", Some("edge_vertical = NULL, vertical_art_w = NULL, vertical_art_q = NULL, vertical_art_h")), "horizontal" => ("horizontal", "horizontal_art_source", Some("edge_horizontal = NULL, horizontal_art_w = NULL, horizontal_art_q = NULL, horizontal_art_h")), "icon" => ("icons", "icon_source", None), "hero" => ("hero", "hero_art_source", None), _ => return Err("unknown art type".into()) };
         let path = self.root.join("static/img/library").join(dir).join(format!("{appid}.jpg"));
         if path.exists() { std::fs::remove_file(&path).map_err(|e| e.to_string())?; }
         let c = rusqlite::Connection::open(&self.db).map_err(|e| e.to_string())?;
         c.busy_timeout(std::time::Duration::from_secs(10)).ok();
-        c.execute(&format!("UPDATE games SET {col} = NULL{} WHERE appid = ?", edge.map(|e| format!(", {e} = NULL")).unwrap_or_default()), [appid]).map(|_| ()).map_err(|e| e.to_string())
+        let gone = if kind == "hero" { "'none'" } else { "NULL" };   // wide art comes by itself: one the player cleared stays away
+        c.execute(&format!("UPDATE games SET {col} = {gone}{} WHERE appid = ?", edge.map(|e| format!(", {e} = NULL")).unwrap_or_default()), [appid]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     pub fn all_appids(&self) -> Vec<i64> {
@@ -798,7 +799,7 @@ impl HomeData {
         tx.commit().map_err(|e| e.to_string())?;
         { let prio = self.priority(); for id in appids { let _ = pd_filter::dupes::on_delete(&c, *id, &prio); } }
         for id in appids {
-            for sub in ["vertical", "horizontal", "icons"] { let _ = std::fs::remove_file(self.root.join("static/img/library").join(sub).join(format!("{id}.jpg"))); }
+            for sub in ["vertical", "horizontal", "icons", "hero"] { let _ = std::fs::remove_file(self.root.join("static/img/library").join(sub).join(format!("{id}.jpg"))); }
             self.info.remove(id);
             for s in &mut self.shelves { s.games.retain(|(g, _)| g != id); }
         }
@@ -1837,7 +1838,7 @@ pub struct EditFields {
 
 /// A game as the dialog needs it: the editable fields plus facts it only displays.
 #[derive(Clone, Debug)]
-pub struct EditInfo { pub fields: EditFields, pub platform: String, pub install_path: Option<String>, pub protondb: String, pub hltb: String, pub hltb_id: Option<i64>, pub hltb_name: String, pub art_sources: [String; 3] }
+pub struct EditInfo { pub fields: EditFields, pub platform: String, pub install_path: Option<String>, pub protondb: String, pub hltb: String, pub hltb_id: Option<i64>, pub hltb_name: String, pub art_sources: [String; 4] }
 
 fn ts_to_date(ts: i64) -> String {
     let z = ts.div_euclid(86400) + 719468;
@@ -1922,7 +1923,7 @@ impl HomeData {
         let txt = |v: V| -> String { match v { V::Text(t) => String::from_utf8_lossy(t).into_owned(), V::Integer(i) => i.to_string(), V::Real(f) => format!("{}", f), _ => String::new() } };
         self.conn.query_row("SELECT name, developers, publishers, release_date, review_score, short_description, completion_status, last_played, date_added, is_free, installed, \
             review_percentage, weighted_percentage, metacritic_score, total_reviews, positive_reviews, playtime_forever, unlocked_achievements, total_achievements, \
-            tags, genres, categories, `groups`, platform, install_path, protondb_tier, hltb_main, hltb_extras, hltb_completionist, vertical_art_source, horizontal_art_source, icon_source, platform_executable, launch_args, hltb_id, hltb_matched_name FROM games WHERE appid = ?", [appid], |r| {
+            tags, genres, categories, `groups`, platform, install_path, protondb_tier, hltb_main, hltb_extras, hltb_completionist, vertical_art_source, horizontal_art_source, icon_source, platform_executable, launch_args, hltb_id, hltb_matched_name, hero_art_source FROM games WHERE appid = ?", [appid], |r| {
             let g = |i: usize| -> rusqlite::Result<String> { Ok(txt(r.get_ref(i)?)) };
             let hrs = |i: usize| -> rusqlite::Result<f64> { Ok(match r.get_ref(i)? { V::Integer(v) => v as f64, V::Real(v) => v, _ => 0.0 }) };
             let list = |i: usize| -> rusqlite::Result<Vec<String>> { Ok(split_list(r.get::<_, Option<String>>(i)?)) };
@@ -1939,7 +1940,7 @@ impl HomeData {
             let hours = |m: f64| { let (hh, mm) = ((m / 60.0) as i64, (m % 60.0).round() as i64); if mm > 0 { format!("{hh}h {mm}m") } else { format!("{hh}h") } };
             let (main, extras, comp) = (hrs(26)?, hrs(27)?, hrs(28)?);
             let hltb = if main + extras + comp > 0.0 { format!("Main: {} \u{b7} +Extras: {} \u{b7} Completionist: {}", hours(main), hours(extras), hours(comp)) } else { String::new() };
-            Ok(EditInfo { fields, platform: g(23)?, install_path: Some(g(24)?).filter(|p| !p.is_empty()), protondb: g(25)?, hltb, hltb_id: r.get::<_, Option<i64>>(34).ok().flatten().filter(|v| *v > 0), hltb_name: g(35).unwrap_or_default(), art_sources: [g(29)?, g(30)?, g(31)?] })
+            Ok(EditInfo { fields, platform: g(23)?, install_path: Some(g(24)?).filter(|p| !p.is_empty()), protondb: g(25)?, hltb, hltb_id: r.get::<_, Option<i64>>(34).ok().flatten().filter(|v| *v > 0), hltb_name: g(35).unwrap_or_default(), art_sources: [g(29)?, g(30)?, g(31)?, g(36).unwrap_or_default()] })
         }).ok()
     }
 

@@ -68,7 +68,7 @@ fn col(u: &[(&'static str, Sql)], k: &str) -> Value { u.iter().find(|(c, _)| *c 
 
 #[test] fn art_comes_from_the_catalogs_key_images() {
     let g = golden(); let a = g["art"].as_array().unwrap();
-    assert_eq!(art_urls(&a[0]), vec![("vertical", "v1".to_string()), ("horizontal", "h1".to_string())]);
+    assert_eq!(art_urls(&a[0]), vec![("vertical", "v1".to_string()), ("horizontal", "h1".to_string()), ("hero", "h1".to_string())]);   // the wide picture is also the details page's (Zest's own)
     assert!(art_urls(&a[1]).is_empty() && art_urls(&a[2]).is_empty());
 }
 

@@ -19,6 +19,7 @@ fn remove(root: &Path, kind: &str, appid: i64) -> bool { std::fs::remove_file(fi
 pub fn free_id(c: &Connection, appid: i64) {
     let Some(root) = c.path().filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent()) else { return };
     for (kind, _) in KINDS { remove(root, kind, appid); }
+    remove(root, "hero", appid);
 }
 
 fn day_start(date: &str) -> Option<u64> {

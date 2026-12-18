@@ -15,7 +15,7 @@ impl FsStore {
     fn path(&self, kind: Kind, appid: i64) -> PathBuf { if self.stage { staged_file(&self.root, kind, appid) } else { library_file(&self.root, kind, appid) } }
 }
 
-fn kind_dir(kind: Kind) -> &'static str { match kind { Kind::Vertical => "vertical", Kind::Horizontal => "horizontal", Kind::Icon => "icons" } }
+fn kind_dir(kind: Kind) -> &'static str { match kind { Kind::Vertical => "vertical", Kind::Horizontal => "horizontal", Kind::Icon => "icons", Kind::Hero => "hero" } }
 /// A cover's place in the library.
 pub fn library_file(root: &std::path::Path, kind: Kind, appid: i64) -> PathBuf { root.join("static/img/library").join(kind_dir(kind)).join(format!("{appid}.jpg")) }
 /// The folder staged pictures live in (emptied at every start: nothing staged survives a restart).
@@ -35,7 +35,11 @@ pub fn current_file(root: &std::path::Path, kind: Kind, appid: i64) -> Option<Pa
 pub struct Staged { pub kind: Kind, pub source: String, /// Came from the automatic order (a re-scrape): the game's `art_fetched` date is set too.
     pub order: bool, /// The picture is to be removed instead.
     pub cleared: bool }
-pub const KINDS: [Kind; 3] = [Kind::Vertical, Kind::Horizontal, Kind::Icon];
+pub const KINDS: [Kind; 4] = [Kind::Vertical, Kind::Horizontal, Kind::Icon, Kind::Hero];
+/// The column that says where a game's picture came from.
+pub fn source_column(kind: Kind) -> &'static str { match kind { Kind::Vertical => "vertical_art_source", Kind::Horizontal => "horizontal_art_source", Kind::Icon => "icon_source", Kind::Hero => "hero_art_source" } }
+/// A card's cover (its size, quality and edge colors are recorded), not an icon or wide art.
+fn is_cover(kind: Kind) -> bool { matches!(kind, Kind::Vertical | Kind::Horizontal) }
 /// Records where a staged picture came from (`source` is the tag the database keeps: 'custom', 'sgdb_grid', 'capsule_2x' ...).
 pub fn stage_note(root: &std::path::Path, kind: Kind, appid: i64, source: &str, order: bool) {
     let _ = std::fs::remove_file(staged_cleared(root, kind, appid));
@@ -72,7 +76,7 @@ pub fn commit(root: &std::path::Path, db: &std::path::Path, appid: i64, today: &
         if !real.save_q(s.kind, appid, &bytes, CONVERT_QUALITY) { return Err("Could not save the new picture.".into()); }
         if let Ok(c) = rusqlite::Connection::open(db) {
             let _ = c.busy_timeout(std::time::Duration::from_secs(10));
-            let col = match s.kind { Kind::Vertical => "vertical_art_source", Kind::Horizontal => "horizontal_art_source", Kind::Icon => "icon_source" };
+            let col = source_column(s.kind);
             let _ = c.execute(&format!("UPDATE games SET {col} = ? WHERE appid = ?"), rusqlite::params![s.source, appid]);
             if s.order { let _ = c.execute("UPDATE games SET art_fetched = ? WHERE appid = ?", rusqlite::params![today, appid]); }
         }
@@ -87,7 +91,7 @@ impl FsStore {
         let Ok((w, h)) = art::save_cover(bytes, &path, quality) else { return false };
         if self.stage { return true; }   // a staged picture touches nothing but its own file
         // the file's pixel size, for the Cover Quality filter (not for icons)
-        if kind != Kind::Icon {
+        if is_cover(kind) {
             if let Ok(c) = rusqlite::Connection::open(&self.db) {
                 let _ = c.busy_timeout(std::time::Duration::from_secs(10));
                 let (cw, ch) = if kind == Kind::Horizontal { ("horizontal_art_w", "horizontal_art_h") } else { ("vertical_art_w", "vertical_art_h") };
@@ -97,7 +101,7 @@ impl FsStore {
             }
         }
         // edge colors for the card backdrop (not for icons); never fatal, like Python's `_store_art_edges`
-        if kind != Kind::Icon {
+        if is_cover(kind) {
             if let Ok(img) = image::open(&path) {
                 if let Some(v) = art::compute_edges(&img.to_rgb8(), kind == Kind::Horizontal) {
                     if let Ok(c) = rusqlite::Connection::open(&self.db) {
@@ -118,14 +122,14 @@ impl FsStore {
         let path = if self.stage { current_file(&self.root, kind, appid).unwrap_or_else(|| self.path(kind, appid)) } else { self.path(kind, appid) };
         if !path.is_file() { return Err("This game has no image to crop.".into()); }
         let img = image::open(&path).map_err(|e| e.to_string())?.to_rgb8();
-        let ratio = match kind { Kind::Vertical => art::VERTICAL_RATIO, Kind::Horizontal => art::HORIZONTAL_RATIO, Kind::Icon => 1.0 };
+        let ratio = match kind { Kind::Vertical => art::VERTICAL_RATIO, Kind::Horizontal => art::HORIZONTAL_RATIO, Kind::Icon => 1.0, Kind::Hero => return Err("Wide art is not cropped.".into()) };
         let (l, t, cw, ch) = art::crop_box(img.width(), img.height(), x, y, w, ratio);
         let cropped = image::imageops::crop_imm(&img, l, t, cw, ch).to_image();
         let mut png = Vec::new();
         cropped.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(|e| e.to_string())?;
         if !self.save_q(kind, appid, &png, 100) { return Err("Could not save the cropped image.".into()); }
         if self.stage { stage_note(&self.root, kind, appid, "custom", false); return Ok((cw, ch)); }
-        let col = match kind { Kind::Vertical => "vertical_art_source", Kind::Horizontal => "horizontal_art_source", Kind::Icon => "icon_source" };
+        let col = source_column(kind);
         if let Ok(c) = rusqlite::Connection::open(&self.db) { let _ = c.busy_timeout(std::time::Duration::from_secs(10)); let _ = c.execute(&format!("UPDATE games SET {col} = 'custom' WHERE appid = ?"), [appid]); }
         Ok((cw, ch))
     }
@@ -134,7 +138,7 @@ impl FsStore {
 impl ArtStore for FsStore {
     fn save(&self, kind: Kind, appid: i64, bytes: &[u8]) -> bool { self.save_q(kind, appid, bytes, CONVERT_QUALITY) }
     fn fits(&self, kind: Kind, appid: i64) -> bool {
-        if kind == Kind::Icon { return true; }
+        if !is_cover(kind) { return true; }
         image::image_dimensions(self.path(kind, appid)).map_or(false, |(w, h)| art::fits(w, h, kind == Kind::Horizontal))
     }
     fn read(&self, kind: Kind, appid: i64) -> Option<Vec<u8>> { std::fs::read(self.path(kind, appid)).ok() }
@@ -238,9 +242,8 @@ mod dims_tests {
 
 /// `list` without the games that have a cover the user set themselves (source `custom`) in any of the chosen types: the bulk art job on Auto would replace it.
 pub fn without_custom(db: &std::path::Path, list: &[i64], kinds: &[pd_filter::artclient::Kind]) -> Vec<i64> {
-    use pd_filter::artclient::Kind;
     let Ok(c) = rusqlite::Connection::open(db) else { return list.to_vec() };
-    let cols: Vec<&str> = kinds.iter().map(|k| match k { Kind::Vertical => "vertical_art_source", Kind::Horizontal => "horizontal_art_source", Kind::Icon => "icon_source" }).collect();
+    let cols: Vec<&str> = kinds.iter().map(|k| source_column(*k)).collect();
     if cols.is_empty() { return list.to_vec(); }
     let cond = cols.iter().map(|c| format!("{c} = 'custom'")).collect::<Vec<_>>().join(" OR ");
     let Ok(mut q) = c.prepare(&format!("SELECT 1 FROM games WHERE appid = ? AND ({cond})")) else { return list.to_vec() };

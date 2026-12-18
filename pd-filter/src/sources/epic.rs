@@ -216,7 +216,7 @@ pub fn art_urls(entry: &Value) -> Vec<(&'static str, String)> {
     let mut out: Vec<(&'static str, String)> = vec![];
     for img in entry.get("keyImages").and_then(|k| k.as_array()).into_iter().flatten() {
         let (t, u) = (sv(img, "type").unwrap_or(""), sv(img, "url").unwrap_or(""));
-        for (kind, want) in [("vertical", "DieselGameBoxTall"), ("horizontal", "DieselGameBox")] { if t == want && !u.is_empty() && !out.iter().any(|(k, _)| *k == kind) { out.push((kind, u.to_string())); } }
+        for (kind, want) in [("vertical", "DieselGameBoxTall"), ("horizontal", "DieselGameBox"), ("hero", "DieselGameBox")] { if t == want && !u.is_empty() && !out.iter().any(|(k, _)| *k == kind) { out.push((kind, u.to_string())); } }
     }
     out
 }
@@ -1035,7 +1035,7 @@ mod behaviour {
     }
     #[test] fn store_art_is_the_catalogs_tall_and_wide_key_images_first_of_each_and_nothing_when_signed_out() {
         let e = json!({"keyImages": [{"type": "Thumbnail", "url": "t"}, {"type": "DieselGameBoxTall", "url": "tall1"}, {"type": "DieselGameBox", "url": "wide"}, {"type": "DieselGameBoxTall", "url": "tall2"}, {"type": "DieselGameBox", "url": ""}]});
-        assert_eq!(art_urls(&e), vec![("vertical", "tall1".to_string()), ("horizontal", "wide".to_string())]);
+        assert_eq!(art_urls(&e), vec![("vertical", "tall1".to_string()), ("horizontal", "wide".to_string()), ("hero", "wide".to_string())]);
         assert!(art_urls(&json!({})).is_empty());
         let d = std::env::temp_dir().join(format!("zest_epic_storeart_unit_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
         let s = EpicSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), d.join("games.db"));

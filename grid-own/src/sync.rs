@@ -277,6 +277,9 @@ impl SyncJob {
 #[allow(dead_code)] fn _unused(_: &Path) {}
 
 /// `rescrape_artwork` / `artwork_from_steam` / `download_artwork` for one game and one art type.
+/// Where wide art comes from, in order. Not a setting: Steam's is made for this, few stores have their own.
+pub fn hero_order() -> Vec<String> { ["steam", "store", "sgdb"].map(String::from).to_vec() }
+
 #[allow(clippy::too_many_arguments)]
 fn run_art_op(sources: &pd_filter::sources::Registry, db: &Path, root: &Path, appid: i64, op: ArtOp, sgdb_key: Option<String>, prefs: serde_json::Value, prefer_fit: bool, today: &str, cb: &Arc<dyn Fn(Event) + Send + Sync>) -> Counts {
     use pd_filter::artclient::{Art, ArtStore, Kind as AK};
@@ -291,6 +294,7 @@ fn run_art_op(sources: &pd_filter::sources::Registry, db: &Path, root: &Path, ap
         ArtOp::Order(k) => {
             let saved: Option<Vec<String>> = prefs.get(&platform).and_then(|p| p.get(k.name())).and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
             let order = grid_core::art::source_order(k.name(), sources.get(&platform).map_or(false, |s| s.caps().art), saved.as_deref(), None);
+            let order = if *k == AK::Hero { Some(hero_order()) } else { order };
             let (sgdb_id, nm) = if appid < 0 && !name.is_empty() { (art.sgdb_search_game_id(&name), Some(name.as_str())) } else { (None, None) };
             (*k, art.download_art(*k, appid, None, "auto", order.as_deref(), prefer_fit && *k != AK::Icon, sgdb_id, nm, if *k == AK::Icon { &icon_hash } else { "" }))
         }
@@ -307,7 +311,7 @@ fn run_art_op(sources: &pd_filter::sources::Registry, db: &Path, root: &Path, ap
             let tag = if u.starts_with("http://") || u.starts_with("https://") {
                 if art.download_from_url(appid, u, *k) == "custom" {
                     let host = u.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").split(':').next().unwrap_or("").to_lowercase();
-                    if host == "steamgriddb.com" || host.ends_with(".steamgriddb.com") { match k { AK::Vertical => "sgdb_grid", AK::Horizontal => "sgdb_grid_wide", AK::Icon => "sgdb_icon" }.to_string() } else { "custom".to_string() }
+                    if host == "steamgriddb.com" || host.ends_with(".steamgriddb.com") { match k { AK::Vertical => "sgdb_grid", AK::Horizontal => "sgdb_grid_wide", AK::Icon => "sgdb_icon", AK::Hero => "sgdb_hero" }.to_string() } else { "custom".to_string() }
                 } else { "missing".to_string() }
             } else {
                 let path = u.strip_prefix("file://").unwrap_or(u);
@@ -496,7 +500,7 @@ fn run_plugin_install(sources: &pd_filter::sources::Registry, platform: &str, ap
 fn tidy_same_store(conn: &mut rusqlite::Connection, platform: &str, root: &Path) -> usize {
     match pd_filter::importer::merge_same_store(conn, platform) {
         Ok(m) => {
-            for appid in &m.removed { for sub in ["vertical", "horizontal", "icons"] { let _ = std::fs::remove_file(root.join("static/img/library").join(sub).join(format!("{appid}.jpg"))); } }
+            for appid in &m.removed { for sub in ["vertical", "horizontal", "icons", "hero"] { let _ = std::fs::remove_file(root.join("static/img/library").join(sub).join(format!("{appid}.jpg"))); } }
             if m.merged > 0 { pd_filter::net::log(&format!("{platform}: {} same-store copies merged into the earliest ({:?})", m.merged, m.removed)); }
             m.merged
         }

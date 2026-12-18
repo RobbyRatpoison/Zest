@@ -29,13 +29,13 @@ pub enum PickOut { None, Close, Use(String) }
 impl SgdbPicker {
     pub fn open(ctx: &egui::Context, art: Arc<Art>, appid: i64, kind: usize, name: String) -> SgdbPicker {
         let (tx, rx) = mpsc::channel();
-        let mut p = SgdbPicker { appid, kind, art, search: name.clone(), view: View::Empty(String::new()), cached: None, subtitle: ["Vertical Capsule", "Horizontal Header", "Icon"][kind].into(), loading: true, thumbs: HashMap::new(), asked: HashSet::new(), tx, rx, ctx: ctx.clone() };
+        let mut p = SgdbPicker { appid, kind, art, search: name.clone(), view: View::Empty(String::new()), cached: None, subtitle: ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][kind].into(), loading: true, thumbs: HashMap::new(), asked: HashSet::new(), tx, rx, ctx: ctx.clone() };
         p.start_options(appid > 0 || false);
         if appid <= 0 { p.search_by_name(); }
         p
     }
 
-    fn akind(&self) -> pd_filter::artclient::Kind { [pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon][self.kind] }
+    fn akind(&self) -> pd_filter::artclient::Kind { crate::artstore::KINDS[self.kind] }
 
     fn start_options(&mut self, go: bool) {
         if !go { return; }
@@ -100,7 +100,7 @@ impl SgdbPicker {
             ui.horizontal(|ui| {
                 let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search by game name...").desired_width(ui.available_width() - 11.0 * r).font(egui::FontId::proportional(0.85 * r)).margin(egui::Margin::symmetric((0.6 * r) as i8, (0.4 * r) as i8)));
                 if ui_kit::nav_button_sized(ui, "SEARCH", 2.0 * r, r * 0.8, None).clicked() || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) { go_search = true; }
-                let can_back = self.cached.is_some() && (matches!(self.view, View::Games(_)) || self.subtitle != ["Vertical Capsule", "Horizontal Header", "Icon"][self.kind]);
+                let can_back = self.cached.is_some() && (matches!(self.view, View::Games(_)) || self.subtitle != ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][self.kind]);
                 if can_back && ui_kit::nav_button_sized(ui, "BACK", 2.0 * r, r * 0.8, None).clicked() { go_back = true; }
             });
             ui.add_space(0.4 * r);
@@ -156,7 +156,7 @@ impl SgdbPicker {
         });
         if go_search { self.search_by_name(); }
         if go_back {
-            self.search.clear(); self.subtitle = ["Vertical Capsule", "Horizontal Header", "Icon"][self.kind].into();
+            self.search.clear(); self.subtitle = ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][self.kind].into();
             if let Some(c) = self.cached.clone() { self.view = View::Grid(c); }
         }
         if let Some((id, name)) = load { self.load_game(id, &name); }

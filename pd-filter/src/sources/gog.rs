@@ -174,6 +174,12 @@ pub fn art_url(body: &Value) -> Option<String> {
     fmt.contains("{formatter}").then(|| fmt.replace("{formatter}", "_glx_vertical_cover").replace("{ext}", "jpg"))
 }
 
+/// GOG's wide background picture, from the same answer.
+pub fn background_url(body: &Value) -> Option<String> {
+    let fmt = body.pointer("/game/background/url_format")?.as_str()?;
+    fmt.contains("{formatter}").then(|| fmt.replace("{formatter}", "").replace("{ext}", "jpg"))
+}
+
 /// `fetch_description`: the lead (else the full) text with tags removed and spaces collapsed.
 pub fn description_from(body: &Value) -> Option<String> {
     static TAG: OnceLock<Regex> = OnceLock::new(); static WS: OnceLock<Regex> = OnceLock::new();
@@ -511,7 +517,7 @@ impl GogSource {
     pub fn art_urls(&self, gog_id: &str) -> Vec<(&'static str, String)> {
         let Ok(r) = self.get(&format!("{GAMESDB}/{gog_id}"), None, 15) else { return vec![] };
         if r.status != 200 { log(&format!("GOG art_urls: HTTP {} for {gog_id}", r.status)); return vec![]; }
-        Self::json(&r).and_then(|b| art_url(&b)).map(|u| vec![("vertical", u)]).unwrap_or_default()
+        Self::json(&r).and_then(|b| Some([art_url(&b).map(|u| ("vertical", u)), background_url(&b).map(|u| ("hero", u))].into_iter().flatten().collect())).unwrap_or_default()
     }
 }
 

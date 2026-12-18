@@ -332,7 +332,7 @@ pub fn bulk_art(db: std::path::PathBuf, art: Arc<crate::artclient::Art>, orders:
         let Ok(conn) = Connection::open(&db) else { return Outcome::Failed };
         let _ = conn.busy_timeout(Duration::from_secs(10));
         let (name, icon_hash): (String, String) = conn.query_row("SELECT COALESCE(name,''), COALESCE(icon_hash,'') FROM games WHERE appid = ?", [appid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default();
-        let col = |k: Kind| match k { Kind::Vertical => "vertical_art_source", Kind::Horizontal => "horizontal_art_source", Kind::Icon => "icon_source" };
+        let col = |k: Kind| match k { Kind::Vertical => "vertical_art_source", Kind::Horizontal => "horizontal_art_source", Kind::Icon => "icon_source", Kind::Hero => "hero_art_source" };
         let mut u: Update = vec![];
         let mut push = |k: Kind, tag: String, art: &crate::artclient::Art| { if tag != "missing" || !art.has_cover(k, appid) { u.push((col(k), t(tag))); } };
         if appid < 0 && source == "steam" {

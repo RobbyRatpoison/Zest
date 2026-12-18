@@ -68,7 +68,8 @@ pub const GAME_COLUMNS: &[(&str, &str)] = &[
 
 /// Columns only Zest uses (Python ignores them, and `tests/schema_golden.json` is Python's exact table, so they are kept apart): the stored pixel size and estimated JPEG quality of each cover,
 /// for the Cover Quality filter.
-pub const ZEST_COLUMNS: &[(&str, &str)] = &[("vertical_art_w", "INTEGER"), ("vertical_art_h", "INTEGER"), ("horizontal_art_w", "INTEGER"), ("horizontal_art_h", "INTEGER"), ("vertical_art_q", "INTEGER"), ("horizontal_art_q", "INTEGER")];
+pub const ZEST_COLUMNS: &[(&str, &str)] = &[("vertical_art_w", "INTEGER"), ("vertical_art_h", "INTEGER"), ("horizontal_art_w", "INTEGER"), ("horizontal_art_h", "INTEGER"), ("vertical_art_q", "INTEGER"), ("horizontal_art_q", "INTEGER"),
+    ("hero_art_source", "TEXT")];   // wide art for the details page; "none" = the player cleared it, so it is not fetched again
 
 const INDEXES: &[(&str, &str)] = &[("installed", "installed"), ("completion_status", "completion_status"), ("last_played", "last_played"), ("playtime_forever", "playtime_forever"), ("platform", "platform"),
     ("name", "name"), ("duplicate_of", "duplicate_of"), ("release_date", "release_date"), ("hltb_fetched", "hltb_fetched"), ("meta_fetched", "meta_fetched"), ("art_fetched", "art_fetched"), ("cheevos_fetched", "cheevos_fetched")];

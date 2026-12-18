@@ -16,6 +16,7 @@ pub mod shelf;
 pub mod home;
 pub mod pick;
 pub mod dupes;
+pub mod descriptions;
 pub mod steamlocal;
 pub mod steamweb;
 pub mod hltb;

@@ -191,7 +191,7 @@ pub fn apply_mode(conn: &mut rusqlite::Connection, kinds: &HashMap<String, &'sta
             for (appid, name, minutes) in &gone {
                 tx.execute("DELETE FROM games WHERE appid = ?1", [appid])?;
                 crate::dupes::on_delete(&tx, *appid, &priority)?;
-                for sub in ["vertical", "horizontal", "icons"] { let _ = std::fs::remove_file(dir.join("static/img/library").join(sub).join(format!("{appid}.jpg"))); }
+                for sub in ["vertical", "horizontal", "icons", "hero"] { let _ = std::fs::remove_file(dir.join("static/img/library").join(sub).join(format!("{appid}.jpg"))); }
                 crate::net::log(&format!("Xbox sync: removed {name:?} (appid {appid}, {minutes} min played): Nexus does not report it"));
                 removed += 1;
             }
