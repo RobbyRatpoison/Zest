@@ -2,6 +2,26 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
+## v2026.12.6
+A details page for List view, with wide art and full store descriptions.
+
+### New
+- List view shows the selected game on a details page: wide art, its facts and the full store description.
+- Descriptions show the store's pictures and short clips.
+- Change a game's wide art in the editor's new Wide tab.
+
+### Library
+- Games without an icon show their store's icon in List view.
+
+### Filters
+- Double-click a library button to show only that library; double-click again to show all.
+
+### Steam
+- Steam syncs no longer add tools, benchmarks, demos or betas after Steam's latest update.
+
+### Other stores
+- Blacklisting a game no longer hides a different game from another store.
+
 ## v2026.12.5
 Faster starts, a simpler Settings window and UI tweaks.
 
