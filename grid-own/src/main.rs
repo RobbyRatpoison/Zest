@@ -491,7 +491,11 @@ fn reveal_file(path: &std::path::Path) {
     std::thread::spawn(move || {
         use std::process::{Command, Stdio};
         let quiet = |c: &mut Command| { c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()); };
-        #[cfg(target_os = "windows")] { let mut c = Command::new("explorer"); c.arg(format!("/select,{}", path.display())); quiet(&mut c); let _ = c.spawn(); return; }
+        #[cfg(target_os = "windows")] {
+            // only the path in quotes, and only backslashes: Explorer opens Documents for anything it cannot read. (A Windows path cannot hold a quote.)
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("explorer"); c.raw_arg(format!("/select,\"{}\"", path.display().to_string().replace('/', "\\"))); quiet(&mut c); let _ = c.spawn(); return;
+        }
         #[cfg(target_os = "macos")] { let mut c = Command::new("open"); c.arg("-R").arg(&path); quiet(&mut c); let _ = c.spawn(); return; }
         #[cfg(all(unix, not(target_os = "macos")))] {
             let uri = format!("file://{}", path.to_string_lossy().split('/').map(pd_filter::net::enc).collect::<Vec<_>>().join("/"));
@@ -516,14 +520,41 @@ pub const STEAM_IN_QUEUE: &str = "steam";
 /// The list view once showed the Edit Game form beside the list; the details page took its place (2026-12). The form's code is kept in case people ask for it back: true shows it again.
 const LIST_EDIT_FORM: bool = false;
 
+/// Open a web link, a store's own link (steam://...) or a folder with whatever the system uses for it.
+#[cfg(not(target_os = "windows"))]
 fn open_url(url: &str) {
-    #[cfg(target_os = "linux")] let (prog, args): (&str, Vec<&str>) = ("xdg-open", vec![url]);
-    #[cfg(target_os = "macos")] let (prog, args): (&str, Vec<&str>) = ("open", vec![url]);
-    // Explorer opens a web link, a store's own link (steam://...) or a folder. Not `cmd /c start`: cmd reads & as the start of another command,
-    // so a link with several parameters was cut short and a path like D:\Games\A&B would have run the rest.
-    #[cfg(target_os = "windows")] let (prog, args): (&str, Vec<&str>) = ("explorer.exe", vec![url]);
+    let prog = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     use pd_filter::proc::Hide;
-    let _ = std::process::Command::new(prog).args(args).hidden().stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    let _ = std::process::Command::new(prog).arg(url).hidden().stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+/// The same on Windows, by asking the shell itself. Not through a program's command line: `cmd /c start` reads & as the start of another command, and
+/// `explorer.exe` reads = and , as its own options and opens the Documents folder instead of the link (SteamGifts sync, v2026.12.5 and .6).
+#[cfg(target_os = "windows")]
+fn open_url(url: &str) {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ShellExecuteInfoW { size: u32, mask: u32, hwnd: *mut c_void, verb: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32, inst: *mut c_void, id_list: *mut c_void, class: *const u16, key_class: *mut c_void, hot_key: u32, icon: *mut c_void, process: *mut c_void }
+    #[link(name = "shell32")] extern "system" { fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32; }
+    #[link(name = "ole32")] extern "system" { fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32; fn CoUninitialize(); }
+    const NO_ASYNC: u32 = 0x100;      // SEE_MASK_NOASYNC: finish before returning, since this thread ends right after
+    const SHOW_NORMAL: i32 = 1;
+    const APARTMENT: u32 = 0x2 | 0x4;   // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE, as the shell's handlers expect
+    // a folder's path can have been put together with forward slashes, which the shell does not always take
+    let target = if url.contains("://") { url.to_string() } else { url.replace('/', "\\") };
+    // on a thread of its own: a slow browser start must not hold up the window
+    std::thread::spawn(move || {
+        let file: Vec<u16> = target.encode_utf16().chain([0]).collect();
+        let null = std::ptr::null_mut::<c_void>();
+        // SAFETY: the struct is laid out as the Windows headers define it, zero where unused, and `file` outlives the call.
+        unsafe {
+            let com = CoInitializeEx(null, APARTMENT);
+            let mut info = ShellExecuteInfoW { size: std::mem::size_of::<ShellExecuteInfoW>() as u32, mask: NO_ASYNC, hwnd: null, verb: std::ptr::null(), file: file.as_ptr(), params: std::ptr::null(), dir: std::ptr::null(), show: SHOW_NORMAL,
+                inst: null, id_list: null, class: std::ptr::null(), key_class: null, hot_key: 0, icon: null, process: null };
+            // the address itself is not logged: the browser script's link carries a session token
+            if ShellExecuteExW(&mut info) == 0 { pd_filter::net::log(&format!("open: Windows could not open a link or folder ({})", std::io::Error::last_os_error())); }
+            if com >= 0 { CoUninitialize(); }
+        }
+    });
 }
 
 /// Where a card's tooltip goes (its top-left): below or above the card, else beside it, in the first place where it fits on the screen without covering the card. Above is tried
