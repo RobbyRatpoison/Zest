@@ -279,7 +279,16 @@ fn main() {
                 }
             }
             // a sign-in that finishes without a page load (a script setting a cookie) is caught by looking at the jar every so often
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => { if let Some(v) = check_cookies(&current_url, authed) { out(true, "value", &v); } }
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                if let Some(v) = check_cookies(&current_url, authed) {
+                    // the cookies are only the first half when a `then` step follows: go on to it, as after a page load
+                    let next = if let Done::Cookies { then: Some(t), .. } = &done_now { Some((t.url.clone(), t.done.clone())) } else { None };
+                    match next {
+                        Some((u, d)) => { trace(&format!("  signed in; now asking {} for the token", bare(&u))); done_now = d; current_url.clear(); let _ = webview.load_url(&u); }
+                        None => out(true, "value", &v),
+                    }
+                }
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(Ev::Cancel) => out(false, "error", "closed"),
             _ => {}
         }

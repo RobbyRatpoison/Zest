@@ -15,8 +15,9 @@ use std::time::Duration;
 
 const IDENTITY_URL: &str = "https://gateway.ea.com/proxy/identity/pids/me";
 const JUNO_API: &str = "https://service-aggregation-layer.juno.ea.com/graphql";
-const TOKEN_PAGE_SIGNED_IN: &str = "https://accounts.ea.com/connect/auth?client_id=ORIGIN_JS_SDK&response_type=token&redirect_uri=nucleus:rest&prompt=none";
 const TOKEN_PAGE: &str = "https://accounts.ea.com/connect/auth?client_id=ORIGIN_JS_SDK&response_type=token&redirect_uri=nucleus:rest";   // no prompt=none: a signed-out browser gets EA's sign-in page and then the token, not a login_required answer
+/// Where ea.com itself sends someone to sign in (its home page asks the same address with `prompt=none`). The older `www.ea.com/login` stopped existing in December 2026.
+const WEB_LOGIN: &str = "https://accounts.ea.com/connect/auth?client_id=DX_DROP_JS_WEB_APP&response_type=token&redirect_uri=https%3A%2F%2Fwww.ea.com%2Fstatic-pages%2Fauth.html";
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 QtWebEngine/5.8.0";
 
 const ENTITLEMENTS_QUERY: &str = "query getEntitlements($limit: Int, $next: String) { me { ownedGameProducts(locale: \"DEFAULT\" entitlementEnabled: true storefronts: [EA] type: [DIGITAL_FULL_GAME, PACKAGED_FULL_GAME] platforms: [PC] paging: { limit: $limit, next: $next }) { next items { originOfferId product { baseItem { gameType } } } } } }";
@@ -58,11 +59,14 @@ pub fn slug_candidates(short: &str) -> Vec<String> {
     v
 }
 
+/// An address an earlier sync stored whose page EA has since taken down (Generals and Zero Hour): searched for instead.
+const GONE: &str = "command-and-conquer/command-and-conquer-generals";
+
 /// A game's page from the slug the sync stored: the listed one, else a slug that already names a series (the sync saw that page answer).
 /// A short slug that is not listed may lead nowhere, so such a game is searched for instead.
 pub fn game_page(slug: &str) -> Option<String> {
     let name = slug.rsplit('/').next().filter(|n| !n.is_empty())?;
-    let path = crate::store_pages::ea_path(name).or_else(|| slug.contains('/').then(|| slug.to_string()))?;
+    let path = crate::store_pages::ea_path(name).or_else(|| (slug.contains('/') && slug != GONE).then(|| slug.to_string()))?;
     Some(format!("https://www.ea.com/games/{path}"))
 }
 
@@ -246,11 +250,12 @@ impl LibrarySource for EaSource {
     /// The sign-in window opens ea.com's own login (what Playnite's EA plugin does; the token page's login is the one EA's bot check refused in an embedded browser). Once signed in,
     /// the window hands back accounts.ea.com's cookies and `auth_complete` asks the token page for the token with them.
     fn paste_login_kept(&self) -> bool { false }   // the sign-in window works (confirmed live 2026-11-22)
-    fn web_login_url(&self) -> Option<String> { Some("https://www.ea.com/login".into()) }
+    fn web_login_url(&self) -> Option<String> { Some(WEB_LOGIN.into()) }
     fn web_login_done(&self) -> Option<serde_json::Value> {
-        // part one: ea.com's own sign-in ends on its home page (its session cookie appears); part two: the same window asks the token page, which answers with the token as text
-        Some(serde_json::json!({"kind": "cookies", "url": "https://accounts.ea.com/", "names": ["PIM-SESSION-ID"], "url_not_contains": "signin.ea.com",
-            "then": {"url": TOKEN_PAGE_SIGNED_IN, "done": {"kind": "body", "url_contains": "accounts.ea.com/connect/auth", "text_contains": "access_token"}}}))
+        // part one: ea.com's own sign-in ends on a blank page of its own (`auth.html`; which cookies it leaves differs, so any do); part two: the same window asks the token
+        // page, which answers with the token as text. Asked without `prompt=none`, so a session EA does not accept there shows its sign-in form, not a dead end
+        Some(serde_json::json!({"kind": "cookies", "url": "https://accounts.ea.com/", "names": ["*"], "url_contains": "www.ea.com/static-pages/auth.html",
+            "then": {"url": TOKEN_PAGE, "done": {"kind": "body", "url_contains": "accounts.ea.com/connect/auth", "text_contains": "access_token"}}}))
     }
     fn auth_begin(&self) -> Result<AuthBegin, String> {
         Ok(AuthBegin { url: TOKEN_PAGE.into(), placeholder: "Paste the access_token (or the whole page text)".into(), instructions: vec![
@@ -364,6 +369,55 @@ mod tests {
     use crate::net::{NetError, Response};
     fn tmpdir(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("zest_ea_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); std::fs::write(d.join("config.json"), "{\"other\": 1}").unwrap(); d }
     fn cx(d: &PathBuf) -> SourceCtx { let h: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new()); SourceCtx { http: h.clone(), steam: Arc::new(crate::steamclient::Steam::new(h, None, 10.0)), root: d.clone(), db: d.join("games.db"), today: "2026-11-04".into(), appinfo: Arc::new(|_| Default::default()), account_id: None } }
+    /// Against a real account: does the whole library still sync, with art and grant dates? `ZEST_REAL_DIR` = a COPY of the data folder, whose EA games are removed first so all count as new.
+    /// `cargo test -p pd-filter real_ea_sync -- --ignored --nocapture`
+    #[test] #[ignore] fn real_ea_sync() {
+        let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));
+        if let Some(v) = crate::secrets::platform_vault() { crate::secrets::install(v); }
+        assert!(dir.starts_with(std::env::temp_dir()), "only on a copy in the temp folder");
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), dir.clone(), db.clone());
+        println!("signed in: {}", s.auth_status().map(|a| a.connected).unwrap_or(false));
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let had: Vec<(String, String)> = c.prepare("SELECT platform_id, name FROM games WHERE platform = 'ea_app'").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+        c.execute("DELETE FROM games WHERE platform = 'ea_app'", []).unwrap();
+        let mut x = cx(&dir); x.db = db;
+        let mut got: Vec<GameRecord> = vec![];
+        println!("sync: {:?}", s.sync(&x, &mut |r| got.extend(r), &Cancel::new()));
+        for (id, n) in &had { if !got.iter().any(|g| &g.platform_id == id) { println!("  in the library, not in the answer: {n} [{id}]"); } }
+        for g in &got { if !had.iter().any(|(id, _)| id == &g.platform_id) { println!("  new: {} [{}]", g.name, g.platform_id); } }
+        println!("library {}, answer {}, without a slug {}", had.len(), got.len(), got.iter().filter(|g| g.slug.is_none()).count());
+        let token = s.token().unwrap();
+        let ids: Vec<String> = got.iter().map(|g| g.platform_id.clone()).collect();
+        let d = s.details_for(&token, &ids);
+        println!("art: {} of {} tall, {} wide", d.iter().filter(|d| !d.vert_url.is_empty()).count(), d.len(), d.iter().filter(|d| !d.horiz_url.is_empty()).count());
+        let dates = s.dates(&token, &s.get("pid").unwrap_or_default());
+        println!("dates: {} of {}", ids.iter().filter(|i| dates.contains_key(*i)).count(), ids.len());
+    }
+    /// Read-only, against a real account: what EA's service says about starting and downloading each EA game of the library (the program to start, the
+    /// builds, whether it hands out a download address). `ZEST_REAL_DIR` = a COPY of the data folder; the token is read from the keyring and never printed.
+    /// `cargo test -p pd-filter real_ea_launch_facts -- --ignored --nocapture`
+    #[test] #[ignore] fn real_ea_launch_facts() {
+        let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));
+        if let Some(v) = crate::secrets::platform_vault() { crate::secrets::install(v); }
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), dir, db.clone());
+        let Some(token) = s.token() else { println!("not signed in to EA (or the sign-in has expired)"); return };
+        let c = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ids: Vec<String> = c.prepare("SELECT platform_id FROM games WHERE platform = 'ea_app' ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        let q = "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id contentId displayName isDownloadable executePathOverride executeParameters installCheckOverride installationDirectory dipManifestRelativePath gameLauncherURL downloadPackageType downloads { downloadType version buildLiveDate } } }";
+        let d = match s.juno(&token, q, json!({"offerIds": ids})) { Ok(d) => d, Err(e) => { println!("offers: {e}"); return } };
+        for o in d["legacyOffers"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+            let id = text(o, "offerId");
+            println!("\n{} [{id}] content {} downloadable {}", text(o, "displayName"), text(o, "contentId"), o["isDownloadable"]);
+            for k in ["executePathOverride", "executeParameters", "installCheckOverride", "installationDirectory", "dipManifestRelativePath", "gameLauncherURL", "downloadPackageType"] { if !text(o, k).is_empty() { println!("  {k}: {}", text(o, k)); } }
+            let builds = s.juno(&token, "query q($offerId: String!) { availableBuilds(offerId: $offerId) { buildId downloadType gameVersion buildLiveDate } }", json!({"offerId": id})).unwrap_or(Value::Null);
+            let live = builds["availableBuilds"].as_array().and_then(|b| b.iter().find(|b| text(b, "downloadType") == "LIVE"));
+            println!("  live build: {}", live.map_or("none".into(), |b| format!("{} ({})", text(b, "gameVersion"), text(b, "buildLiveDate"))));
+            let url = live.and_then(|b| s.juno(&token, "query q($offerId: String!, $buildId: String) { downloadUrl(offerId: $offerId, buildId: $buildId) { url } }", json!({"offerId": id, "buildId": text(b, "buildId")})).ok());
+            println!("  download address: {}", url.is_some_and(|u| !text(&u["downloadUrl"], "url").is_empty()));   // the address is signed: say only that there is one
+        }
+    }
     fn golden() -> Value { serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ea_golden.json")).unwrap()).unwrap() }
     fn ok(body: Value) -> Result<Response, NetError> { Ok(Response { status: 200, retry_after: None, body: body.to_string() }) }
 
@@ -514,10 +568,13 @@ mod page_tests {
     #[test]
     fn a_short_slug_finds_the_page_under_its_series() {
         assert_eq!(game_page("dragon-age-2").as_deref(), Some("https://www.ea.com/games/dragon-age/dragon-age-2"));
-        assert_eq!(game_page("titanfall").as_deref(), Some("https://www.ea.com/games/titanfall/titanfall"));
-        assert_eq!(game_page("peggle").as_deref(), Some("https://www.ea.com/games/peggle"));
+        assert_eq!(game_page("titanfall"), None, "a page EA took down is searched for");
+        assert_eq!(game_page("peggle"), None);
         assert_eq!(game_page("new-series/new-game").as_deref(), Some("https://www.ea.com/games/new-series/new-game"));
-        assert_eq!(game_page("theme-hospital"), None);
+        assert_eq!(game_page("theme-hospital").as_deref(), Some("https://www.ea.com/games/theme/theme-hospital"));
+        assert_eq!(game_page("dead-space-classic").as_deref(), Some("https://www.ea.com/games/dead-space/dead-space-classic"));
+        assert_eq!(game_page("steamworld-dig"), None);
+        assert_eq!(game_page(super::GONE), None);
         assert_eq!(game_page(""), None);
     }
 }
