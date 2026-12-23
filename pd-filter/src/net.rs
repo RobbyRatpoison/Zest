@@ -35,6 +35,8 @@ pub trait Http: Send + Sync {
     fn get_final(&self, url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<(Response, String), NetError> { self.get(url, headers, timeout).map(|r| (r, url.to_string())) }
     /// GET a binary body (images): (status, bytes), at most 40 MB. Default: not supported.
     fn get_bytes(&self, _url: &str, _headers: &[(&str, &str)], _timeout: Duration) -> Result<(u16, Vec<u8>), NetError> { Err(NetError("binary GET not supported".into())) }
+    /// GET a small binary body with the answer's headers (a signed file whose signature is a header): (status, headers, bytes). Default: not supported.
+    fn get_bytes_raw(&self, _url: &str, _headers: &[(&str, &str)], _timeout: Duration) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError> { Err(NetError("binary GET not supported".into())) }
     /// GET a large body piece by piece (a game download): `on_head(status, length)` decides whether to go on (false stops cleanly), `on_chunk` gets each piece (false stops, e.g. cancelled).
     /// Redirects are followed; there is no overall time limit, only a connect and a read-stall limit. Default: not supported.
     fn get_stream(&self, _url: &str, _headers: &[(&str, &str)], _on_head: &mut dyn FnMut(u16, Option<u64>) -> bool, _on_chunk: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), NetError> { Err(NetError("streaming GET not supported".into())) }
@@ -65,6 +67,21 @@ impl Http for UreqHttp {
         for n in resp.headers_names() { for v in resp.all(&n) { hs.push((n.clone(), v.to_string())); } }
         let body = resp.into_string().map_err(|e| NetError(format!("reading the answer: {}", strip_urls(&e.to_string()))))?;
         Ok(Raw { status, headers: hs, body })
+    }
+    fn get_bytes_raw(&self, url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError> {
+        use std::io::Read;
+        let mut req = self.agent_nr.get(url).timeout(timeout);
+        for (k, v) in headers { req = req.set(k, v); }
+        let resp = match req.call() {
+            Ok(r) => r, Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => return Err(NetError(format!("{:?}{}", t.kind(), t.message().map(|m| format!(": {}", strip_urls(m))).unwrap_or_default()))),
+        };
+        let status = resp.status();
+        let mut hs = vec![];
+        for n in resp.headers_names() { for v in resp.all(&n) { hs.push((n.clone(), v.to_string())); } }
+        let mut b = vec![];
+        resp.into_reader().take(1 << 20).read_to_end(&mut b).map_err(|e| NetError(format!("reading the answer: {}", strip_urls(&e.to_string()))))?;
+        Ok((status, hs, b))
     }
     fn post_form_raw(&self, url: &str, headers: &[(&str, &str)], form: &[(&str, &str)], timeout: Duration) -> Result<Raw, NetError> {
         let mut req = self.agent_nr.post(url).timeout(timeout);

@@ -13,6 +13,7 @@ scraper = { version = "0.20", default-features = false }
 html-escape = "0.2"
 ring = "0.17"
 des = "0.8"
+aes = "0.8"
 cbc = "0.1"
 flate2 = "1"
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }

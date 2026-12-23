@@ -28,7 +28,7 @@ const NOT_CONNECTED: &str = "Not connected. Please connect your Amazon account f
 fn pause(ms: u64) { if !cfg!(test) { std::thread::sleep(Duration::from_millis(ms)); } }
 fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 fn hex(b: &[u8], upper: bool) -> String { b.iter().map(|x| if upper { format!("{x:02X}") } else { format!("{x:02x}") }).collect() }
-fn b64url(b: &[u8]) -> String {
+pub(super) fn b64url(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut o = String::new();
     for c in b.chunks(3) {
@@ -38,7 +38,7 @@ fn b64url(b: &[u8]) -> String {
     o
 }
 fn sha256(b: &[u8]) -> Vec<u8> { ring::digest::digest(&ring::digest::SHA256, b).as_ref().to_vec() }
-fn random(n: usize) -> Result<Vec<u8>, String> { use ring::rand::SecureRandom; let mut v = vec![0u8; n]; ring::rand::SystemRandom::new().fill(&mut v).map_err(|_| "No source of randomness".to_string())?; Ok(v) }
+pub(super) fn random(n: usize) -> Result<Vec<u8>, String> { use ring::rand::SecureRandom; let mut v = vec![0u8; n]; ring::rand::SystemRandom::new().fill(&mut v).map_err(|_| "No source of randomness".to_string())?; Ok(v) }
 fn to_i64(v: &Value) -> Option<i64> { match v { Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)), Value::String(s) => s.trim().parse().ok(), _ => None } }
 
 // ---------------------------------------------------------------- pure helpers (checked against the Python)

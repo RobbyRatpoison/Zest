@@ -361,8 +361,9 @@ impl PluginsDialog {
                             if ui.checkbox(&mut on, egui::RichText::new("Sync this library when Zest starts").size(0.82 * r).color(ui_kit::TEXT())).changed() { out = PluginsOut::StartupSync(p.id().to_string(), on); }
                         }
                         if let Some(mut on) = p.native_install_choice() {
-                            if ui.checkbox(&mut on, egui::RichText::new("Download games with Zest (no Epic Games Launcher needed)").size(0.82 * r).color(ui_kit::TEXT())).changed() { out = PluginsOut::NativeInstall(p.id().to_string(), on); }
-                            ui.label(ui_kit::muted("New: Launch on a game that is not installed downloads it straight from Epic into the games folder below, and starts it with your Epic login (in Wine or Proton outside Windows). Games the Epic Games Launcher already installed keep starting through it.", 0.72 * r));
+                            let ea = p.id() == "ea_app";
+                            if ui.checkbox(&mut on, egui::RichText::new(if ea { "Download games with Zest (no EA App needed)" } else { "Download games with Zest (no Epic Games Launcher needed)" }).size(0.82 * r).color(ui_kit::TEXT())).changed() { out = PluginsOut::NativeInstall(p.id().to_string(), on); }
+                            ui.label(ui_kit::muted(if ea { "Experimental: Launch on a game that is not installed downloads it straight from EA into the games folder below, and starts it with your EA sign-in in Wine or Proton. EA does not support playing without its app, so use this at your own risk, online above all. Games whose anti-cheat needs the EA App, and games it already installed, still use it." } else { "New: Launch on a game that is not installed downloads it straight from Epic into the games folder below, and starts it with your Epic login (in Wine or Proton outside Windows). Games the Epic Games Launcher already installed keep starting through it." }, 0.72 * r));
                         }
                         if let Some(dir) = p.games_dir() {
                             ui.horizontal(|ui| {

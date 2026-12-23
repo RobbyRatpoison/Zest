@@ -1,16 +1,18 @@
 //! EA App as a library source (port of PlayDate's `plugins/ea_app/ea.py`). Sign-in is a pasted access token (EA's token page, a redirect address or the bare token); the library is
 //! the account's owned PC base games from EA's Juno GraphQL service, named with their store slug, content id (a game granted under two offer ids is imported once) and art,
-//! with the date each was granted from the identity gateway. The token is an implicit-grant one: about four hours, no refresh, so an expired token means connecting again.
-//! Install, launch and uninstall only open the EA App (as in PlayDate, which tried a native launch and removed it); install detection reads the Wine prefix's registry and
+//! with the date each was granted from the identity gateway. The website's token lasts about four hours and cannot be renewed, so it is traded once for the EA App's own kind of
+//! sign-in (`renewable`): three days, renewed quietly with a token that lasts 60 days and is replaced at every renewal. When EA refuses the trade, the four-hour token is used as before.
+//! Install, launch and uninstall open the EA App, unless Zest downloads EA games itself (Linux, opt-in: `ea_install.rs`, `ea_play.rs`); install detection reads the Wine prefix's registry and
 //! `installerdata.xml` files (`ea_manifest.rs`). The install watcher is not built: the scan runs at start and after a sync.
-use super::{Action, AuthBegin, AuthStatus, Caps, GameRef, InstalledRow, Launch, LibrarySource, SourceCtx};
+use super::{Action, AuthBegin, AuthStatus, Caps, GameRef, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
+use super::ea_install as ei;
 use crate::importer::GameRecord;
 use crate::net::{log, Cancel, Http};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const IDENTITY_URL: &str = "https://gateway.ea.com/proxy/identity/pids/me";
@@ -18,7 +20,15 @@ const JUNO_API: &str = "https://service-aggregation-layer.juno.ea.com/graphql";
 const TOKEN_PAGE: &str = "https://accounts.ea.com/connect/auth?client_id=ORIGIN_JS_SDK&response_type=token&redirect_uri=nucleus:rest";   // no prompt=none: a signed-out browser gets EA's sign-in page and then the token, not a login_required answer
 /// Where ea.com itself sends someone to sign in (its home page asks the same address with `prompt=none`). The older `www.ea.com/login` stopped existing in December 2026.
 const WEB_LOGIN: &str = "https://accounts.ea.com/connect/auth?client_id=DX_DROP_JS_WEB_APP&response_type=token&redirect_uri=https%3A%2F%2Fwww.ea.com%2Fstatic-pages%2Fauth.html";
-const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 QtWebEngine/5.8.0";
+/// The EA App's own public client, the one other open-source EA launchers use too (the secret ships inside the EA App and inside EA's games, so it protects nothing).
+pub(super) const APP_CLIENT: &str = "JUNO_PC_CLIENT";
+const APP_SECRET: &str = "4mRLtYMb6vq9qglomWEaT4ChxsXWcyqbQpuBNfMPOYOiDmYYQmjuaBsF2Zp0RyVeWkfqhE9TuGgAw7te";
+const APP_REDIRECT: &str = "qrc:///html/login_successful.html";
+pub(super) const AUTH_URL: &str = "https://accounts.ea.com/connect/auth";
+const TOKEN_URL: &str = "https://accounts.ea.com/connect/token";
+/// A sign-in with less than this left is renewed (it lasts three days). Until it runs out it still works, so a renewal that fails for want of a network costs nothing.
+const RENEW_BEFORE: i64 = 24 * 3600;
+pub(super) const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 QtWebEngine/5.8.0";
 
 const ENTITLEMENTS_QUERY: &str = "query getEntitlements($limit: Int, $next: String) { me { ownedGameProducts(locale: \"DEFAULT\" entitlementEnabled: true storefronts: [EA] type: [DIGITAL_FULL_GAME, PACKAGED_FULL_GAME] platforms: [PC] paging: { limit: $limit, next: $next }) { next items { originOfferId product { baseItem { gameType } } } } } }";
 const GAMES_QUERY: &str = "query getOffers($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id contentId } gameProducts(offerIds: $offerIds, locale: \"DEFAULT\") { items { id originOfferId gameSlug baseItem { title keyArt { largestImage { path } } packArt { largestImage { path } } } } } }";
@@ -116,6 +126,22 @@ pub fn entitlement_dates(body: &Value) -> std::collections::HashMap<String, i64>
     out
 }
 
+/// A value in the address EA redirects to (`qrc:///html/login_successful.html?code=...`, `#access_token=...`). EA's sign-in page instead means there is none.
+pub(super) fn redirect_value(location: &str, name: &str) -> Option<String> {
+    let q = location.split_once(['?', '#'])?.1;
+    let v = q.split(['&', '#', '?']).find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v))?;
+    let v = super::epic::percent_decode(v);
+    (!v.is_empty()).then_some(v)
+}
+/// A signed-in session of the EA App's kind, as `connect/token` answers it.
+struct Session { access: String, refresh: String, life: i64 }
+fn session(body: &str) -> Option<Session> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let (access, refresh) = (text(&v, "access_token").to_string(), text(&v, "refresh_token").to_string());
+    let life = v["expires_in"].as_i64().or_else(|| v["expires_in"].as_str()?.parse().ok()).unwrap_or(3600);
+    (!access.is_empty()).then_some(Session { access, refresh, life })
+}
+
 // ---------------------------------------------------------------- the source
 
 /// `_find_wine_exe`: `EADesktop.exe` (or another program) inside the EA App's folder in the prefix: the non-versioned `EA Desktop/EA Desktop/` first, then any versioned folder except `compatibility32`.
@@ -145,16 +171,72 @@ pub fn app_running(procs: &[(u32, String)]) -> bool {
     procs.iter().any(|(_, prog)| { let l = prog.to_lowercase(); l.contains("eadesktop.exe") || l.contains("ealocalhostsvc") || l.contains("eabackgroundservice") })
 }
 
-pub struct EaSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf }
+pub struct EaSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, /// When a renewal last failed: not asked again for a while (every cover download wants a token).
+    renewal_failed: Mutex<i64> }
 
 impl EaSource {
-    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { EaSource { http, config_dir, db } }
+    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { EaSource { http, config_dir, db, renewal_failed: Mutex::new(0) } }
     fn get(&self, key: &str) -> Option<String> { crate::account::plugin_secret_get(&self.config_dir, "ea_app", key).filter(|v| !v.is_empty()) }
     fn expires_at(&self) -> i64 {
         std::fs::read_to_string(self.config_dir.join("config.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["ea_app"]["expires_at"].as_i64()).unwrap_or(0)
     }
-    /// The token while it is good (no refresh exists for this kind), else None.
-    fn token(&self) -> Option<String> { let t = self.get("access_token")?; (now() < self.expires_at() - 60).then_some(t) }
+    /// The saved token while it is good.
+    fn saved_token(&self) -> Option<String> { let t = self.get("access_token")?; (now() < self.expires_at() - 60).then_some(t) }
+    /// Signed in, as far as the files say (no network): a token that is good, or the means to renew it.
+    fn connected(&self) -> bool { self.saved_token().is_some() || self.get("refresh_token").is_some() }
+    /// A good token, renewed first when its time is nearly up (asks EA, so not on the window's thread), else None.
+    fn token(&self) -> Option<String> {
+        let fresh = || self.saved_token().filter(|_| self.expires_at() - now() > RENEW_BEFORE);
+        if let Some(t) = fresh() { return Some(t); }
+        // one renewal at a time: each replaces the token the next one needs
+        static RENEWING: Mutex<()> = Mutex::new(());
+        let _g = RENEWING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = fresh() { return Some(t); }
+        let saved = self.saved_token();
+        if now() - *self.renewal_failed.lock().unwrap_or_else(|e| e.into_inner()) < 600 { return saved; }
+        let renewed = match (self.get("refresh_token"), &saved) {
+            (Some(refresh), _) => match self.app_token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)]) {
+                Ok(mut n) => {
+                    if self.get("refresh_token").as_deref() != Some(refresh.as_str()) { return self.saved_token(); }   // signed out, or in again, meanwhile
+                    if n.refresh.is_empty() { n.refresh = refresh; }
+                    log("EA: sign-in renewed");
+                    Some(n)
+                }
+                // refused (not merely unreachable): this renewal token is no good any more, so EA shows as signed out once the current token ends
+                Err(Some(status)) if matches!(status, 400 | 401 | 403) => { log(&format!("EA: the sign-in could not be renewed (HTTP {status})")); let _ = self.set("refresh_token", ""); None }
+                Err(e) => { log(&format!("EA: the sign-in was not renewed now ({})", e.map_or("no answer".into(), |s| format!("HTTP {s}")))); None }
+            },
+            // a sign-in from before Zest could renew them, still good: traded without asking for a new sign-in
+            (None, Some(t)) => self.renewable(t).filter(|_| self.get("access_token").as_deref() == Some(t.as_str())),
+            (None, None) => return None,
+        };
+        let Some(n) = renewed else { *self.renewal_failed.lock().unwrap_or_else(|e| e.into_inner()) = now(); return saved };
+        if self.save_session(&n).is_err() { log("EA: the renewed sign-in could not be saved"); }
+        Some(n.access)
+    }
+    fn set(&self, k: &str, v: &str) -> Result<(), String> { crate::account::plugin_secret_set(&self.config_dir, "ea_app", k, Some(v)).map_err(|_| "Could not save the sign-in".to_string()) }
+    fn save_session(&self, n: &Session) -> Result<(), String> {
+        self.set("refresh_token", &n.refresh)?; self.set("access_token", &n.access)?;
+        crate::account::plugin_number_set(&self.config_dir, "ea_app", "expires_at", now() + n.life).map_err(|_| "Could not save the sign-in".to_string())
+    }
+    /// `connect/token` as the EA App asks it. Err(Some(status)) = EA refused, Err(None) = no usable answer.
+    fn app_token(&self, form: &[(&str, &str)]) -> Result<Session, Option<u16>> {
+        let mut f = form.to_vec(); f.extend([("client_id", APP_CLIENT), ("client_secret", APP_SECRET)]);
+        let r = self.http.post_form_raw(TOKEN_URL, &[("User-Agent", UA)], &f, Duration::from_secs(20)).map_err(|_| None)?;
+        if r.status != 200 { return Err(Some(r.status)); }
+        session(&r.body).ok_or(None)
+    }
+    /// The website's token traded for a sign-in that can be renewed: a one-time code for the EA App's client, then its token. EA asks for no details of this PC for it.
+    fn renewable(&self, token: &str) -> Option<Session> {
+        use super::amazon_games::{b64url, random};
+        let verifier = b64url(&random(32).ok()?);
+        let challenge = b64url(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+        let url = format!("{AUTH_URL}?client_id={APP_CLIENT}&response_type=code&locale=en_US&code_challenge={challenge}&code_challenge_method=S256&access_token={}", crate::net::enc(token));
+        let r = self.http.get_raw(&url, &[("User-Agent", UA)], Duration::from_secs(20)).ok()?;
+        let Some(code) = r.header_all("location").first().and_then(|l| redirect_value(l, "code")) else { log(&format!("EA: no renewable sign-in (HTTP {})", r.status)); return None };
+        let form = [("grant_type", "authorization_code"), ("code", code.as_str()), ("code_verifier", verifier.as_str()), ("redirect_uri", APP_REDIRECT), ("token_format", "JWS")];
+        match self.app_token(&form) { Ok(n) if !n.refresh.is_empty() => Some(n), Ok(_) => None, Err(e) => { log(&format!("EA: no renewable sign-in ({})", e.map_or("no answer".into(), |s| format!("HTTP {s}")))); None } }
+    }
     fn headers<'a>(token: &'a str, auth: &'a [String; 3]) -> Vec<(&'a str, &'a str)> {
         let _ = token;
         vec![("Accept", "application/json"), ("X-Origin-Platform", "Win32"), ("Origin", "https://www.ea.com"), ("User-Agent", UA), ("Authorization", &auth[0]), ("AuthToken", &auth[1]), ("X-AuthToken", &auth[2])]
@@ -199,6 +281,65 @@ impl EaSource {
         }
         short.to_string()
     }
+    /// Does Zest download EA games itself? Only when chosen, and only on Linux (on Windows the EA App runs as it should).
+    fn native_on(&self) -> bool { cfg!(target_os = "linux") && crate::installdir::plugin_flag(&self.config_dir, "ea_app", "native_install").unwrap_or(false) }
+    fn native_dir(&self) -> PathBuf { crate::installdir::games_dir(&self.config_dir, "ea_app", crate::installdir::default_dir("EA Games", "EA Games")) }
+    fn native_prefix(&self, appid: i64) -> PathBuf { self.native_dir().join(".prefixes").join(appid.to_string()) }
+    /// The folder of a game Zest downloaded, by what Zest left in it.
+    fn native_game(g: &GameRef) -> Option<PathBuf> { let d = PathBuf::from(g.install_path.as_deref().filter(|p| !p.is_empty())?); ei::read_marker(&d).map(|_| d) }
+    fn native_install(&self, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
+        let token = self.token().ok_or("Connect your EA account (Plugins) to download EA games")?;
+        let name = g.name.clone();
+        progress(&format!("{name}: asking EA for the download"), 0, 0);
+        let id = g.platform_id.as_str();
+        let d = self.juno(&token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { contentId displayName executePathOverride executeParameters } }", json!({"offerIds": [id]}))?;
+        let offer = d["legacyOffers"].get(0).cloned().unwrap_or(Value::Null);
+        let content = Some(text(&offer, "contentId")).filter(|c| !c.is_empty()).unwrap_or(&g.appname).to_string();
+        if content.is_empty() || !content.bytes().all(|b| b.is_ascii_alphanumeric()) { return Err(format!("EA does not say enough about {name} to install it here. Install it with the EA App instead.")); }
+        // Battlelog's games start from a website, which starts the EA App
+        if text(&offer, "executePathOverride").contains("://") { return Err(format!("{name} starts through a website that needs the EA App. Install it with the EA App instead.")); }
+        let builds = self.juno(&token, "query q($offerId: String!) { availableBuilds(offerId: $offerId) { buildId downloadType gameVersion } }", json!({"offerId": id}))?;
+        let build = builds["availableBuilds"].as_array().and_then(|b| b.iter().find(|b| text(b, "downloadType") == "LIVE")).map(|b| text(b, "buildId").to_string()).ok_or_else(|| format!("EA has no download of {name} for this account"))?;
+        let address = || -> Result<String, String> {
+            let u = self.juno(&token, "query q($offerId: String!, $buildId: String) { downloadUrl(offerId: $offerId, buildId: $buildId) { url } }", json!({"offerId": id, "buildId": build}))?;
+            Some(text(&u["downloadUrl"], "url").to_string()).filter(|u| u.starts_with("https://") || u.starts_with("http://")).ok_or_else(|| "EA gave no address for the download".to_string())
+        };
+        let dir = Self::native_game(g).unwrap_or_else(|| super::folder::install_folder(&self.db, &self.native_dir(), g.appid, &g.name, &g.appname));
+        crate::installdir::check_writable(&dir)?;
+        let fresh = ei::read_marker(&dir).is_none();
+        log(&format!("EA install: {name:?} into {}", dir.display()));
+        let t = std::time::Instant::now();
+        let mb = super::folder::mb;
+        match ei::download(&*self.http, &address, &dir, &build, &|| cancel.is_set(), &mut |a, b| progress(&format!("Downloading {name}: {} of {} MB", mb(a), mb(b)), a, b)) {
+            Ok(()) => log(&format!("EA install: {name:?} downloaded in {} s", t.elapsed().as_secs())),
+            // a cancel removes what was downloaded (never an installed game); any other stop keeps it, so installing again continues
+            Err(e) if e == "Cancelled" => { if fresh { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
+            Err(e) if e.contains("EA App") => { if fresh { let _ = std::fs::remove_dir(&dir); } return Err(e); }
+            Err(e) => return Err(format!("{e}. Install again to continue where it stopped.")),
+        }
+        let xml = std::fs::read(super::ea_manifest::manifest_path(&dir.to_string_lossy())).map_err(|_| "The download has no setup file".to_string())?;
+        let s = ei::read_setup(&xml, text(&offer, "executePathOverride"), text(&offer, "executeParameters"))?;
+        let title = Some(text(&offer, "displayName").to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| name.clone());
+        let m = ei::Marker { offer: id.into(), content, title, version: s.version.clone(), build, exe: s.exe.clone(), args: s.args.clone() };
+        progress(&format!("{name}: running the game's own setup (this can take a few minutes)"), 0, 0);
+        let prefix = self.native_prefix(g.appid);
+        let note = ei::set_up(&prefix, &dir, &m, &s).err().map(|e| { log(&format!("EA install: {name:?}: {e}")); format!("Installed {name}, but {} It may not start.", e.replacen("The game's own setup", "its setup", 1) + ".") });
+        ei::finish(&dir, &m)?;
+        log(&format!("EA install: {name:?} done ({} s in all)", t.elapsed().as_secs()));
+        Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(s.exe), note })
+    }
+    /// Starts a game Zest downloaded, through a process of Zest's own that answers the game while it runs (`ea_play.rs`).
+    fn native_launch(&self, g: &GameRef, dir: &Path) -> Result<Launch, String> {
+        let prefix = self.native_prefix(g.appid);
+        if crate::wine::prefix_has_running_process(&prefix) { return Err(format!("{} is already running.", g.name)); }
+        crate::wine::resolve_system()?;
+        let token = self.token().ok_or("Connect your EA account (Plugins) to play EA games Zest downloaded")?;
+        let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: self.get("pid").unwrap_or_default(), name: self.get("display_name").unwrap_or_default() };
+        let me = std::env::current_exe().map_err(|e| format!("Zest could not find its own program: {e}"))?;
+        let env = vec![(super::ea_play::ORDER_VAR.to_string(), Some(order.to_text()))];
+        let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ea-play".into()], dir: None, env };
+        Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {}...", g.name)), spawn]), record: true })
+    }
     fn prefix(&self) -> Option<PathBuf> { super::rockstar::prefix_setting(&self.config_dir, "ea_app") }
     /// `_open_ea_app`: start the EA App (natively on Windows, in its Wine prefix on Linux) and tell the user to finish there. An app that is already open is not started again.
     fn open_app(&self, verb: &str, name: &str) -> Result<Action, String> {
@@ -235,7 +376,11 @@ impl EaSource {
 impl LibrarySource for EaSource {
     fn id(&self) -> &str { "ea_app" }
     fn label(&self) -> &str { "EA App" }
-    fn caps(&self) -> Caps { Caps { auth: true, sync: true, art: true, store_page: true, purchase_dates: true, launch: true, uninstall: true, installed_scan: true, ..Default::default() } }
+    fn caps(&self) -> Caps { Caps { auth: true, sync: true, art: true, store_page: true, purchase_dates: true, launch: true, uninstall: true, installed_scan: true, install: self.native_on(), ..Default::default() } }
+    fn native_install_choice(&self) -> Option<bool> { cfg!(target_os = "linux").then(|| self.native_on()) }
+    fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ea_app", "native_install", on) }
+    fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
+    fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> { self.native_install(g, progress, cancel) }
     fn purchase_dates(&self, cx: &SourceCtx, appids: &[i64]) -> Result<Vec<(i64, Option<i64>)>, String> {
         let token = self.token().ok_or("Not connected to EA: please connect again")?;
         let dates = self.dates(&token, &self.get("pid").unwrap_or_default());
@@ -244,7 +389,7 @@ impl LibrarySource for EaSource {
     }
 
     fn auth_status(&self) -> Result<AuthStatus, String> {
-        let ok = self.token().is_some();
+        let ok = self.connected();
         Ok(AuthStatus { connected: ok, username: ok.then(|| self.get("display_name").unwrap_or_else(|| "EA Account".into())) })
     }
     /// The sign-in window opens ea.com's own login (what Playnite's EA plugin does; the token page's login is the one EA's bot check refused in an embedded browser). Once signed in,
@@ -261,7 +406,7 @@ impl LibrarySource for EaSource {
         Ok(AuthBegin { url: TOKEN_PAGE.into(), placeholder: "Paste the access_token (or the whole page text)".into(), instructions: vec![
             "Sign in at ea.com in your browser first.".into(),
             "The page that opens shows a short piece of text with an access_token in it. Copy all of it (or just the token).".into(),
-            "Paste it below. The token lasts about four hours; connect again when it runs out.".into()] })
+            "Paste it below.".into()] })
     }
     fn auth_complete(&self, value: &str) -> Result<AuthStatus, String> {
         let (tok, exp) = parse_token_input(value);
@@ -288,10 +433,10 @@ impl LibrarySource for EaSource {
                 .and_then(|uri| get(&format!("https://gateway.ea.com/proxy/identity{uri}"))).and_then(|v| v["persona"]["displayName"].as_str().map(String::from)).unwrap_or_default();
         }
         if name.is_empty() { name = pid.clone(); }
-        let set = |k: &str, v: &str| crate::account::plugin_secret_set(&self.config_dir, "ea_app", k, Some(v)).map_err(|_| "Could not save the sign-in".to_string());
-        set("access_token", &tok)?; set("refresh_token", "")?; set("display_name", &name)?; set("pid", &pid)?;
-        crate::account::plugin_number_set(&self.config_dir, "ea_app", "expires_at", now() + life).map_err(|_| "Could not save the sign-in".to_string())?;
-        log("EA: connected");
+        let kept = self.renewable(&tok);
+        log(if kept.is_some() { "EA: connected" } else { "EA: connected, for this token's own life only" });
+        self.save_session(&kept.unwrap_or(Session { access: tok, refresh: String::new(), life }))?;
+        self.set("display_name", &name)?; self.set("pid", &pid)?;
         self.auth_status()
     }
     fn auth_disconnect(&self) -> Result<(), String> { crate::account::plugin_remove(&self.config_dir, "ea_app").map_err(|_| "Could not save".to_string()) }
@@ -358,9 +503,15 @@ impl LibrarySource for EaSource {
     /// EA's Cleanup.exe guts a game folder and leaves the folder itself, so the whole subtree is watched (PlayDate's watcher did the same).
     fn watch_paths(&self) -> Vec<(PathBuf, bool)> { if cfg!(windows) { vec![] } else { self.prefix().map(|p| vec![(p.join("drive_c/Program Files/EA Games"), true)]).unwrap_or_default() } }
 
-    /// Install, launch and uninstall are all "open the EA App": it does the work (the same approach as Lutris).
-    fn launch(&self, g: &GameRef) -> Result<Launch, String> { self.open_app(if g.installed { "Play" } else { "Install" }, &g.name).map(|action| Launch { action, record: false }) }
-    fn uninstall(&self, g: &GameRef) -> Result<Action, String> { self.open_app("Uninstall", &g.name) }
+    /// A game Zest downloaded is Zest's own business; for all others install, launch and uninstall are "open the EA App" (the same approach as Lutris).
+    fn launch(&self, g: &GameRef) -> Result<Launch, String> {
+        if let Some(dir) = Self::native_game(g).filter(|_| g.installed) { return self.native_launch(g, &dir); }
+        self.open_app(if g.installed { "Play" } else { "Install" }, &g.name).map(|action| Launch { action, record: false })
+    }
+    fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
+        if let Some(dir) = Self::native_game(g) { return Ok(Action::RemoveInstall { delete: crate::installdir::is_inside(&dir, &self.native_dir()), dir: dir.to_string_lossy().to_string() }); }
+        self.open_app("Uninstall", &g.name)
+    }
 }
 
 #[cfg(test)]
@@ -369,15 +520,68 @@ mod tests {
     use crate::net::{NetError, Response};
     fn tmpdir(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("zest_ea_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); std::fs::write(d.join("config.json"), "{\"other\": 1}").unwrap(); d }
     fn cx(d: &PathBuf) -> SourceCtx { let h: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new()); SourceCtx { http: h.clone(), steam: Arc::new(crate::steamclient::Steam::new(h, None, 10.0)), root: d.clone(), db: d.join("games.db"), today: "2026-11-04".into(), appinfo: Arc::new(|_| Default::default()), account_id: None } }
+    #[test] fn zest_downloads_ea_games_only_when_chosen_and_starts_only_its_own() {
+        let d = std::env::temp_dir().join(format!("zest_ea_native_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("Games/Mine")).unwrap(); std::fs::create_dir_all(d.join("Theirs")).unwrap();
+        let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), d.join("games.db"));
+        assert!(!s.caps().install && s.games_dir().is_none(), "off until chosen");
+        s.set_native_install(true).unwrap(); crate::installdir::set_games_dir(&d, "ea_app", &d.join("Games").to_string_lossy()).unwrap();
+        assert_eq!((s.caps().install, s.native_install_choice()), if cfg!(target_os = "linux") { (true, Some(true)) } else { (false, None) });
+        let g = |p: &str| GameRef { appid: -5, name: "Mine".into(), installed: true, install_path: Some(d.join(p).to_string_lossy().into()), ..Default::default() };
+        assert!(EaSource::native_game(&g("Games/Mine")).is_none(), "a folder without Zest's marker is the EA App's");
+        ei::finish(&d.join("Games/Mine"), &ei::Marker { content: "1".into(), exe: "a.exe".into(), ..Default::default() }).unwrap();
+        assert_eq!(EaSource::native_game(&g("Games/Mine")), Some(d.join("Games/Mine"))); assert!(EaSource::native_game(&g("Theirs")).is_none());
+        #[cfg(target_os = "linux")] assert!(matches!(s.uninstall(&g("Games/Mine")), Ok(Action::RemoveInstall { delete: true, .. })));
+        // still Zest's when the choice is taken back
+        s.set_native_install(false).unwrap(); assert!(!s.caps().install && EaSource::native_game(&g("Games/Mine")).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// Against a real account: downloads, sets up and starts one game, all in `ZEST_EA_GAMES` (run it under a display of its own). `ZEST_REAL_DIR` as below; `ZEST_EA_NAME` = the game;
+    /// `ZEST_EA_SECONDS` = how long it may stay open.
+    #[test] #[ignore] fn real_ea_install() {
+        let v = |k: &str| std::env::var(k).expect(k);
+        let (dir, games) = (PathBuf::from(v("ZEST_REAL_DIR")), PathBuf::from(v("ZEST_EA_GAMES")));
+        assert!(dir.starts_with(std::env::temp_dir()), "only on a copy in the temp folder");
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring");
+        let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
+        crate::net::set_logger(|m| println!("{m}"));
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let http: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new());
+        let s = EaSource::new(http.clone(), dir.clone(), db.clone());
+        std::fs::create_dir_all(&games).unwrap();
+        crate::installdir::set_plugin_flag(&dir, "ea_app", "native_install", true).unwrap(); crate::installdir::set_games_dir(&dir, "ea_app", &games.to_string_lossy()).unwrap();
+        assert!(s.caps().install && s.games_dir().as_deref() == Some(games.as_path()));
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let mut g = c.query_row("SELECT appid, name, platform_id, COALESCE(platform_appname,'') FROM games WHERE platform='ea_app' AND name LIKE ?1", [v("ZEST_EA_NAME")], |r| Ok(GameRef { appid: r.get(0)?, name: r.get(1)?, platform_id: r.get(2)?, appname: r.get(3)?, ..Default::default() })).unwrap();
+        let mut last = String::new();
+        let i = s.install(&cx(&dir), &g, &mut |m, _, _| if last != m { last = m.into(); }, &Cancel::new()).unwrap();
+        println!("last progress: {last}\ninstalled {} ({:?}), note {:?}", i.install_path, i.executable, i.note);
+        g.installed = true; g.install_path = Some(i.install_path.clone());
+        let Action::Many(l) = s.launch(&g).unwrap().action else { panic!() };
+        let Some(Action::Spawn { args, env, .. }) = l.into_iter().last() else { panic!() };
+        assert_eq!(args, ["--ea-play"]);
+        let order = super::super::ea_play::Order::from_text(env[0].1.as_deref().unwrap()).unwrap();
+        let prefix = PathBuf::from(&order.prefix);
+        let t = std::thread::spawn(move || super::super::ea_play::run(http, order));
+        let secs: u64 = v("ZEST_EA_SECONDS").parse().unwrap(); let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < secs && !t.is_finished() { std::thread::sleep(std::time::Duration::from_millis(500)); }
+        println!("still running after {} s: {}", start.elapsed().as_secs(), !t.is_finished());
+        for (_, p) in crate::wine::prefix_processes(&prefix) { println!("  {p}"); }
+        if !t.is_finished() { crate::wine::end_session(&prefix).unwrap(); }
+        println!("the run said {:?}", t.join().unwrap());
+        assert!(matches!(s.uninstall(&g), Ok(Action::RemoveInstall { delete: true, .. })));
+    }
     /// Against a real account: does the whole library still sync, with art and grant dates? `ZEST_REAL_DIR` = a COPY of the data folder, whose EA games are removed first so all count as new.
     /// `cargo test -p pd-filter real_ea_sync -- --ignored --nocapture`
     #[test] #[ignore] fn real_ea_sync() {
         let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));
-        if let Some(v) = crate::secrets::platform_vault() { crate::secrets::install(v); }
         assert!(dir.starts_with(std::env::temp_dir()), "only on a copy in the temp folder");
+        // the sign-in is read from the keyring and kept in memory from there: a renewal here must not replace the one the real app uses
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring");
+        let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
         let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
         let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), dir.clone(), db.clone());
         println!("signed in: {}", s.auth_status().map(|a| a.connected).unwrap_or(false));
+        println!("usable for {} h; renewable: {}", { let _ = s.token(); (s.expires_at() - now()) / 3600 }, s.get("refresh_token").is_some());
         let c = rusqlite::Connection::open(&db).unwrap();
         let had: Vec<(String, String)> = c.prepare("SELECT platform_id, name FROM games WHERE platform = 'ea_app'").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
         c.execute("DELETE FROM games WHERE platform = 'ea_app'", []).unwrap();
@@ -484,6 +688,44 @@ mod tests {
         assert_eq!(s.art_urls(&g).len(), 0, "this fake offers no art");
         s.auth_disconnect().unwrap(); assert!(!s.auth_status().unwrap().connected);
         let cfg: Value = serde_json::from_str(&std::fs::read_to_string(d.join("config.json")).unwrap()).unwrap(); assert!(cfg.get("ea_app").is_none() && cfg["other"] == 1);
+    }
+    /// EA's sign-in service: a code for a good token, a session for the code, a new one for each renewal.
+    struct Renewing { calls: std::sync::Mutex<Vec<String>>, refuse: std::sync::atomic::AtomicU16 }
+    impl Http for Renewing {
+        fn get(&self, url: &str, h: &[(&str, &str)], t: Duration) -> Result<Response, NetError> { Fake.get(url, h, t) }
+        fn get_raw(&self, url: &str, _h: &[(&str, &str)], _t: Duration) -> Result<crate::net::Raw, NetError> {
+            assert!(url.starts_with(AUTH_URL) && url.contains("code_challenge=") && !url.contains("pc_sign"), "no details of this PC are sent");
+            Ok(crate::net::Raw { status: 302, headers: vec![("Location".into(), "qrc:///html/login_successful.html?code=one%2Dtime&x=1".into())], body: String::new() })
+        }
+        fn post_form_raw(&self, _u: &str, _h: &[(&str, &str)], form: &[(&str, &str)], _t: Duration) -> Result<crate::net::Raw, NetError> {
+            let f = |k: &str| form.iter().find(|(n, _)| *n == k).map_or("", |(_, v)| *v).to_string();
+            let mut c = self.calls.lock().unwrap(); c.push(if f("grant_type") == "refresh_token" { f("refresh_token") } else { f("code") });
+            let status = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
+            if status == 1 { return Err(NetError("offline".into())); }
+            if status > 1 { return Ok(crate::net::Raw { status, headers: vec![], body: "{}".into() }); }
+            Ok(crate::net::Raw { status: 200, headers: vec![], body: json!({"access_token": format!("app{}", c.len()), "refresh_token": format!("renew{}", c.len()), "expires_in": 259199}).to_string() })
+        }
+    }
+    #[test] fn a_sign_in_is_renewed_without_asking_again() {
+        let d = tmpdir("renew"); let http = Arc::new(Renewing { calls: Default::default(), refuse: 0.into() });
+        let ends = |at: i64| crate::account::plugin_number_set(&d, "ea_app", "expires_at", now() + at).unwrap();
+        let s = EaSource::new(http.clone(), d.clone(), d.join("g.db"));
+        assert!(s.auth_complete("abc").unwrap().connected);
+        assert_eq!((s.token().as_deref(), s.expires_at() > now() + 250_000), (Some("app1"), true), "the website's four-hour token was traded");
+        ends(3600); assert_eq!((s.token().as_deref(), s.token().as_deref()), (Some("app2"), Some("app2")), "renewed once, with the token the last answer gave");
+        ends(-10); assert!(s.auth_status().unwrap().connected, "can still be renewed"); assert_eq!(s.token().as_deref(), Some("app3"));
+        assert_eq!(*http.calls.lock().unwrap(), ["one-time", "renew1", "renew2"]);
+        // no network: the token that still works is used, and EA is not asked again at once
+        http.refuse.store(1, std::sync::atomic::Ordering::SeqCst); ends(3600);
+        assert_eq!((s.token().as_deref(), s.token().as_deref(), http.calls.lock().unwrap().len()), (Some("app3"), Some("app3"), 4));
+        assert!(s.get("refresh_token").is_some());
+        // EA refuses: signed out once the token has run out
+        let s = EaSource::new(http.clone(), d.clone(), d.join("g.db")); http.refuse.store(400, std::sync::atomic::Ordering::SeqCst); ends(-10);
+        assert!(s.token().is_none() && !s.auth_status().unwrap().connected);
+        // a sign-in saved by an older Zest is traded the first time it is used
+        http.refuse.store(0, std::sync::atomic::Ordering::SeqCst); let s = EaSource::new(http.clone(), d.clone(), d.join("g.db"));
+        s.set("access_token", "old").unwrap(); ends(9000);
+        assert_eq!((s.token().as_deref().map(|t| t.starts_with("app")), s.get("refresh_token").is_some()), (Some(true), true));
     }
     #[test] fn an_expired_token_is_not_a_connection() {
         let d = tmpdir("exp"); let s = EaSource::new(Arc::new(Fake), d.clone(), d.join("g.db"));

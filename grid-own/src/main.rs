@@ -1205,7 +1205,9 @@ impl HomeState {
         match a {
             A::OpenUrl(u) => open_url(&u),
             A::Spawn { program, args, dir, env } => {
-                let sandboxed = pd_filter::sandbox::in_flatpak();
+                // Zest's own helper lives in the sandbox (and starts the game on the host itself)
+                let own = args.first().is_some_and(|a| a == "--ea-play");
+                let sandboxed = pd_filter::sandbox::in_flatpak() && !own;
                 let (prog_run, args_run) = pd_filter::sandbox::wrap(&program, &args, dir.as_deref(), &env, sandboxed);
                 let mut cmd = std::process::Command::new(&prog_run);
                 cmd.args(&args_run).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
@@ -1216,6 +1218,13 @@ impl HomeState {
                 match cmd.spawn() {
                     // a game that dies within a second with an error is told about (PlayDate's `check_launch`); one still running or finished cleanly is left alone
                     Ok(mut child) => { let q = self.late_notices.clone(); let wake = self.companion_ctx.clone(); let name = std::path::Path::new(&program).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(program.clone());
+                        // Zest's own helper: its lines go to the log, and why a game did not start (which can take a while to turn out) is shown
+                        if own { std::thread::spawn(move || {
+                            if let Some(e) = child.stderr.take() { use std::io::BufRead; for l in std::io::BufReader::new(e).split(b'\n').map_while(Result::ok) {
+                                let l = String::from_utf8_lossy(&l).to_string();
+                                match l.strip_prefix(EA_PLAY_FAILED) { Some(why) => { pd_filter::net::log(&format!("EA play: {why}")); if let Ok(mut v) = q.lock() { v.push(why.to_string()); } if let Some(c) = &wake { c.request_repaint(); } } None => pd_filter::net::log(&l) }
+                            } }
+                            let _ = child.wait(); }); return; }
                         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1000));
                             match child.try_wait() {
                                 Ok(Some(st)) => { if !st.success() {
@@ -6509,6 +6518,8 @@ impl ApplicationHandler for Shell {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) { if let Some(o) = self.own.as_mut() { o.about_to_wait(el) } else if let Some(s) = self.setup.as_mut() { s.about_to_wait(el) } }
 }
 
+/// How the `--ea-play` process says why a game did not start.
+const EA_PLAY_FAILED: &str = "zest-error: ";
 fn main() {
     // `zest --version`: the self-updater asks a downloaded program this before it swaps anything
     if std::env::args().nth(1).as_deref() == Some("--version") { println!("Zest {}", pd_filter::updater::VERSION); return; }
@@ -6525,6 +6536,16 @@ fn main() {
             let r = if setup { pd_filter::selfupdate::begin_setup_update(&root, std::path::Path::new(&a[2]), &a[3]) } else { pd_filter::selfupdate::install(&root, std::path::Path::new(&a[2]), &a[3]) };
             match r { Ok(()) => { println!("{}", if setup { "installer started" } else { "swapped" }); return; } Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
         }
+    }
+    // `zest --ea-play`: starts an EA game Zest downloaded and answers it until it ends (pd_filter::sources::ea_play); what to start is in the environment
+    if std::env::args().nth(1).as_deref() == Some("--ea-play") {
+        // Zest may close while the game runs, and then nobody reads this: a line that cannot be written is dropped
+        pd_filter::net::set_logger(|m| { use std::io::Write; let _ = writeln!(std::io::stderr(), "{m}"); });
+        let order = std::env::var(pd_filter::sources::ea_play::ORDER_VAR).ok().and_then(|o| pd_filter::sources::ea_play::Order::from_text(&o));
+        std::env::remove_var(pd_filter::sources::ea_play::ORDER_VAR);
+        let r = match order { Some(o) => pd_filter::sources::ea_play::run(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), o), None => Err("nothing to start".into()) };
+        if let Err(e) = r { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
+        return;
     }
     // `zest --zest-watch <exe> <old copy> <data folder> <old pid> <version>`: the update supervisor (pd_filter::selfupdate), started by the old program
     {

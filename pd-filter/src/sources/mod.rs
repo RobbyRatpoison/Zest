@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub mod amazon_games;
 pub mod battle_net;
 pub mod ea_app;
+pub mod ea_install;
+pub mod ea_play;
 pub mod ea_manifest;
 pub mod epic;
 pub mod epic_install;

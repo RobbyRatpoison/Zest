@@ -244,6 +244,17 @@ pub fn session_action(exe: &Path, prefix: &Path, args: &[String]) -> Result<Acti
     spawn_action(&Runtime::Wine { wine }, &home, exe, args, cwd, prefix, std::env::var_os("WAYLAND_DISPLAY").is_some())
 }
 
+/// Ends the session in the prefix with the wineserver of the Proton (or Wine) it was started with: one of another version cannot.
+pub fn end_session(prefix: &Path) -> Result<(), String> {
+    let wine = match resolve_system() {
+        Ok(Runtime::Umu { proton, .. }) | Ok(Runtime::ProtonScript { proton }) => proton.path.parent().and_then(|d| ["files/bin", "dist/bin"].iter().map(|b| d.join(b).join("wine64")).find(|w| w.parent().is_some_and(|b| b.join("wineserver").is_file()))),
+        Ok(Runtime::Wine { wine }) => Some(wine), Err(_) => None,
+    };
+    end_prefix_session(prefix, wine.as_deref())
+}
+/// The prefix's `C:` drive: Proton's own script keeps the real prefix in `pfx`, umu and Wine do not (umu's `pfx` leads back to the prefix).
+pub fn c_drive(prefix: &Path) -> PathBuf { let p = prefix.join("pfx/drive_c"); if p.is_dir() { p } else { prefix.join("drive_c") } }
+
 /// Like `launch_action_args`, but a live session in the prefix is ended first (the client of a store whose window cannot be told anything while it runs), unless `busy` says one of
 /// its processes is a game that must not be killed. For the Battle.net client: its window closes to the tray and the session stays alive, so a launch would otherwise be refused.
 pub fn launch_action_restarting(exe: &Path, prefix: &Path, args: &[String], busy: &dyn Fn(&[(u32, String)]) -> Option<String>) -> Result<Action, String> {

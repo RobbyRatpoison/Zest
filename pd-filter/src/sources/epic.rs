@@ -42,7 +42,7 @@ fn keyword_query() -> String { format!("query keywordStoreQuery($keywords: Strin
 
 // ---------------------------------------------------------------- pure helpers (identical to epic.py, see tests/epic_golden.rs)
 
-fn percent_decode(s: &str) -> String {
+pub(super) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes(); let mut out = vec![]; let mut i = 0;
     while i < b.len() {
         match b[i] {

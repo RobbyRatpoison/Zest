@@ -15,7 +15,8 @@ Sharper covers, and Windows links that open the right page.
 
 ### Other stores
 - Linux and Mac: Epic games install without the Epic launcher by default.
-- EA App: signing in works again.
+- Linux: EA games can install without the EA App (experimental, off by default).
+- EA App: signing in works again, and stays signed in for weeks.
 - EA App: store links work again after EA moved pages.
 
 ### Other

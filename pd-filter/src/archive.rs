@@ -22,9 +22,10 @@ fn le32(b: &[u8], o: usize) -> u64 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2
 #[cfg(unix)] fn set_mode(p: &Path, mode: u32) { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode & 0o7777)); }
 #[cfg(not(unix))] fn set_mode(_: &Path, _: u32) {}
 
-struct Entry { name: String, method: u64, flags: u64, comp: u64, size: u64, offset: u64, mode: Option<u32>, is_dir: bool, is_link: bool }
+#[derive(Clone)]
+pub(crate) struct Entry { pub name: String, method: u64, flags: u64, crc: u32, pub comp: u64, pub size: u64, pub offset: u64, mode: Option<u32>, pub is_dir: bool, pub is_link: bool }
 
-fn zip_entries<R: Read + Seek>(f: &mut R) -> Result<Vec<Entry>, String> {
+pub(crate) fn zip_entries<R: Read + Seek>(f: &mut R) -> Result<Vec<Entry>, String> {
     let len = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     let tail_len = len.min(65_557) as usize;
     f.seek(SeekFrom::Start(len - tail_len as u64)).map_err(|e| e.to_string())?;
@@ -73,10 +74,35 @@ fn zip_entries<R: Read + Seek>(f: &mut R) -> Result<Vec<Entry>, String> {
         let unix = (made_by >> 8) == 3;
         let mode = unix.then(|| (ext >> 16) as u32).filter(|m| *m != 0);
         let kind = mode.map(|m| m & 0o170000);
-        out.push(Entry { is_dir: name.ends_with('/') || name.ends_with('\\') || kind == Some(0o040000), is_link: kind == Some(0o120000), name, method, flags, comp, size, offset: offset + delta, mode });
+        out.push(Entry { is_dir: name.ends_with('/') || name.ends_with('\\') || kind == Some(0o040000), is_link: kind == Some(0o120000), name, method, flags, crc: le32(&cd, p + 16) as u32, comp, size, offset: offset + delta, mode });
         p += 46 + nl + el + cl;
     }
     Ok(out)
+}
+
+/// Writes one entry to `dest` (its folder is made), checked against the archive's checksum. `on` is told of every piece written; false stops with Err("Cancelled").
+/// For an archive that is read from somewhere else than a file (a store's server).
+pub(crate) fn extract_checked<R: Read + Seek>(f: &mut R, e: &Entry, dest: &Path, on: &dyn Fn(u64) -> bool) -> Result<(), String> {
+    if e.flags & 1 != 0 { return Err("This zip archive is password protected".into()); }
+    let io = |x: std::io::Error| x.to_string();
+    f.seek(SeekFrom::Start(e.offset)).map_err(io)?;
+    let mut lh = [0u8; 30]; f.read_exact(&mut lh).map_err(io)?;
+    if lh[..4] != [0x50, 0x4b, 0x03, 0x04] { return Err("The zip archive is damaged".into()); }
+    f.seek(SeekFrom::Current((le16(&lh, 26) + le16(&lh, 28)) as i64)).map_err(io)?;
+    let data = f.take(e.comp);
+    let mut body: Box<dyn Read + '_> = match e.method { 0 => Box::new(data), 8 => Box::new(flate2::read::DeflateDecoder::new(data)), m => return Err(format!("This zip archive uses a compression Zest cannot unpack (method {m})")) };
+    if let Some(d) = dest.parent() { std::fs::create_dir_all(d).map_err(io)?; }
+    let mut out = std::fs::File::create(dest).map_err(|x| format!("Could not write {}: {x}", dest.display()))?;
+    let (mut crc, mut buf) = (flate2::Crc::new(), vec![0u8; 256 * 1024]);
+    loop {
+        let n = body.read(&mut buf).map_err(|x| format!("Could not unpack {}: {x}", e.name))?;
+        if n == 0 { break; }
+        crc.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|x| format!("Could not write {}: {x}", dest.display()))?;
+        if !on(n as u64) { return Err("Cancelled".into()); }
+    }
+    if crc.sum() != e.crc { return Err(format!("{} did not arrive intact", e.name)); }
+    Ok(())
 }
 
 /// The names of the entries in a zip file (directories included as they are written).

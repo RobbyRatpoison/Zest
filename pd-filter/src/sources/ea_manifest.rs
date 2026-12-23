@@ -122,18 +122,21 @@ pub fn install_dirs(prefix: &Path, reg: &Registry) -> Vec<String> {
 /// The text of the elements called `name` (no namespace) in an `installerdata.xml`, each stripped, like Python's `{el.text.strip() for el in root.iter(name) if el.text}`
 /// (an element's text is what comes before its first child). `None` when the file is missing or not well-formed XML.
 fn manifest_texts(path: &Path, names: &[&str]) -> Option<Vec<String>> {
-    let bytes = std::fs::read(path).ok()?;
-    let text: String = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        let le = bytes[0] == 0xFF;
-        let u: Vec<u16> = bytes[2..].chunks(2).filter(|c| c.len() == 2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
-        String::from_utf16_lossy(&u)
-    } else { String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes)).into_owned() };
+    let text = manifest_text(&std::fs::read(path).ok()?);
     let doc = roxmltree::Document::parse(&text).ok()?;
     Some(doc.descendants().filter(|n| n.is_element() && n.tag_name().namespace().is_none() && names.contains(&n.tag_name().name()))
         .filter_map(|n| n.text()).filter(|t| !t.is_empty()).map(|t| t.trim().to_string()).collect())
 }
+/// An `installerdata.xml` as text: UTF-16 with a byte order mark, or UTF-8.
+pub fn manifest_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let le = bytes[0] == 0xFF;
+        let u: Vec<u16> = bytes[2..].chunks(2).filter(|c| c.len() == 2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&u)
+    } else { String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).into_owned() }
+}
 
-fn manifest_path(install_dir: &str) -> PathBuf { case_insensitive_join(Path::new(install_dir), "__Installer/installerdata.xml") }
+pub fn manifest_path(install_dir: &str) -> PathBuf { case_insensitive_join(Path::new(install_dir), "__Installer/installerdata.xml") }
 
 /// `find_manifest_path_by_content_id`: (install folder, manifest) of the install whose manifest lists this content id (exact match, never by title).
 pub fn find_by_content_id(prefix: &Path, reg: &Registry, content_id: &str) -> Option<(String, String)> {
