@@ -1223,7 +1223,8 @@ fn draw_pie_reference(buf: &mut [u32], stride: usize, cx: f32, cy: f32, r: f32, 
 
 // ---------------------------------------------------------------- covers
 
-type Key = (i64, u32);
+/// A game and the size (width, height) its cover is decoded at.
+type Key = (i64, (u32, u32));
 /// Decoded covers are kept up to this many bytes; the least recently shown go first (a card on screen asks every frame, so it stays).
 const COVER_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
@@ -1259,7 +1260,7 @@ impl Covers {
         Covers { cache: HashMap::new(), latest: HashMap::new(), tick: std::cell::Cell::new(0), bytes: 0, missing: HashSet::new(), pending: HashSet::new(), blank_since: HashMap::new(), queue, rx, root, stamps: HashMap::new(), stale: HashSet::new() }
     }
     /// The best image we have for this card right now (exact size, else another size to scale).
-    pub fn get(&self, appid: i64, w: u32) -> Option<Arc<Pixels>> {
+    pub fn get(&self, appid: i64, w: (u32, u32)) -> Option<Arc<Pixels>> {
         let key = if self.cache.contains_key(&(appid, w)) { (appid, w) } else { *self.latest.get(&appid)? };
         let (px, used) = self.cache.get(&key)?;
         self.tick.set(self.tick.get() + 1);
@@ -1287,8 +1288,8 @@ impl Covers {
             else { self.stale.extend(keys); }
         }
     }
-    pub fn exact(&self, appid: i64, w: u32) -> bool { self.cache.contains_key(&(appid, w)) }
-    pub fn request(&mut self, appid: i64, w: u32) {
+    pub fn exact(&self, appid: i64, w: (u32, u32)) -> bool { self.cache.contains_key(&(appid, w)) }
+    pub fn request(&mut self, appid: i64, w: (u32, u32)) {
         // already decoded: asking for it again counts as using it, so a cover held ready beside a shelf is not the first to go when the cache is trimmed
         if let Some((_, used)) = self.cache.get(&(appid, w)) { if !self.stale.contains(&(appid, w)) { self.tick.set(self.tick.get() + 1); used.set(self.tick.get()); return; } }
         if self.missing.contains(&appid) || !self.pending.insert((appid, w)) { return; }
@@ -1297,9 +1298,9 @@ impl Covers {
     }
     pub fn pending(&self) -> usize { self.pending.len() }
     /// A card that is sliding in has no cover yet: remember since when, and say so in the log once.
-    pub fn note_blank(&mut self, appid: i64, w: u32) {
+    pub fn note_blank(&mut self, appid: i64, w: (u32, u32)) {
         if self.blank_since.contains_key(&appid) { return; }
-        pd_filter::net::log(&format!("home: sliding card {appid} has no cover yet (width {w}; decoded at that width: {}, decoding: {}, waiting: {}, kept: {} covers, {} MB, other widths of it: {}, marked missing: {})", self.cache.contains_key(&(appid, w)), self.pending.contains(&(appid, w)), self.pending.len(), self.cache.len(), self.bytes / 1048576, self.latest.contains_key(&appid), self.missing.contains(&appid)));
+        pd_filter::net::log(&format!("home: sliding card {appid} has no cover yet (size {w:?}; decoded at that size: {}, decoding: {}, waiting: {}, kept: {} covers, {} MB, other sizes of it: {}, marked missing: {})", self.cache.contains_key(&(appid, w)), self.pending.contains(&(appid, w)), self.pending.len(), self.cache.len(), self.bytes / 1048576, self.latest.contains_key(&appid), self.missing.contains(&appid)));
         self.blank_since.insert(appid, Instant::now());
     }
     /// Apply finished decodes; true if anything changed.
@@ -1328,16 +1329,18 @@ impl Covers {
     }
 }
 
-fn decode(root: &Path, appid: i64, w: u32) -> Option<Pixels> {
-    let h = w * 3 / 2;
+fn decode(root: &Path, appid: i64, (w, h): (u32, u32)) -> Option<Pixels> {
     let f = std::fs::File::open(root.join(format!("static/img/library/vertical/{appid}.jpg"))).ok()?;
     let mut dec = jpeg_decoder::Decoder::new(std::io::BufReader::new(f));
-    dec.scale((w * 85 / 100).max(1) as u16, (h * 85 / 100).max(1) as u16).ok()?;
+    let info = { dec.read_info().ok()?; dec.info()? };
+    // the decoder stops at the first of its sizes that reaches EITHER side: ask for the whole picture's size when it covers the card, so neither side comes out too small
+    let (rw, rh) = grid_core::covering(info.width as u32, info.height as u32, w, h);
+    dec.scale(rw.min(u16::MAX as u32) as u16, rh.min(u16::MAX as u32) as u16).ok()?;
     let px = dec.decode().ok()?;
     let info = dec.info()?;
     let rgb = match info.pixel_format { jpeg_decoder::PixelFormat::RGB24 => px, jpeg_decoder::PixelFormat::L8 => px.iter().flat_map(|&v| [v, v, v]).collect(), _ => return None };
     let img = image::RgbImage::from_raw(info.width as u32, info.height as u32, rgb)?;
-    let small = image::DynamicImage::ImageRgb8(img).resize_to_fill(w, h, image::imageops::FilterType::Triangle).to_rgba8();
+    let small = image::DynamicImage::ImageRgb8(img).resize_to_fill(w, h, image::imageops::FilterType::CatmullRom).to_rgba8();
     Some(Pixels { w: w as usize, h: h as usize, px: small.as_raw().chunks_exact(4).map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32).collect() })
 }
 
@@ -1415,7 +1418,7 @@ pub fn prefetch_neighbours(boxes: &[ShelfBox], data: &HomeData, pos: &HashMap<us
     for b in boxes {
         let (Some(c0), Some(sh)) = (b.cards.first(), data.shelves.get(b.idx)) else { continue };
         if b.fit == 0 || sh.games.len() <= b.fit { continue; }   // nothing can slide in
-        let w = (c0.w as f32 * 0.95).round() as u32;
+        let w = rest_art(c0);
         // the window the slide passes over: from where the cards are now to where they are going, whichever side that is
         let now = pos.get(&b.idx).copied().unwrap_or(b.off as f32).round().max(0.0) as usize;
         let (first, last) = (b.off.min(now), b.off.max(now));
@@ -1434,6 +1437,12 @@ pub fn prefetch_neighbours(boxes: &[ShelfBox], data: &HomeData, pos: &HashMap<us
 pub fn paint_cards(buf: &mut [u32], bg: &[u32], stride: usize, boxes: &[ShelfBox], covers: &mut Covers, settled: bool, hover: &HashMap<i64, f32>, outlined: &HashMap<i64, (u8, u8, u8)>) {
     for b in boxes { for c in &b.cards { paint_card(buf, bg, stride, b, c, covers, settled, hover, outlined); } }
 }
+
+/// The cover's size inside a resting card with a status outline: 95% of its box.
+fn rest_size(c: &CardBox) -> (i32, i32) { ((c.w as f32 * 0.95).round() as i32, (c.h as f32 * 0.95).round() as i32) }
+/// The size a resting card's cover is decoded at: with the outline's room, which a card without an outline fills and one with an outline leaves out (`Op::crop`).
+pub fn rest_art(c: &CardBox) -> (u32, u32) { with_spill(rest_size(c)) }
+fn with_spill((w, h): (i32, i32)) -> (u32, u32) { let s = 2 * crate::OUTLINE_W as i32; ((w + s).max(1) as u32, (h + s).max(1) as u32) }
 
 /// The most a card can cover: its whole box (fully grown on hover) plus the outline's room it takes when it has no outline.
 pub fn card_reach(c: &CardBox) -> (i32, i32, i32, i32) {
@@ -1475,7 +1484,7 @@ fn paint_card(buf: &mut [u32], bg: &[u32], stride: usize, b: &ShelfBox, c: &Card
     // without a status outline the cover takes the outline's room too
     let spill = if outlined.contains_key(&c.appid) { 0 } else { crate::OUTLINE_W as i32 };
     let (ix, iy, iw, ih) = (ix - spill, iy - spill, iw + 2 * spill, ih + 2 * spill);
-    let w = (c.w as f32 * 0.95).round() as u32;   // covers are decoded at the resting size
+    let w = if grow > 0.0 { with_spill((c.w, c.h)) } else { rest_art(c) };   // a hovered card gets its cover at the grown size; until that is decoded the resting one is scaled
     if settled || b.clip.is_some() { covers.request(c.appid, w); }   // a sliding card needs its image now, not once the slide is over
     let img = covers.get(c.appid, w);
     // a sliding card is cut off at its shelf's content area: what it covered outside is put back
@@ -1487,7 +1496,7 @@ fn paint_card(buf: &mut [u32], bg: &[u32], stride: usize, b: &ShelfBox, c: &Card
     });
     if img.is_none() && b.clip.is_some() { covers.note_blank(c.appid, w); }
     if img.is_none() { map_rect(buf, bg, stride, ix, iy, iw, ih, |p| (shade(p) & 0x00fe_fefe) / 2 + 0x0008_0a12); }
-    paint_op(buf, 0, stride, &Op { x: ix as i64, y: iy as i64, w: iw as i64, h: ih as i64, img });
+    paint_op(buf, 0, stride, &Op { x: ix as i64, y: iy as i64, w: iw as i64, h: ih as i64, crop: crate::OUTLINE_W - spill as i64, img });
     round_corners(buf, stride, ix, iy, iw, ih, crate::spilled_radius(spill), &|i| shade(bg[i]));
     if let (Some((c0, c1)), Some((x0, x1, y0, v))) = (b.clip, saved) {
         let wd = (x1 - x0) as usize;
@@ -1928,6 +1937,7 @@ impl HomeData {
         appids.iter().copied().filter(|a| c.query_row("SELECT 1 FROM games WHERE appid = ?", [a], |_| Ok(())).is_ok()).collect()
     }
 
+    /// Last Played is the day where the user is; a whole-day value is a date someone typed (kept as UTC midnight) and is shown as typed.
     pub fn load_edit(&self, appid: i64) -> Option<EditInfo> {
         use rusqlite::types::ValueRef as V;
         let txt = |v: V| -> String { match v { V::Text(t) => String::from_utf8_lossy(t).into_owned(), V::Integer(i) => i.to_string(), V::Real(f) => format!("{}", f), _ => String::new() } };
@@ -1937,7 +1947,6 @@ impl HomeData {
             let g = |i: usize| -> rusqlite::Result<String> { Ok(txt(r.get_ref(i)?)) };
             let hrs = |i: usize| -> rusqlite::Result<f64> { Ok(match r.get_ref(i)? { V::Integer(v) => v as f64, V::Real(v) => v, _ => 0.0 }) };
             let list = |i: usize| -> rusqlite::Result<Vec<String>> { Ok(split_list(r.get::<_, Option<String>>(i)?)) };
-    /// Last Played is the day where the user is; a whole-day value is a date someone typed (kept as UTC midnight) and is shown as typed.
             let fields = EditFields {
                 name: g(0)?, developers: g(1)?, publishers: g(2)?, release_date: Self::date_text(r.get_ref(3)?), review_score: g(4)?, description: g(5)?,
                 completion_status: { let s = g(6)?; if s.is_empty() { "Never Played".into() } else { s } },
@@ -2074,17 +2083,8 @@ mod recently_played_tests {
         let mut d = load(&dir).unwrap();
         let ids = |d: &HomeData| d.shelves[0].games.iter().map(|g| g.0).collect::<Vec<_>>();
         assert_eq!(ids(&d), [10, 20, -5], "never played is last");
-        assert!(d.record_launch(-5));
-        assert_eq!(ids(&d), [-5, 10, 20]);
-        assert!(d.record_launch(20));
-        assert_eq!(ids(&d), [20, -5, 10]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
         let rev = d.status_rev;
-mod install_shelf_tests {
+        assert!(d.record_launch(-5));
         assert!(d.status_rev > rev && d.info(-5).unwrap().status == "Unfinished", "List view is told to read the status again");
         // Last Played is today where the user is, not in UTC; a date someone typed stays that date
         let today: String = d.conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0)).unwrap();
@@ -2093,6 +2093,15 @@ mod install_shelf_tests {
         w.execute("UPDATE games SET last_played = 1797897600 WHERE appid = 10", []).unwrap();
         assert_eq!(d.load_edit(10).unwrap().fields.last_played, "2026-12-22");
         w.execute("UPDATE games SET last_played = 2000 WHERE appid = 10", []).unwrap();
+        assert_eq!(ids(&d), [-5, 10, 20]);
+        assert!(d.record_launch(20));
+        assert_eq!(ids(&d), [20, -5, 10]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod install_shelf_tests {
     use super::*;
     /// Uninstalling a game takes it off the Installed shelf (and an install scan that finds games puts them on): the real schema, from the dev copy when it exists.
     #[test]

@@ -89,6 +89,17 @@ fn is_filled() -> bool { is_horizontal() && HORIZONTAL_FILL.load(Relaxed) }
 fn view_args() -> &'static [&'static str] { if is_filled() { &["--horizontal", "--fill"] } else if is_horizontal() { &["--horizontal"] } else { &["--vertical"] } }
 /// Card height for a card width in the current shape.
 pub fn card_h(w: u32) -> u32 { if is_horizontal() { (w as f32 * 353.0 / 616.0).round() as u32 } else { w * 3 / 2 } }
+/// A card without a status outline is drawn this much bigger each way (it takes the outline's room), so covers are decoded at that size and an outlined card shows
+/// the cover without this border. Either way each decoded pixel lands on one screen pixel: stretching a cover by a few pixels made it look blurry.
+pub const SPILL: u32 = 3;
+/// The size a cover is decoded at for a card `card_w` wide.
+pub fn art_size(card_w: u32) -> (u32, u32) { (card_w + 2 * SPILL, card_h(card_w) + 2 * SPILL) }
+/// Card-size tiers are named `<TIER><card width>.zpack` and hold covers of `art_size`. Files of the old name (`active`, covers of the bare card size) are deleted.
+const TIER: &str = "card";
+const TIER_QUALITY: u8 = 92;
+fn tier_width(file: &str) -> Option<u32> { file.strip_prefix(TIER)?.strip_suffix(".zpack")?.parse().ok() }
+/// Can a tier made for cards `tier` wide serve cards `want` wide? Only at the exact size, or so much bigger that scaling it down stays sharp.
+fn tier_fits(tier: u32, want: u32) -> bool { tier == want || tier * 4 >= want * 5 }
 fn covers_dir(root: &std::path::Path) -> PathBuf { root.join(if is_horizontal() { "static/img/library/horizontal" } else { "static/img/library/vertical" }) }
 /// A command for the heavy pack and tier builds: run through `nice -n 19` where it exists, so building covers never competes with a game for the CPU.
 fn background(exe: PathBuf) -> std::process::Command {
@@ -184,7 +195,7 @@ fn jpeg_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 fn fit_rgba((sw, sh, px): (u32, u32, Vec<u8>), w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     if sw == w && sh == h { return (w, h, px); }
     let img = image::RgbaImage::from_raw(sw, sh, px).unwrap();
-    (w, h, image::DynamicImage::ImageRgba8(img).resize_to_fill(w, h, image::imageops::FilterType::Triangle).to_rgba8().into_raw())   // an already composed card at a slightly different size: same shape, so a plain resize
+    (w, h, image::DynamicImage::ImageRgba8(img).resize_to_fill(w, h, image::imageops::FilterType::CatmullRom).to_rgba8().into_raw())   // an already composed card at a slightly different size: same shape, so a plain resize
 }
 
 /// Vertical box blur (radius `r` pixels, edges repeat): previews that look like motion blur while scrolling instead of an unloaded image.
@@ -271,9 +282,9 @@ fn find_active_tier(root: &PathBuf) -> Option<Tier> {
     let mut best: Option<u32> = None;
     for e in std::fs::read_dir(packs_dir(root)).ok()?.filter_map(|e| e.ok()) {
         let n = e.file_name().to_string_lossy().to_string();
-        if let Some(w) = n.strip_prefix("active").and_then(|r| r.strip_suffix(".zpack")).and_then(|w| w.parse::<u32>().ok()) { if best.map_or(true, |b| w > b) { best = Some(w); } }
+        if let Some(w) = tier_width(&n) { if best.map_or(true, |b| w > b) { best = Some(w); } }
     }
-    best.and_then(|w| open_tier(root, &format!("active{w}"), w))
+    best.and_then(|w| open_tier(root, &format!("{TIER}{w}"), w))
 }
 
 fn all_appids(root: &PathBuf) -> Vec<i64> {
@@ -302,14 +313,14 @@ fn scale_for<R: std::io::Read>(dec: &mut jpeg_decoder::Decoder<R>, w: u32, h: u3
 }
 
 /// The size an `iw` x `ih` picture has when scaled to cover `w` x `h`.
-fn covering(iw: u32, ih: u32, w: u32, h: u32) -> (u32, u32) {
+pub fn covering(iw: u32, ih: u32, w: u32, h: u32) -> (u32, u32) {
     let f = (w as f64 / iw.max(1) as f64).max(h as f64 / ih.max(1) as f64);
     ((iw as f64 * f).ceil() as u32, (ih as f64 * f).ceil() as u32)
 }
 
 /// The card for a cover in the current shape and fit.
 fn compose(img: &image::DynamicImage, w: u32, h: u32) -> image::RgbImage {
-    if is_filled() { img.resize_to_fill(w, h, image::imageops::FilterType::Triangle).to_rgb8() } else { art::compose_card(img, w, h, is_horizontal()) }
+    if is_filled() { img.resize_to_fill(w, h, image::imageops::FilterType::CatmullRom).to_rgb8() } else { art::compose_card(img, w, h, is_horizontal()) }
 }
 
 fn encode_cover(path: &std::path::Path, w: u32, h: u32, quality: u8) -> Option<Vec<u8>> {
@@ -424,7 +435,7 @@ fn shape(horizontal: bool, fill: bool) -> (&'static [&'static str], &'static str
 pub fn packs_ready(root: &std::path::Path, horizontal: bool, fill: bool) -> bool {
     let d = root.join(shape(horizontal, fill).1);
     std::fs::read_to_string(d.join("pack-format")).map_or(false, |t| t.trim() == PACK_FORMAT) && d.join(format!("{PREVIEW_PACK}.zpack")).exists()
-        && std::fs::read_dir(&d).map_or(false, |r| r.flatten().any(|e| { let n = e.file_name(); let n = n.to_string_lossy(); n.starts_with("active") && n.ends_with(".zpack") }))
+        && std::fs::read_dir(&d).map_or(false, |r| r.flatten().any(|e| { let n = e.file_name(); let n = n.to_string_lossy(); tier_width(&n).is_some() }))
 }
 
 /// Bring one shape's packs (previews and the `width` tier) up to date in child processes, so the app can switch to it without waiting for a first build.
@@ -485,12 +496,13 @@ pub fn run_builder_mode(root: &PathBuf) -> bool {
     if args.iter().any(|a| a == "--build-pack") { update_pack(root, PREVIEW_PACK, TINY_W, card_h(TINY_W), 80); return true; }
     if let Some(i) = args.iter().position(|a| a == "--build-tier") {
         let w: u32 = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(208);
-        update_pack(root, &format!("active{w}"), w, card_h(w), 85);
+        let (aw, ah) = art_size(w);
+        update_pack(root, &format!("{TIER}{w}"), aw, ah, TIER_QUALITY);
         return true;
     }
     if args.iter().any(|a| a == "--update-packs") {
         let mut ids = update_pack(root, PREVIEW_PACK, TINY_W, card_h(TINY_W), 80);
-        if let Some(t) = find_active_tier(root) { ids.extend(update_pack(root, &format!("active{}", t.width), t.width, card_h(t.width), 85)); }
+        if let Some(t) = find_active_tier(root) { let (aw, ah) = art_size(t.width); ids.extend(update_pack(root, &format!("{TIER}{}", t.width), aw, ah, TIER_QUALITY)); }
         ids.sort_unstable(); ids.dedup();
         for id in ids { println!("changed {id}"); }
         return true;
@@ -505,11 +517,6 @@ fn ensure_packs(root: &PathBuf) {
         let _ = background(exe.clone()).arg(root).arg("--build-pack").args(view_args()).status();
         println!("{:<34} {:.1}s (one-time)", "preview pack built", t.elapsed().as_secs_f32());
     }
-    if find_active_tier(root).is_none() {
-        let t = Instant::now();
-        let _ = background(exe.clone()).arg(root).arg("--build-tier").arg("208").args(view_args()).status();
-        println!("{:<34} {:.1}s (one-time)", "default-size tier built", t.elapsed().as_secs_f32());
-    }
 }
 
 // ---------------------------------------------------------------- decoding (worker threads)
@@ -522,11 +529,11 @@ fn rgba_of(img: &image::DynamicImage, w: u32, h: u32) -> (u32, u32, Vec<u8>) {
 
 fn decode(shared: &Shared, covers: &PathBuf, job: &Job) -> Option<(u32, u32, Vec<u8>)> {
     use crate::fileext::FileExt;
-    let (w, h) = (job.width, card_h(job.width));
-    // Smallest pre-sized tier that is at least ~85% of the wanted width: ~1 ms instead of ~10 ms.
+    let (w, h) = art_size(job.width);
+    // A pre-sized tier: ~1 ms instead of ~10 ms.
     {
         let tiers = shared.tiers.read().unwrap();
-        if let Some(t) = tiers.iter().find(|t| t.width * 100 >= w * 85) {
+        if let Some(t) = tiers.iter().find(|t| tier_fits(t.width, job.width)) {
             if let Some(&(off, len)) = t.index.get(&job.appid) {
                 let mut bytes = vec![0u8; len];
                 if t.file.read_exact_at(&mut bytes, off).is_ok() {
@@ -537,8 +544,7 @@ fn decode(shared: &Shared, covers: &PathBuf, job: &Job) -> Option<(u32, u32, Vec
     }
     let f = std::fs::File::open(covers.join(format!("{}.jpg", job.appid))).ok()?;
     let mut dec = jpeg_decoder::Decoder::new(std::io::BufReader::new(f));
-    // Accept up to ~15% upscaling from the nearest DCT scale: far cheaper than the next scale up.
-    scale_for(&mut dec, (w * 85 / 100).max(1), (h * 85 / 100).max(1))?;
+    scale_for(&mut dec, w, h)?;
     let px = dec.decode().ok()?;
     let info = dec.info()?;
     let rgb = match info.pixel_format {
@@ -554,7 +560,7 @@ fn decode(shared: &Shared, covers: &PathBuf, job: &Job) -> Option<(u32, u32, Vec
 /// Placeholder: the 64x96 pack entry smoothly upscaled to the card's size. Cheap, so it runs first.
 fn decode_blur(shared: &Shared, job: &Job) -> Option<(u32, u32, Vec<u8>)> {
     let (sw, sh, px) = preview_rgba(shared, job.appid)?;
-    let (w, h) = (job.width, card_h(job.width));
+    let (w, h) = art_size(job.width);
     let small = image::RgbaImage::from_raw(sw, sh, px)?;
     Some((w, h, image::imageops::resize(&small, w, h, image::imageops::FilterType::Triangle).into_raw()))
 }
@@ -688,15 +694,18 @@ impl<T: Clone + Send + 'static> Core<T> {
         self.shared.pending.lock().unwrap().clear();
     }
 
+    /// Would the tier in use serve the current card size? (No tier, or one for another size: covers are decoded from their files, which is slower.)
+    pub fn tier_ready(&self) -> bool { let w = bucket(self.card_w); self.shared.tiers.read().unwrap().iter().any(|t| tier_fits(t.width, w)) }
+
     /// Start using the tier just built for `width`; older tiers are deleted (at most one is kept).
     pub fn adopt_tier(&mut self, root: &PathBuf, width: u32) {
         if let Ok(rd) = std::fs::read_dir(packs_dir(root)) {
             for e in rd.filter_map(|e| e.ok()) {
                 let n = e.file_name().to_string_lossy().to_string();
-                if let Some(w) = n.strip_prefix("active").and_then(|r| r.strip_suffix(".zpack")).and_then(|w| w.parse::<u32>().ok()) { if w != width { let _ = std::fs::remove_file(e.path()); } }
+                if tier_width(&n).is_some_and(|w| w != width) || (n.starts_with("active") && n.ends_with(".zpack")) { let _ = std::fs::remove_file(e.path()); }
             }
         }
-        if let Some(t) = open_tier(root, &format!("active{width}"), width) { *self.shared.tiers.write().unwrap() = vec![t]; }
+        if let Some(t) = open_tier(root, &format!("{TIER}{width}"), width) { *self.shared.tiers.write().unwrap() = vec![t]; }
     }
 
     /// Forget everything decoded (the Library page was left): the covers are decoded again from the packs when it is opened.
@@ -1089,7 +1098,7 @@ mod ready_tests {
             std::fs::create_dir_all(&d).unwrap();
             assert!(!packs_ready(&root, horizontal, fill));
             std::fs::write(d.join("pack-format"), PACK_FORMAT).unwrap();
-            std::fs::write(d.join("active208.zpack"), b"x").unwrap();
+            std::fs::write(d.join(format!("{TIER}208.zpack")), b"x").unwrap();
             assert!(!packs_ready(&root, horizontal, fill), "no previews yet");
             std::fs::write(d.join(format!("{PREVIEW_PACK}.zpack")), b"x").unwrap();
             assert!(packs_ready(&root, horizontal, fill));

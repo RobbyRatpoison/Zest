@@ -102,9 +102,9 @@ fn gradient(stops: &[[u8; 3]; EDGE_STOPS], u: f64) -> [f64; 3] {
 /// from its own edge colors, as the web's `.needs-edge` does (two stacked gradients, the first fading into the second across the card).
 pub fn compose_card(img: &DynamicImage, w: u32, h: u32, horizontal: bool) -> RgbImage {
     let (iw, ih) = (img.width(), img.height());
-    if fits(iw, ih, horizontal) || iw < 2 || ih < 2 { return img.resize_to_fill(w, h, FilterType::Triangle).to_rgb8(); }
+    if fits(iw, ih, horizontal) || iw < 2 || ih < 2 { return img.resize_to_fill(w, h, FilterType::CatmullRom).to_rgb8(); }
     let rgb = img.to_rgb8();
-    let Some((wide, first, second)) = compute_edges(&rgb, horizontal).and_then(|e| parse_edges(&e)) else { return img.resize_to_fill(w, h, FilterType::Triangle).to_rgb8() };
+    let Some((wide, first, second)) = compute_edges(&rgb, horizontal).and_then(|e| parse_edges(&e)) else { return img.resize_to_fill(w, h, FilterType::CatmullRom).to_rgb8() };
     let mut card = RgbImage::new(w, h);
     for y in 0..h {
         for x in 0..w {
@@ -119,7 +119,7 @@ pub fn compose_card(img: &DynamicImage, w: u32, h: u32, horizontal: bool) -> Rgb
     }
     let s = (w as f64 / iw as f64).min(h as f64 / ih as f64) * 0.95;
     let (cw, ch) = (((iw as f64 * s).round() as u32).max(1), ((ih as f64 * s).round() as u32).max(1));
-    let small = image::imageops::resize(&rgb, cw, ch, FilterType::Triangle);
+    let small = image::imageops::resize(&rgb, cw, ch, FilterType::CatmullRom);
     image::imageops::overlay(&mut card, &small, ((w.saturating_sub(cw)) / 2) as i64, ((h.saturating_sub(ch)) / 2) as i64);
     card
 }

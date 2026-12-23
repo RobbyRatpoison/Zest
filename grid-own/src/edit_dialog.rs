@@ -192,7 +192,7 @@ impl EditDialog {
         let r = ui_kit::rem(ctx);
         // the cover for the art panel, as a texture
         let art_w = (20.0 * r) as u32;
-        covers.request(self.appid, art_w);
+        covers.request(self.appid, (art_w, art_w * 3 / 2));
         let v_cleared = self.staged.iter().any(|s| s.kind == crate::artstore::Kind::Vertical && s.cleared);
         let v_staged = self.staged.iter().any(|s| s.kind == crate::artstore::Kind::Vertical && !s.cleared);
         if self.texture.is_none() && v_staged {
@@ -202,7 +202,7 @@ impl EditDialog {
                 self.texture = Some(ctx.load_texture("edit-cover", egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw()), egui::TextureOptions::LINEAR));
             }
         } else if self.texture.is_none() && !v_cleared {
-            if let Some(px) = covers.get(self.appid, art_w) {
+            if let Some(px) = covers.get(self.appid, (art_w, art_w * 3 / 2)) {
                 let rgba: Vec<u8> = px.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
                 self.texture = Some(ctx.load_texture("edit-cover", egui::ColorImage::from_rgba_unmultiplied([px.w, px.h], &rgba), egui::TextureOptions::LINEAR));
             } else { ctx.request_repaint_after(std::time::Duration::from_millis(30)); }

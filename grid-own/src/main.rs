@@ -102,7 +102,8 @@ const PASSES: [(u32, f32); 5] = [(140, 12.0), (200, 12.0), (200, 30.0), (320, 12
 struct Pixels { w: usize, h: usize, px: Vec<u32> }
 
 /// One card to paint: its rectangle in layer coordinates and the cover (None = a plain placeholder rectangle).
-struct Op { x: i64, y: i64, w: i64, h: i64, img: Option<Arc<Pixels>> }
+/// `crop`: this many pixels of the cover are left out at each side (a card with an outline, whose cover was decoded with the outline's room).
+struct Op { x: i64, y: i64, w: i64, h: i64, crop: i64, img: Option<Arc<Pixels>> }
 
 /// Linear interpolation of two packed 0x00RRGGBB pixels, t in 0..=256 (red and blue are done together, green apart).
 #[inline(always)]
@@ -127,26 +128,27 @@ fn paint_op(band: &mut [u32], band_y0: i64, stride: usize, op: &Op) {
         for row in top..bot { let d = (row - band_y0) as usize * stride + x0 as usize; band[d..d + n].fill(card_bg()); }
         return;
     };
-    if p.w as i64 == op.w && p.h as i64 == op.h {   // exact size: a plain copy
+    let crop = if p.w as i64 > 2 * op.crop && p.h as i64 > 2 * op.crop { op.crop.max(0) } else { 0 };
+    let (pw, ph, c) = (p.w as i64 - 2 * crop, p.h as i64 - 2 * crop, crop as usize);   // the part of the cover that is shown
+    if pw == op.w && ph == op.h {   // exact size: a plain copy
         for row in top..bot {
-            let (sy, d) = ((row - op.y) as usize, (row - band_y0) as usize * stride + x0 as usize);
-            band[d..d + n].copy_from_slice(&p.px[sy * p.w + skip..sy * p.w + skip + n]);
+            let (sy, d) = ((row - op.y) as usize + c, (row - band_y0) as usize * stride + x0 as usize);
+            band[d..d + n].copy_from_slice(&p.px[sy * p.w + c + skip..sy * p.w + c + skip + n]);
         }
         return;
     }
     // another size: bilinear. Source position of destination pixel centre i, in 1/256 source pixels.
-    let (pw, ph) = (p.w as i64, p.h as i64);
     let xs: Vec<(usize, usize, u32)> = (0..n as i64).map(|i| {
         let i = i + skip as i64;   // the card's own column, counted from its left edge
         let pos = (((2 * i + 1) * pw * 256) / (2 * op.w) - 128).max(0);
-        let x0 = ((pos >> 8) as usize).min(p.w - 1);
-        (x0, (x0 + 1).min(p.w - 1), (pos & 255) as u32)
+        let x0 = ((pos >> 8) as usize).min(pw as usize - 1);
+        (c + x0, c + (x0 + 1).min(pw as usize - 1), (pos & 255) as u32)
     }).collect();
     for row in top..bot {
         let dy = row - op.y;
         let pos = (((2 * dy + 1) * ph * 256) / (2 * op.h) - 128).max(0);
-        let y0 = ((pos >> 8) as usize).min(p.h - 1);
-        let (y1, fy) = ((y0 + 1).min(p.h - 1), (pos & 255) as u32);
+        let y0 = ((pos >> 8) as usize).min(ph as usize - 1);
+        let (y0, y1, fy) = (c + y0, c + (y0 + 1).min(ph as usize - 1), (pos & 255) as u32);
         let (r0, r1) = (&p.px[y0 * p.w..(y0 + 1) * p.w], &p.px[y1 * p.w..(y1 + 1) * p.w]);
         let d = (row - band_y0) as usize * stride + x0 as usize;
         for (i, &(sx0, sx1, fx)) in xs.iter().enumerate() {
@@ -156,7 +158,7 @@ fn paint_op(band: &mut [u32], band_y0: i64, stride: usize, op: &Op) {
 }
 
 /// The width of a status outline.
-const OUTLINE_W: i64 = 3;
+const OUTLINE_W: i64 = grid_core::SPILL as i64;
 
 /// The corner radius of a card inside its outline (Settings > Game Cards, `state.json` `card_radius`).
 static CARD_RADIUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DEFAULT_CARD_RADIUS);
@@ -171,7 +173,7 @@ pub fn spilled_radius(spill: i32) -> i32 { match card_radius() as i32 { 0 => 0, 
 /// A card without an outline takes the room the outline would: its cover is that much bigger each way. Returns what to paint and its radius.
 fn footprint(op: Op, outlined: bool) -> (Op, u8) {
     if outlined { return (op, card_radius()); }
-    (Op { x: op.x - OUTLINE_W, y: op.y - OUTLINE_W, w: op.w + 2 * OUTLINE_W, h: op.h + 2 * OUTLINE_W, img: op.img }, spilled_radius(OUTLINE_W as i32) as u8)
+    (Op { x: op.x - OUTLINE_W, y: op.y - OUTLINE_W, w: op.w + 2 * OUTLINE_W, h: op.h + 2 * OUTLINE_W, crop: 0, img: op.img }, spilled_radius(OUTLINE_W as i32) as u8)
 }
 
 /// `paint_op` for a Library card: its corners are left as the layer's empty color, so the background shows there.
@@ -205,7 +207,7 @@ impl Layer {
     fn plan_card(&self, core: &mut Core<Arc<Pixels>>, idx: usize, col: usize, row_y: f32, lay: Lay, y: i64) -> (Op, u8) {
         let cw = lay.cw;
         let outlined = core.games.get(idx).is_some_and(|g| self.outlined.contains_key(&g.appid));
-        footprint(Op { x: (lay.x_off + col * (cw as usize + GAP)) as i64, y: row_y.round() as i64 + ROW_TOP as i64 - y, w: cw as i64, h: grid_core::card_h(cw) as i64,
+        footprint(Op { x: (lay.x_off + col * (cw as usize + GAP)) as i64, y: row_y.round() as i64 + ROW_TOP as i64 - y, w: cw as i64, h: grid_core::card_h(cw) as i64, crop: OUTLINE_W,
              img: match core.cover(idx) { Cover::Sharp(p) | Cover::Blurry(p) => Some(p), Cover::None => None } }, outlined)
     }
 
@@ -223,7 +225,7 @@ impl Layer {
         let (w, h) = (self.w, self.h as i64);
         let (c0, c1) = (clip0.max(0), clip1.min(h));
         if c0 >= c1 || w == 0 { return; }
-        let scaled = ops.iter().any(|(o, _)| o.img.as_ref().map_or(false, |p| p.w as i64 != o.w || p.h as i64 != o.h));
+        let scaled = ops.iter().any(|(o, _)| o.img.as_ref().map_or(false, |p| p.w as i64 - 2 * o.crop != o.w || p.h as i64 - 2 * o.crop != o.h));
         let area = (c1 - c0) as usize * w;
         let region = &mut self.buf[c0 as usize * w..c1 as usize * w];
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
@@ -1572,6 +1574,8 @@ struct Own {
     list_cover: Option<(i64, egui::TextureHandle)>,
     list_icons: std::collections::HashMap<i64, Option<egui::TextureHandle>>,
     list_status: std::collections::HashMap<i64, String>,
+    /// The `HomeData::status_rev` the statuses above were read at; None = read them again (another list of games).
+    list_status_at: Option<u64>,
     list_edit: Option<edit_dialog::EditDialog>,
     details: details_page::DetailsPage,
     details_out: Option<details_page::PageOut>,
@@ -1605,8 +1609,6 @@ struct Own {
     lib_zoom: std::collections::HashMap<i64, (f32, egui::Rect)>,   // Library hover/gamepad zoom: 0..1 grow animation and the card's rectangle relative to the grid area
     lib_zoom_tex: std::collections::HashMap<i64, (egui::TextureHandle, u64)>,   // the card's pixels cut from the layer (and the cover epoch they were cut at)
     lib_zoom_at: Instant,
-    /// The `HomeData::status_rev` the statuses above were read at; None = read them again (another list of games).
-    list_status_at: Option<u64>,
     lib_zoom_y: f32,
     pad_ring: Option<egui::Rect>,   // Home / Pick 6: where the ring goes this frame
     pad_nav: Option<usize>,   // the cursor is on the nav bar: 0 menu button, 1 to 3 the page tabs
@@ -1816,7 +1818,7 @@ impl Own {
                     let (w, h) = (rel.width().round() as usize + 2 * spill, rel.height().round() as usize + 2 * spill);
                     let mut buf = vec![BG; w * h];
                     let img = match self.core.index_of(a).map(|i| self.core.cover(i)) { Some(Cover::Sharp(p)) | Some(Cover::Blurry(p)) => Some(p), _ => None };
-                    paint_card(&mut buf, 0, w, &(Op { x: 0, y: 0, w: w as i64, h: h as i64, img }, spilled_radius(spill as i32) as u8));
+                    paint_card(&mut buf, 0, w, &(Op { x: 0, y: 0, w: w as i64, h: h as i64, crop: OUTLINE_W - spill as i64, img }, spilled_radius(spill as i32) as u8));
                     let px: Vec<egui::Color32> = buf.iter().map(|&p| if p >> 24 != 0 { egui::Color32::TRANSPARENT } else { egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8) }).collect();
                     let img = egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels: px };
                     let tex = ui.ctx().load_texture(format!("lib-zoom-{a}"), img, egui::TextureOptions::LINEAR);
@@ -2014,6 +2016,7 @@ impl Own {
         };
         let sections = infos.iter().map(|g| grid_core::Section { start: g.start, len: g.len, collapsed: self.collapsed.contains(&g.key) }).collect();
         self.core.set_games(list, sections);
+        self.list_status_at = None;
         self.groups = infos;
         self.lib_header = self.lib_head.text(self.core.games.len(), self.search.trim());
         self.search_applied = self.search.clone();
@@ -2047,7 +2050,6 @@ impl Own {
                 let b = ui_kit::toolbar_button(ui, "FILTERS", false, r); items.push(b.rect);
                 if b.clicked() { self.filter_open = true; }
                 if narrowed { let b = ui_kit::toolbar_button(ui, "\u{2715} CLEAR", true, r); items.push(b.rect); if b.clicked() { self.want_clear = true; } }
-        self.list_status_at = None;
                 let b = ui_kit::toolbar_button(ui, "VIEW", false, r).on_hover_text("View options"); items.push(b.rect);
                 if b.clicked() {
                     self.view_open = !self.view_open;
@@ -4967,7 +4969,7 @@ impl Own {
         if !on_pick {
             for b in boxes.iter().filter(|b| b.widget.is_none() && b.total > b.fit) {
                 let Some(c0) = b.cards.first() else { continue };
-                let cw = (c0.w as f32 * 0.95).round() as u32;
+                let cw = home::rest_art(c0);
                 for gi in [b.off.checked_sub(1), Some(b.off + b.fit)].into_iter().flatten() {
                     if let Some((appid, _)) = hs.data.shelves[b.idx].games.get(gi) { hs.covers.request(*appid, cw); }
                 }
@@ -4977,7 +4979,7 @@ impl Own {
         if !on_pick && hs.hold_until.is_some() {
             let mut ready = true;
             for c in boxes.iter().flat_map(|b| b.cards.iter()) {
-                let cw = (c.w as f32 * 0.95).round() as u32;
+                let cw = home::rest_art(c);
                 hs.covers.request(c.appid, cw);
                 if !hs.covers.exact(c.appid, cw) && !hs.covers.missing.contains(&c.appid) { ready = false; }
             }
@@ -5898,9 +5900,9 @@ impl Own {
             }
             self.keep_drawing = true;
         }
-        if self.tier_pending && self.tier_job.is_none() {
+        if self.tier_pending && self.tier_job.is_none() && self.layer.valid {   // not before the grid was drawn (List view never does): until then the card size is only a placeholder
             let width = grid_core::bucket(self.lay.cw);
-            self.tier_job = Some((grid_core::build_tier_async(&self.root, width), width));
+            if !self.core.tier_ready() { self.tier_job = Some((grid_core::build_tier_async(&self.root, width), width)); }
             self.tier_pending = false;
         }
         if let Some((done, width)) = &self.tier_job {
@@ -6387,7 +6389,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let (pw, ph) = startup_size_guess(home.as_ref().map(|hs| hs.data.state_json()), size, arg("--screenshot").is_some());
     // Prepare Home's covers before the window exists, at that size, so the page is ready when it appears.
     if let Some(hs) = &mut home {
-        for c in home::layout(&hs.data, pw, ph, &Default::default()).iter().flat_map(|b| b.cards.iter()) { hs.covers.request(c.appid, (c.w as f32 * 0.95).round() as u32); }
+        for c in home::layout(&hs.data, pw, ph, &Default::default()).iter().flat_map(|b| b.cards.iter()) { hs.covers.request(c.appid, home::rest_art(c)); }
     }
     let saved_win = home.as_ref().and_then(|hs| hs.data.state_json().get("zest_window").cloned());
     let open_view = args.iter().any(|a| a == "--view-open");
@@ -6764,10 +6766,10 @@ mod paint_op_tests {
             let (stride, rows) = (40usize, oh as usize + 2);
             // the reference: the whole card, 10 pixels in
             let mut wide = vec![0u32; stride * rows];
-            paint_op(&mut wide, 0, stride, &Op { x: 10, y: 1, w: ow, h: oh, img: Some(img.clone()) });
+            paint_op(&mut wide, 0, stride, &Op { x: 10, y: 1, w: ow, h: oh, crop: 0, img: Some(img.clone()) });
             for cut in [0i64, 1, 3, ow - 1] {
                 let mut part = vec![0u32; stride * rows];
-                paint_op(&mut part, 0, stride, &Op { x: -cut, y: 1, w: ow, h: oh, img: Some(img.clone()) });
+                paint_op(&mut part, 0, stride, &Op { x: -cut, y: 1, w: ow, h: oh, crop: 0, img: Some(img.clone()) });
                 for r in 1..1 + oh as usize { for c in 0..(ow - cut) as usize { assert_eq!(part[r * stride + c], wide[r * stride + 10 + cut as usize + c], "{cw}x{ch} as {ow}x{oh}, cut {cut}, row {r}, col {c}"); } }
                 // and nothing is painted left of the card's visible part
                 assert!(part[stride + (ow - cut) as usize..2 * stride].iter().all(|p| *p == 0));
@@ -6775,7 +6777,7 @@ mod paint_op_tests {
         }
         // wholly outside: nothing
         let mut none = vec![0u32; 40 * 8];
-        paint_op(&mut none, 0, 40, &Op { x: -8, y: 1, w: 8, h: 6, img: Some(cover(8, 6)) });
+        paint_op(&mut none, 0, 40, &Op { x: -8, y: 1, w: 8, h: 6, crop: 0, img: Some(cover(8, 6)) });
         assert!(none.iter().all(|p| *p == 0));
     }
 }

@@ -42,6 +42,7 @@ pub struct PickState {
     pub pad_items: Vec<Rect>,
     pub art: Vec<(i64, Rect)>,
     pub art_w: u32,
+    pub art_h: u32,
     pub toast: Option<String>,
     pub want_filters: bool,   // the filter link was clicked: the app opens the Filters dialog
     /// The six cards stay hidden after a pick until their covers are decoded (or a short timeout), so no card ever appears as an empty box.
@@ -64,7 +65,7 @@ impl PickState {
         let has_filters = ft.map_or(false, |f| f.get("saved_filter").is_some() || f.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
             || f.get("items").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty()));
         PickState { mode: Mode::Random, w: [65, 35, 0, 0, 0], bound: ["70".into(), "365".into(), "2020".into(), "3".into()], use_filtered: has_filters, statuses, weights_open: true,
-            results: Vec::new(), pool: 0, relaxed: false, error: None, counts: None, filter_name, has_filters, rects: Vec::new(), pad_items: Vec::new(), art: Vec::new(), art_w: 0, toast: None, want_filters: false, revealed: true, pending: None, hold_until: None, wants_redraw: false }
+            results: Vec::new(), pool: 0, relaxed: false, error: None, counts: None, filter_name, has_filters, rects: Vec::new(), pad_items: Vec::new(), art: Vec::new(), art_w: 0, art_h: 0, toast: None, want_filters: false, revealed: true, pending: None, hold_until: None, wants_redraw: false }
     }
 
     fn active_statuses(&self) -> Vec<String> { STATUSES.iter().zip(self.statuses).filter(|(_, on)| *on).map(|(n, _)| n.to_string()).collect() }
@@ -363,7 +364,7 @@ pub fn show(ui: &mut Ui, ps: &mut PickState, data: &mut HomeData, t: &Theme, hov
     let mut card_w = ((avail_w - gap * (n as f32 - 1.0)) / n as f32).floor().max(1.0);
     let mut art_h = (card_w * 1.5).floor();
     if art_h > avail_h { art_h = avail_h; card_w = (art_h * 2.0 / 3.0).floor().max(1.0); }
-    ps.art_w = (card_w * 0.95).round() as u32;
+    (ps.art_w, ps.art_h) = ((card_w * 0.95 - 2.0).round().max(1.0) as u32, (art_h * 0.95).round().max(1.0) as u32);   // the size `art` below has at rest
     let row_w = card_w * n as f32 + gap * (n as f32 - 1.0);
     let x_start = (w - row_w) / 2.0;
     let painter = ui.painter().clone();
@@ -411,8 +412,8 @@ pub fn paint(buf: &mut [u32], bg: &[u32], stride: usize, ps: &mut PickState, cov
     if let Some((cards, _, _, since)) = &ps.pending {
         let mut ready = true;
         for c in cards {
-            covers.request(c.appid, ps.art_w);
-            if !covers.exact(c.appid, ps.art_w) && !covers.missing.contains(&c.appid) { ready = false; }
+            covers.request(c.appid, (ps.art_w, ps.art_h));
+            if !covers.exact(c.appid, (ps.art_w, ps.art_h)) && !covers.missing.contains(&c.appid) { ready = false; }
         }
         if ready || since.elapsed() >= std::time::Duration::from_millis(700) {
             if let Some((cards, pool, relaxed, _)) = ps.pending.take() { ps.results = cards; ps.pool = pool; ps.relaxed = relaxed; ps.wants_redraw = true; }
@@ -420,13 +421,13 @@ pub fn paint(buf: &mut [u32], bg: &[u32], stride: usize, ps: &mut PickState, cov
     }
     let mut all_ready = true;
     for (appid, art) in &ps.art {
-        if settled || !ps.revealed { covers.request(*appid, ps.art_w); }
-        let img = covers.get(*appid, ps.art_w);
+        if settled || !ps.revealed { covers.request(*appid, (ps.art_w, ps.art_h)); }
+        let img = covers.get(*appid, (ps.art_w, ps.art_h));
         // a cover with no file at all counts as ready (its name is shown instead)
         if img.is_none() && !covers.missing.contains(appid) { all_ready = false; }
         if !ps.revealed { continue; }
         let (x, y, w, h) = (art.min.x.round() as i64, art.min.y.round() as i64, art.width().round() as i64, art.height().round() as i64);
-        crate::paint_op(buf, 0, stride, &crate::Op { x, y, w, h, img });
+        crate::paint_op(buf, 0, stride, &crate::Op { x, y, w, h, crop: 0, img });
         home::round_corners(buf, stride, x as i32, y as i32, w as i32, h as i32, crate::spilled_radius(1), &|i| bg[i]);
     }
     if !ps.revealed && !ps.art.is_empty() && (all_ready || ps.hold_until.map_or(true, |t| std::time::Instant::now() >= t)) { ps.revealed = true; ps.wants_redraw = true; }
