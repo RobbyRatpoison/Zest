@@ -302,7 +302,8 @@ impl EpicSource {
         Ok((ns, cid, app))
     }
     /// Does Zest download Epic games itself (Plugins dialog, opt-in) instead of handing them to Epic's launcher?
-    fn native_on(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "epic_games", "native_install").unwrap_or(false) }
+    /// Does Zest download Epic games itself? The user's choice; until one is made, yes on Linux and macOS (Epic's launcher only runs through Wine there), no on Windows.
+    fn native_on(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "epic_games", "native_install").unwrap_or(!cfg!(windows)) }
     fn native_dir(&self) -> PathBuf { crate::installdir::games_dir(&self.config_dir, "epic_games", crate::installdir::default_dir("Epic Games", "Epic Games")) }
     fn native_prefix(&self, appid: i64) -> PathBuf { self.native_dir().join(".prefixes").join(appid.to_string()) }
     /// The marker of a game Zest downloaded, when the game's folder has one.
@@ -1094,9 +1095,11 @@ mod behaviour {
         assert_eq!(s.exchange_code().unwrap(), "EX1");
         assert_eq!(s.account(), Some(("acc".to_string(), "Rob".to_string())));
     }
-    #[test] fn with_the_opt_in_zest_downloads_starts_and_removes_a_game_itself() {
+    #[test] fn zest_downloads_starts_and_removes_a_game_itself() {
         let (s, site, d) = setup("native", site(), true);
-        assert_eq!((s.caps().install, s.games_dir(), s.native_install_choice()), (false, None, Some(false)), "off until chosen");
+        assert_eq!((s.caps().install, s.games_dir(), s.native_install_choice()), (!cfg!(windows), (!cfg!(windows)).then(|| s.native_dir()), Some(!cfg!(windows))), "on by itself except on Windows");
+        s.set_native_install(false).unwrap();
+        assert_eq!((s.caps().install, s.games_dir(), s.native_install_choice()), (false, None, Some(false)), "a choice to leave it off is kept");
         s.set_native_install(true).unwrap();
         let games = d.join("games"); crate::installdir::set_games_dir(&d, "epic_games", &games.to_string_lossy()).unwrap();
         assert_eq!((s.caps().install, s.games_dir()), (true, Some(games.clone())));
