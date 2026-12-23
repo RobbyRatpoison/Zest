@@ -22,7 +22,8 @@ pub struct Shelf { pub id: String, pub label: String, pub shuffle: bool, pub wid
     pub show_title: bool, /// Clock widget only: 24 hour time (the default), seconds shown (off), date shown (on).
     pub clock: ClockFmt, pub games: Vec<(i64, String)> }
 pub enum Row { Single(usize), Split { shelves: Vec<usize>, row_height: f32 } }
-pub struct HomeData { pub shelves: Vec<Shelf>, pub rows: Vec<Row>, pub completion: BTreeMap<String, i64>, pub achievements: BTreeMap<String, i64>, conn: rusqlite::Connection, state: Value, info: HashMap<i64, GameInfo>, pub account_id: Option<String>, db: PathBuf, root: PathBuf, pub outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub pick_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub home_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, /** goes up each time the outline tables are made again (a cache of drawn cards compares it) */ pub outlines_gen: u64, pub badges: Arc<HashMap<i64, BadgeData>>, /** every game's store, whatever the badges show (the list view's stand-in icons) */ pub platforms: Arc<HashMap<i64, String>>, pub badge_cfg: Option<Arc<BadgeCfg>>, pub badge_cfg_home: Option<Arc<BadgeCfg>>, pub badge_cfg_pick: Option<Arc<BadgeCfg>>, pag_cache: std::sync::Mutex<Option<Option<Arc<pd_filter::pagywosg_filter::Spec>>>>, pag_live: std::sync::Mutex<Option<Arc<pd_filter::pagywosg_filter::Spec>>> }
+pub struct HomeData { /// Goes up whenever a completion status may have changed, for whoever keeps a copy (List view).
+    pub status_rev: u64, pub shelves: Vec<Shelf>, pub rows: Vec<Row>, pub completion: BTreeMap<String, i64>, pub achievements: BTreeMap<String, i64>, conn: rusqlite::Connection, state: Value, info: HashMap<i64, GameInfo>, pub account_id: Option<String>, db: PathBuf, root: PathBuf, pub outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub pick_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub home_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, /** goes up each time the outline tables are made again (a cache of drawn cards compares it) */ pub outlines_gen: u64, pub badges: Arc<HashMap<i64, BadgeData>>, /** every game's store, whatever the badges show (the list view's stand-in icons) */ pub platforms: Arc<HashMap<i64, String>>, pub badge_cfg: Option<Arc<BadgeCfg>>, pub badge_cfg_home: Option<Arc<BadgeCfg>>, pub badge_cfg_pick: Option<Arc<BadgeCfg>>, pag_cache: std::sync::Mutex<Option<Option<Arc<pd_filter::pagywosg_filter::Spec>>>>, pag_live: std::sync::Mutex<Option<Arc<pd_filter::pagywosg_filter::Spec>>> }
 
 fn json_truthy(v: &Value) -> bool {
     match v { Value::Null => false, Value::Bool(b) => *b, Value::Number(n) => n.as_f64().map_or(true, |f| f != 0.0), Value::String(s) => !s.is_empty(), Value::Array(a) => !a.is_empty(), Value::Object(o) => !o.is_empty() }
@@ -285,6 +286,7 @@ impl HomeData {
         let was_never = self.info.get(&appid).map_or(false, |g| g.status == "Never Played");
         let wrote = pd_filter::steamlocal::record_launch(&c, appid, now).ok().flatten().is_some();
         if wrote && was_never {
+            self.status_rev += 1;
             if let Some(g) = self.info.get_mut(&appid) { if let Some(n) = self.completion.get_mut(&g.status) { *n -= 1; } *self.completion.entry("Unfinished".to_string()).or_insert(0) += 1; g.status = "Unfinished".into(); }
             let _ = self.recalculate_tag_similarity();
             self.compute_outlines();
@@ -480,6 +482,7 @@ impl HomeData {
 
     /// Write a completion status (a plain UPDATE, as `set_completion` does) and keep the pie and card facts in step.
     pub fn set_status(&mut self, appid: i64, status: &str) -> Result<(), String> {
+        self.status_rev += 1;
         let c = rusqlite::Connection::open(&self.db).map_err(|e| e.to_string())?;
         c.busy_timeout(std::time::Duration::from_secs(10)).ok();
         c.execute("UPDATE games SET completion_status = ? WHERE appid = ?", rusqlite::params![status, appid]).map_err(|e| e.to_string())?;
@@ -816,6 +819,7 @@ impl HomeData {
     /// Games no longer in the database leave every shelf; the shelves that follow a rule (newest, never played, ...) are asked again; the shuffled ones keep
     /// what they show and only fill the places of removed games from a fresh draw (a shuffle must not reshuffle on its own). The pie charts are counted again.
     pub fn library_changed(&mut self) {
+        self.status_rev += 1;
         let mut ids: HashSet<i64> = self.info.keys().copied().collect();
         for s in &self.shelves { ids.extend(s.games.iter().map(|(a, _)| *a)); }
         let ids: Vec<i64> = ids.into_iter().collect();
@@ -869,6 +873,7 @@ impl HomeData {
 
     /// Reread the facts the cards use (name, installed, status) for every game this session knows, after a bulk change.
     pub fn refresh_info(&mut self) {
+        self.status_rev += 1;
         let ids: Vec<String> = self.info.keys().map(|k| k.to_string()).collect();
         for chunk in ids.chunks(900) {
             let sql = format!("SELECT appid, name, installed, completion_status FROM games WHERE appid IN ({})", chunk.join(","));
@@ -962,7 +967,7 @@ pub fn load(root: &Path) -> Result<HomeData, String> {
         HomeRow::Split { shelves: ids, row_height } => Row::Split { shelves: ids.iter().map(|i| index[i]).collect(), row_height: row_height.unwrap_or(30) as f32 },
     }).collect();
     let (completion, achievements) = widget_counts(&conn);
-    let mut d = HomeData { shelves, rows, completion, achievements, conn, state, info, account_id, db: db.clone(), root: root.to_path_buf(), outlines: Arc::new(HashMap::new()), pick_outlines: Arc::new(HashMap::new()), home_outlines: Arc::new(HashMap::new()), outlines_gen: 0, badges: Arc::new(HashMap::new()), platforms: Arc::new(HashMap::new()), badge_cfg: None, badge_cfg_home: None, badge_cfg_pick: None, pag_cache: Default::default(), pag_live: Default::default() };
+    let mut d = HomeData { status_rev: 0, shelves, rows, completion, achievements, conn, state, info, account_id, db: db.clone(), root: root.to_path_buf(), outlines: Arc::new(HashMap::new()), pick_outlines: Arc::new(HashMap::new()), home_outlines: Arc::new(HashMap::new()), outlines_gen: 0, badges: Arc::new(HashMap::new()), platforms: Arc::new(HashMap::new()), badge_cfg: None, badge_cfg_home: None, badge_cfg_pick: None, pag_cache: Default::default(), pag_live: Default::default() };
     d.compute_outlines();
     d.compute_badges();
     let linked = d.dup_examine_new();
@@ -1926,12 +1931,13 @@ impl HomeData {
     pub fn load_edit(&self, appid: i64) -> Option<EditInfo> {
         use rusqlite::types::ValueRef as V;
         let txt = |v: V| -> String { match v { V::Text(t) => String::from_utf8_lossy(t).into_owned(), V::Integer(i) => i.to_string(), V::Real(f) => format!("{}", f), _ => String::new() } };
-        self.conn.query_row("SELECT name, developers, publishers, release_date, review_score, short_description, completion_status, last_played, date_added, is_free, installed, \
+        self.conn.query_row("SELECT name, developers, publishers, release_date, review_score, short_description, completion_status, CASE WHEN typeof(last_played) = 'integer' AND last_played % 86400 != 0 THEN date(last_played, 'unixepoch', 'localtime') ELSE last_played END, date_added, is_free, installed, \
             review_percentage, weighted_percentage, metacritic_score, total_reviews, positive_reviews, playtime_forever, unlocked_achievements, total_achievements, \
             tags, genres, categories, `groups`, platform, install_path, protondb_tier, hltb_main, hltb_extras, hltb_completionist, vertical_art_source, horizontal_art_source, icon_source, platform_executable, launch_args, hltb_id, hltb_matched_name, hero_art_source FROM games WHERE appid = ?", [appid], |r| {
             let g = |i: usize| -> rusqlite::Result<String> { Ok(txt(r.get_ref(i)?)) };
             let hrs = |i: usize| -> rusqlite::Result<f64> { Ok(match r.get_ref(i)? { V::Integer(v) => v as f64, V::Real(v) => v, _ => 0.0 }) };
             let list = |i: usize| -> rusqlite::Result<Vec<String>> { Ok(split_list(r.get::<_, Option<String>>(i)?)) };
+    /// Last Played is the day where the user is; a whole-day value is a date someone typed (kept as UTC midnight) and is shown as typed.
             let fields = EditFields {
                 name: g(0)?, developers: g(1)?, publishers: g(2)?, release_date: Self::date_text(r.get_ref(3)?), review_score: g(4)?, description: g(5)?,
                 completion_status: { let s = g(6)?; if s.is_empty() { "Never Played".into() } else { s } },
@@ -2077,7 +2083,16 @@ mod recently_played_tests {
 }
 
 #[cfg(test)]
+        let rev = d.status_rev;
 mod install_shelf_tests {
+        assert!(d.status_rev > rev && d.info(-5).unwrap().status == "Unfinished", "List view is told to read the status again");
+        // Last Played is today where the user is, not in UTC; a date someone typed stays that date
+        let today: String = d.conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0)).unwrap();
+        assert_eq!(d.load_edit(-5).unwrap().fields.last_played, today);
+        let w = rusqlite::Connection::open(dir.join("games_1.db")).unwrap();
+        w.execute("UPDATE games SET last_played = 1797897600 WHERE appid = 10", []).unwrap();
+        assert_eq!(d.load_edit(10).unwrap().fields.last_played, "2026-12-22");
+        w.execute("UPDATE games SET last_played = 2000 WHERE appid = 10", []).unwrap();
     use super::*;
     /// Uninstalling a game takes it off the Installed shelf (and an install scan that finds games puts them on): the real schema, from the dev copy when it exists.
     #[test]
