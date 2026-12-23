@@ -9,6 +9,7 @@ Sharper covers, and Windows links that open the right page.
 - Covers are sharper on Home, Library and Pick 6.
 
 ### Library
+- List view: saved wide art shows right away as you browse.
 - List view shows a new completion status right after a launch.
 - Last Played shows your local date.
 

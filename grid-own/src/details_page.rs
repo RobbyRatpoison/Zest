@@ -13,8 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How long a game stays selected before anything is asked of a store: holding Down through the list asks for nothing.
 const SETTLE: Duration = Duration::from_millis(300);
+/// How long wide art that was not ready takes to fade in.
+const FADE: Duration = Duration::from_millis(80);
+/// Finished backdrops that are kept: the selected game's, its neighbours' and the last few. One is about 15 MB of graphics memory at 2560 x 1440.
+const KEEP: usize = 6;
 /// Pictures of one description (a page with more is cut off), and the widest they are kept.
-const FADE: Duration = Duration::from_millis(160);
 const MAX_IMAGES: usize = 40;
 const IMAGE_W: u32 = 900;
 const INK: Color32 = Color32::from_rgb(0xe8, 0xea, 0xed);
@@ -42,7 +45,11 @@ pub struct DetailsPage {
     pictures: HashMap<String, Picture>,
     cover: Option<((PathBuf, SystemTime), TextureHandle)>,
     /// What lies behind the page, when it came, and what the same game had there before (another window size, other art): the new one fades in over it.
-    backdrop: Option<(Want, Option<TextureHandle>)>, came: Instant, under: Option<TextureHandle>, making: Option<Want>,
+    backdrop: Option<(Want, Option<TextureHandle>)>, came: Instant, under: Option<TextureHandle>, making: Vec<Want>,
+    /// Finished backdrops, the last used first: the games just seen and the ones next to the selected one show without a wait.
+    ready: Vec<(Want, Option<TextureHandle>)>,
+    /// The selected game's was not ready when it was needed: it fades in when it comes.
+    waited: bool,
     clips: crate::clips::Clips,
     /// Tells the picture loader of an earlier selection to stop.
     turn: Arc<AtomicU64>,
@@ -56,7 +63,7 @@ impl DetailsPage {
     pub fn new(root: &Path) -> DetailsPage {
         let (tx, rx) = mpsc::channel();
         DetailsPage { root: root.to_path_buf(), appid: None, since: Instant::now(), info: None, asked: false, looked: HashSet::new(), hero_busy: None, blocks: vec![], text_busy: false, pictures: HashMap::new(),
-            cover: None, backdrop: None, came: Instant::now(), under: None, making: None, clips: crate::clips::Clips::new(root), turn: Default::default(), tx, rx }
+            cover: None, backdrop: None, came: Instant::now(), under: None, making: vec![], ready: vec![], waited: false, clips: crate::clips::Clips::new(root), turn: Default::default(), tx, rx }
     }
 
     /// Called before each frame of the list view with the selected game: reads its facts again (an edit or a sync shows at once) and starts what is missing.
@@ -65,7 +72,7 @@ impl DetailsPage {
         if self.appid != appid {
             self.appid = appid; self.since = Instant::now(); self.asked = false; self.text_busy = false;
             // the last game's art goes at once: it must never lie behind another game's name
-            self.backdrop = None; self.under = None; self.clips.clear();
+            self.backdrop = None; self.under = None; self.waited = false; self.clips.clear();
             self.blocks.clear(); self.pictures.clear(); self.turn.fetch_add(1, Ordering::Relaxed);
             if let Some(id) = appid {
                 let kept = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok().and_then(|c| descriptions::stored(&c, id, now()));
@@ -95,18 +102,15 @@ impl DetailsPage {
     pub fn close(&mut self) { self.clips.clear(); }
 
     /// Nothing is loading any more (screenshots wait for this).
-    pub fn settled(&self) -> bool { self.appid.is_none() || (self.asked && !self.text_busy && self.hero_busy.is_none() && self.making.is_none() && !self.pictures.values().any(|p| matches!(p, Picture::Loading))) }
+    pub fn settled(&self) -> bool { self.appid.is_none() || (self.asked && !self.text_busy && self.hero_busy.is_none() && self.making.is_empty() && !self.pictures.values().any(|p| matches!(p, Picture::Loading))) }
 
     fn take(&mut self, ctx: &egui::Context, m: Msg) {
         match m {
             Msg::Hero(id) => if self.hero_busy == Some(id) { self.hero_busy = None; },
             Msg::Text(id, html) if self.appid == Some(id) => { self.text_busy = false; if let Some(h) = html { self.set_text(ctx, &h); } }
             Msg::Backdrop(want, img) => {
-                if self.making.as_ref() == Some(&want) { self.making = None; }
-                if self.appid == Some(want.appid) {
-                    self.under = self.backdrop.take().and_then(|b| b.1); self.came = Instant::now();
-                    self.backdrop = Some((want, img.map(|i| ctx.load_texture("details_backdrop", i, TextureOptions::LINEAR))));
-                }
+                self.making.retain(|w| *w != want);
+                self.ready.insert(0, (want, img.map(|i| ctx.load_texture("details_backdrop", i, TextureOptions::LINEAR)))); self.ready.truncate(KEEP);
             }
             Msg::Image(id, url, img) if self.appid == Some(id) => { let p = img.map_or(Picture::Failed, |i| Picture::Ready(ctx.load_texture("details_picture", i, TextureOptions::LINEAR))); self.pictures.insert(url, p); }
             Msg::Clip(id, url, file) => if self.appid == Some(id) { self.clips.arrived(url, file); } else if let Some(f) = file { let _ = std::fs::remove_file(f); },
@@ -143,18 +147,44 @@ impl DetailsPage {
     /// Wide art is being looked for, or will be once the game has stayed selected.
     fn hero_to_come(&self, id: i64) -> bool { self.hero_busy == Some(id) || (!self.looked.contains(&id) && self.info.as_ref().is_some_and(|i| i.art_sources[3] != "none")) }
 
-    /// The picture behind the whole view. `split`: where the details start (the list's side shows only the blur).
-    pub fn paint_backdrop(&mut self, ui: &Ui, area: Rect, split: f32) {
+    fn want(&self, id: i64, size: (u32, u32), split: u32) -> Want {
+        let art = [(Kind::Hero, true), (Kind::Horizontal, false), (Kind::Vertical, false)].into_iter().find_map(|(k, sharp)| { let p = artstore::library_file(&self.root, k, id); stamp(&p).map(|t| (p, t, sharp)) });
+        Want { appid: id, size, split, art }
+    }
+    fn make(&mut self, ctx: &egui::Context, want: Want) {
+        self.making.push(want.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || { let img = want.art.as_ref().and_then(|(p, _, sharp)| compose(p, want.size, want.split, *sharp)); let _ = tx.send(Msg::Backdrop(want, img)); ctx.request_repaint(); });
+    }
+    /// The list is not on screen: the kept backdrops give their memory back.
+    pub fn rest(&mut self) { if !self.ready.is_empty() || self.backdrop.is_some() { self.ready.clear(); self.backdrop = None; self.under = None; self.waited = false; } }
+
+    /// The picture behind the whole view. `split`: where the details start (the list's side shows only the blur). `near`: the games next to the selected one, made ready ahead of time.
+    pub fn paint_backdrop(&mut self, ui: &Ui, area: Rect, split: f32, near: &[i64]) {
         let Some(id) = self.appid else { return };
         let ppp = ui.ctx().pixels_per_point();
-        let art = [(Kind::Hero, true), (Kind::Horizontal, false), (Kind::Vertical, false)].into_iter().find_map(|(k, sharp)| { let p = artstore::library_file(&self.root, k, id); stamp(&p).map(|t| (p, t, sharp)) });
-        let want = Want { appid: id, size: ((area.width() * ppp).round().max(1.0) as u32, (area.height() * ppp).round().max(1.0) as u32), split: ((split - area.min.x) * ppp).round().max(0.0) as u32, art };
+        let size = ((area.width() * ppp).round().max(1.0) as u32, (area.height() * ppp).round().max(1.0) as u32); let split = ((split - area.min.x) * ppp).round().max(0.0) as u32;
+        let want = self.want(id, size, split);
         // a blurred cover is for a game without wide art, not for the wait: it would show for a moment and be replaced
         let wait = !want.art.as_ref().is_some_and(|a| a.2) && self.hero_to_come(id);
-        if !wait && self.making.is_none() && self.backdrop.as_ref().map_or(true, |(w, _)| *w != want) {
-            self.making = Some(want.clone());
-            let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-            std::thread::spawn(move || { let img = want.art.as_ref().and_then(|(p, _, sharp)| compose(p, want.size, want.split, *sharp)); let _ = tx.send(Msg::Backdrop(want, img)); ctx.request_repaint(); });
+        let shown = self.backdrop.as_ref().is_some_and(|(w, _)| *w == want);
+        if !wait && !shown {
+            if let Some(i) = self.ready.iter().position(|(w, _)| *w == want) {
+                let b = self.ready.remove(i); self.ready.insert(0, b.clone());
+                self.under = self.backdrop.take().and_then(|b| b.1); self.backdrop = Some(b);
+                self.came = Instant::now(); if !self.waited { self.came = self.came.checked_sub(FADE).unwrap_or(self.came); }
+                self.waited = false;
+            } else {
+                self.waited = true;
+                self.ready.retain(|(w, _)| w.size == size && w.split == split);
+                // a few at once: the selected game does not wait for one that was passed by, but a held key does not start one per game
+                if !self.making.contains(&want) && self.making.len() < 3 { self.make(ui.ctx(), want); }
+            }
+        } else if self.making.is_empty() {
+            for &n in near {
+                let w = self.want(n, size, split);
+                if (w.art.as_ref().is_some_and(|a| a.2) || self.looked.contains(&n)) && !self.ready.iter().any(|(k, _)| *k == w) { self.make(ui.ctx(), w); }
+            }
         }
         let t = (self.came.elapsed().as_secs_f32() / FADE.as_secs_f32()).min(1.0);
         let new = self.backdrop.as_ref().and_then(|b| b.1.as_ref());
@@ -444,6 +474,31 @@ pub(crate) fn compose(path: &Path, (w, h): (u32, u32), split: u32, sharp: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn the_next_game_is_ready_before_it_is_chosen() {
+        let root = std::env::temp_dir().join(format!("zest_details_near_{}", std::process::id()));
+        for id in 1..=9 { let p = artstore::library_file(&root, Kind::Hero, id); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); image::RgbImage::from_pixel(192, 62, image::Rgb([200, 200, 200])).save(&p).unwrap(); }
+        let ctx = egui::Context::default(); let mut d = DetailsPage::new(&root);
+        let mut frame = |d: &mut DetailsPage, near: &[i64]| { while let Ok(m) = d.rx.try_recv() { d.take(&ctx, m); }
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| d.paint_backdrop(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0)), 80.0, near)); };
+        let pick = |d: &mut DetailsPage, id| { d.appid = Some(id); d.backdrop = None; d.under = None; d.waited = false; };
+        let until = |d: &mut DetailsPage, f: &mut dyn FnMut(&mut DetailsPage), ok: &dyn Fn(&DetailsPage) -> bool| { for _ in 0..500 { f(d); if ok(d) { return; } std::thread::sleep(Duration::from_millis(10)); } panic!("not in time"); };
+        pick(&mut d, 1); until(&mut d, &mut |d| frame(d, &[2]), &|d| d.backdrop.is_some() && d.ready.len() == 2 && d.making.is_empty());
+        // the neighbour shows in the very first frame, without a fade
+        pick(&mut d, 2); frame(&mut d, &[]); assert!(d.backdrop.as_ref().is_some_and(|b| b.0.appid == 2 && b.1.is_some()) && d.came.elapsed() >= FADE);
+        // and so does the one before
+        pick(&mut d, 1); frame(&mut d, &[]); assert!(d.backdrop.is_some());
+        // only a few are kept
+        for id in 3..=9 { pick(&mut d, id); until(&mut d, &mut |d| frame(d, &[]), &|d| d.backdrop.is_some()); }
+        assert_eq!(d.ready.len(), KEEP); d.rest(); assert!(d.ready.is_empty() && d.backdrop.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    /// How long real wide art takes: `ZEST_HEROES` = a folder of them. Run with an optimised profile.
+    #[test] #[ignore] fn time_real_wide_art() {
+        for e in std::fs::read_dir(std::env::var("ZEST_HEROES").unwrap()).unwrap().flatten().take(12) {
+            let t = Instant::now(); let im = image::open(e.path()).unwrap().to_rgb8(); let a = t.elapsed(); let t = Instant::now();
+            compose(&e.path(), (2560, 1340), 530, true).unwrap(); println!("{}x{}: decode {a:?}, all {:?}", im.width(), im.height(), t.elapsed());
+        }
+    }
     #[test] fn the_backdrop_is_sharp_beside_the_list_and_fades_into_the_blur() {
         let p = std::env::temp_dir().join(format!("zest_backdrop_{}.png", std::process::id()));
         image::RgbImage::from_pixel(384, 124, image::Rgb([200, 200, 200])).save(&p).unwrap();

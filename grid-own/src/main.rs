@@ -2322,7 +2322,10 @@ impl Own {
                 self.list_center = true;
             }
         }
-        if !LIST_EDIT_FORM { self.details.paint_backdrop(ui, avail, avail.min.x + pane_w + 22.0); }
+        if !LIST_EDIT_FORM {
+            let near: Vec<i64> = self.list_sel.and_then(|a| self.core.games.iter().position(|g| g.appid == a)).map(|i| [Some(i + 1), i.checked_sub(1)].into_iter().flatten().filter_map(|j| self.core.games.get(j)).map(|g| g.appid).collect()).unwrap_or_default();
+            self.details.paint_backdrop(ui, avail, avail.min.x + pane_w + 22.0, &near);
+        }
         let list_rect = egui::Rect::from_min_size(avail.min + egui::vec2(8.0, 0.0), egui::vec2(pane_w, avail.height() - 8.0));
         let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
         list_ui.spacing_mut().item_spacing.y = 0.0;   // before `show_rows`, which adds it to the row height: a list scrolled to a game far down missed it
@@ -5735,7 +5738,7 @@ impl Own {
                 if !LIST_EDIT_FORM { self.details.select(&self.ctx, &h.data, self.list_sel); }
                 else if let Some(id) = self.list_sel { if self.list_edit.as_ref().map_or(true, |d| d.appid != id) { if let Some(old) = self.list_edit.as_ref() { artstore::discard(&h.data.root_dir(), old.appid); } self.list_edit = h.data.load_edit(id).map(|i| { let mut d = edit_dialog::EditDialog::new(id, i, true); d.account_id = h.data.account_id.clone(); d.db = Some(h.data.db_path()); d.quals = h.data.pag_panel_edit(id); d.store_text = h.store_link_text(id); if h.data.state_json().get("artwork_orientation").and_then(|v| v.as_str()) == Some("horizontal") { d.set_art_kind(1); } d }); } }
             }
-        }
+        } else { self.details.rest(); }
         let lib_pin = hs.as_ref().and_then(|h| h.tip_pin);
         if lib_pin.is_some() && self.tip_fields.is_none() { self.tip_fields = hs.as_ref().map(|h| h.data.tip_fields_any()); }
         self.tip_pin = lib_pin;
