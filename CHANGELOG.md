@@ -2,6 +2,24 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
+## v2026.12.7
+Sharper covers, and Windows links that open the right page.
+
+### Game Cards
+- Covers are sharper on Home, Library and Pick 6.
+
+### Library
+- List view shows a new completion status right after a launch.
+- Last Played shows your local date.
+
+### Other stores
+- Linux and Mac: Epic games install without the Epic launcher by default.
+- EA App: signing in works again.
+- EA App: store links work again after EA moved pages.
+
+### Other
+- Windows: Sync SteamGifts Wins opens SteamGifts again, not Documents.
+
 ## v2026.12.6
 A details page for List view, with wide art and full store descriptions.
 
