@@ -77,7 +77,10 @@ Asked for by Rob on 2026-12-23, not started.
    - Each DLC is a zip like a game's (`availableBuilds`, `downloadUrl`), unpacked into the game's folder. Most have their own `installerdata.xml` and `Touchup.exe` below `addins/<name>/__Installer` (one has them in `__Installer/DLC/<name>/`).
    - Record what was installed, so DLC can be added to an installed game later and anything a DLC puts outside the game's folder is removed as well.
    - Test case: Dragon Age 2 (13 downloads, 3.6 GB), starting with The Black Emporium (`OFB-DA2E:24572`, 15 MB). Unknown: whether it accepts DLC without its in-game sign-in. The base game plays without it (Close).
-2. **List view details, customizable**: let the user choose which game details are shown and in what order (`details_page.rs`). To settle with Rob first: which parts can be hidden or moved (facts, description, wide art, buttons) and where the setting lives.
+2. **Epic DLC**, with the same picker and the same uninstall rule (suggested after Rob asked, 2026-12-23). Epic's native install leaves DLC out today: the sync skips it (`is_dlc_or_extra`) and `install` never offers it.
+   - Epic's catalog names the game a DLC belongs to (`mainGameItem`), so matching is easy here. Build the picker once, with each store only supplying its list of owned DLC.
+   - To check: which DLC has files of its own (some only unlocks what the game already has, so it needs no checkbox), and whether its files go into the game's folder. Updates must leave DLC files alone and update them too.
+3. **List view details, customizable**: let the user choose which game details are shown and in what order (`details_page.rs`). To settle with Rob first: which parts can be hidden or moved (facts, description, wide art, buttons) and where the setting lives.
 
 ## Conventions
 
