@@ -302,11 +302,18 @@ pub fn path_key(p: &str) -> String {
     if cfg!(windows) { p.replace('/', "\\").trim_end_matches('\\').to_lowercase() } else { p.trim_end_matches('/').to_string() }
 }
 pub fn has_content(dir: &Path) -> bool { std::fs::read_dir(dir).map_or(false, |rd| rd.flatten().any(|e| !e.file_name().to_string_lossy().starts_with('.'))) }
-pub fn mb(n: u64) -> String { format!("{:.1}", n as f64 / 1e6) }
+/// How far a download is, both numbers in the total's unit: `12.5 of 480.0 MB`, `4.94 of 29.10 GB` (two decimals, so a big one is still seen to move).
+pub fn progress_of(done: u64, total: u64) -> String { if total >= 1_000_000_000 { format!("{:.2} of {:.2} GB", done as f64 / 1e9, total as f64 / 1e9) } else { format!("{:.1} of {:.1} MB", done as f64 / 1e6, total as f64 / 1e6) } }
+/// One size: `2.0 MB`, `912 MB`, `1.3 GB`.
+pub fn size(n: u64) -> String { let m = n as f64 / 1e6; if m >= 1000.0 { format!("{:.1} GB", m / 1000.0) } else if m >= 10.0 { format!("{m:.0} MB") } else { format!("{:.1} MB", m.max(0.1)) } }
 
 #[cfg(test)]
 mod pick_tests {
     use super::*;
+    #[test] fn sizes_from_a_gigabyte_on_are_in_gb() {
+        assert_eq!([progress_of(4_939_200_000, 29_102_100_000), progress_of(12_500_000, 480_000_000), progress_of(0, 1_000_000_000)], ["4.94 of 29.10 GB", "12.5 of 480.0 MB", "0.00 of 1.00 GB"]);
+        assert_eq!([size(14_600_000), size(1_329_500_000), size(2_000_000)], ["15 MB", "1.3 GB", "2.0 MB"]);
+    }
     #[test] fn two_games_with_one_folder_name_get_two_folders_and_one_keeps_the_others_files() {
         let d = std::env::temp_dir().join(format!("zest_folder_shared_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
         let db = d.join("games_1.db"); crate::schema::init_db(&db).unwrap();

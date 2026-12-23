@@ -315,7 +315,7 @@ impl LibrarySource for ItchSource {
         let name = g.name.clone();
         log(&format!("itch.io: downloading {filename:?} for {name:?}"));
         let fail = |e: String| { let _ = std::fs::remove_dir_all(&dir); e };
-        super::folder::download(self.http.as_ref(), &url, &archive, cancel, &mut |d, t| progress(&format!("Downloading {name}: {} of {} MB", super::folder::mb(d), super::folder::mb(t)), d, t)).map_err(fail)?;
+        super::folder::download(self.http.as_ref(), &url, &archive, cancel, &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t)).map_err(fail)?;
         let mut note = None;
         if crate::archive::kind_of(&filename).is_none() && !crate::archive::is_zip_payload(&archive) {
             // a single program (an AppImage, a .exe, a .sh): it is the game
@@ -325,7 +325,7 @@ impl LibrarySource for ItchSource {
             let named = dir.join(&filename);   // unpack() decides by the file name, so it gets the real one
             std::fs::rename(&archive, &named).map_err(|e| fail(format!("Could not save the download: {e}")))?;
             progress(&format!("Unpacking {name}"), 0, 0);
-            note = super::folder::unpack(&named, &dir, cancel, &mut |d, t| progress(&format!("Unpacking {name}: {} of {} MB", super::folder::mb(d), super::folder::mb(t)), d, t)).map_err(fail)?;
+            note = super::folder::unpack(&named, &dir, cancel, &mut |d, t| progress(&format!("Unpacking {name}: {}", super::folder::progress_of(d, t)), d, t)).map_err(fail)?;
         }
         flatten_single_folder(&dir);
         mark_executables(&dir);

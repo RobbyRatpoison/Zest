@@ -4,7 +4,7 @@
 //! sign-in (`renewable`): three days, renewed quietly with a token that lasts 60 days and is replaced at every renewal. When EA refuses the trade, the four-hour token is used as before.
 //! Install, launch and uninstall open the EA App, unless Zest downloads EA games itself (Linux, opt-in: `ea_install.rs`, `ea_play.rs`); install detection reads the Wine prefix's registry and
 //! `installerdata.xml` files (`ea_manifest.rs`). The install watcher is not built: the scan runs at start and after a sync.
-use super::{Action, AuthBegin, AuthStatus, Caps, GameRef, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
+use super::{Action, AuthBegin, AuthStatus, Caps, DlcOffer, GameRef, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
 use super::ea_install as ei;
 use crate::importer::GameRecord;
 use crate::net::{log, Cancel, Http};
@@ -31,6 +31,9 @@ const RENEW_BEFORE: i64 = 24 * 3600;
 pub(super) const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 QtWebEngine/5.8.0";
 
 const ENTITLEMENTS_QUERY: &str = "query getEntitlements($limit: Int, $next: String) { me { ownedGameProducts(locale: \"DEFAULT\" entitlementEnabled: true storefronts: [EA] type: [DIGITAL_FULL_GAME, PACKAGED_FULL_GAME] platforms: [PC] paging: { limit: $limit, next: $next }) { next items { originOfferId product { baseItem { gameType } } } } } }";
+const DLC_QUERY: &str = "query getExtras($limit: Int, $next: String) { me { ownedGameProducts(locale: \"DEFAULT\" entitlementEnabled: true type: [DIGITAL_EXTRA_CONTENT] platforms: [PC] paging: { limit: $limit, next: $next }) { next items { originOfferId } } } }";
+/// Asked for the extras and the game together: an extra names its game by the game's slug.
+const DLC_DETAILS_QUERY: &str = "query getExtraOffers($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id displayName displayType isDownloadable } gameProducts(offerIds: $offerIds, locale: \"DEFAULT\") { items { originOfferId name gameSlug baseItem { baseGameSlug } } } }";
 const GAMES_QUERY: &str = "query getOffers($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id contentId } gameProducts(offerIds: $offerIds, locale: \"DEFAULT\") { items { id originOfferId gameSlug baseItem { title keyArt { largestImage { path } } packArt { largestImage { path } } } } } }";
 
 fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
@@ -134,6 +137,21 @@ pub(super) fn redirect_value(location: &str, name: &str) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 /// A signed-in session of the EA App's kind, as `connect/token` answers it.
+/// The extras that belong to `game` and have a download, as (offer id, name), out of the answers to `DLC_DETAILS_QUERY`. The game's other editions are in EA's list of extras too: they are no DLC.
+fn extras_of(game: &str, answers: &[Value]) -> Vec<(String, String)> {
+    let products: Vec<&Value> = answers.iter().filter_map(|d| d["gameProducts"]["items"].as_array()).flatten().collect();
+    let Some(slug) = products.iter().find(|p| text(p, "originOfferId") == game).map(|p| text(p, "gameSlug")).filter(|s| !s.is_empty()) else { return vec![] };
+    let (mut seen, mut out) = (HashSet::new(), vec![]);
+    for o in answers.iter().filter_map(|d| d["legacyOffers"].as_array()).flatten() {
+        let id = text(o, "offerId");
+        if id == game || o["isDownloadable"] != json!(true) || text(o, "displayType") == "FullGame" { continue; }
+        let Some(p) = products.iter().find(|p| text(p, "originOfferId") == id && text(&p["baseItem"], "baseGameSlug") == slug) else { continue };
+        let name = [text(o, "displayName"), text(p, "name")].into_iter().find(|n| !n.is_empty()).unwrap_or(id).trim().to_string();
+        if seen.insert(id.to_string()) { out.push((id.to_string(), name)); }
+    }
+    out
+}
+
 struct Session { access: String, refresh: String, life: i64 }
 fn session(body: &str) -> Option<Session> {
     let v: Value = serde_json::from_str(body).ok()?;
@@ -287,9 +305,64 @@ impl EaSource {
     fn native_prefix(&self, appid: i64) -> PathBuf { self.native_dir().join(".prefixes").join(appid.to_string()) }
     /// The folder of a game Zest downloaded, by what Zest left in it.
     fn native_game(g: &GameRef) -> Option<PathBuf> { let d = PathBuf::from(g.install_path.as_deref().filter(|p| !p.is_empty())?); ei::read_marker(&d).map(|_| d) }
+    /// The build EA offers for one offer id.
+    fn build_of(&self, token: &str, id: &str) -> Result<Option<String>, String> {
+        let b = self.juno(token, "query q($offerId: String!) { availableBuilds(offerId: $offerId) { buildId downloadType gameVersion } }", json!({"offerId": id}))?;
+        Ok(b["availableBuilds"].as_array().and_then(|b| b.iter().find(|b| text(b, "downloadType") == "LIVE")).map(|b| text(b, "buildId").to_string()))
+    }
+    fn build_address(&self, token: &str, id: &str, build: &str) -> Result<String, String> {
+        let u = self.juno(token, "query q($offerId: String!, $buildId: String) { downloadUrl(offerId: $offerId, buildId: $buildId) { url } }", json!({"offerId": id, "buildId": build}))?;
+        Some(text(&u["downloadUrl"], "url").to_string()).filter(|u| u.starts_with("https://") || u.starts_with("http://")).ok_or_else(|| "EA gave no address for the download".to_string())
+    }
+    /// The DLC the account owns for a game: (offer id, name).
+    fn owned_dlc(&self, token: &str, game: &str) -> Result<Vec<(String, String)>, String> {
+        let (mut ids, mut next) = (vec![], None::<String>);
+        loop {
+            let d = self.juno(token, DLC_QUERY, json!({"limit": 100, "next": next}))?; let p = &d["me"]["ownedGameProducts"];
+            for i in p["items"].as_array().into_iter().flatten() { let id = text(i, "originOfferId").to_string(); if !id.is_empty() && id != game && !ids.contains(&id) { ids.push(id); } }
+            match p["next"].as_str().filter(|n| !n.is_empty()) { Some(n) => next = Some(n.into()), None => break }
+        }
+        let mut answers = vec![self.juno(token, DLC_DETAILS_QUERY, json!({"offerIds": [game]}))?];
+        for chunk in ids.chunks(100) { answers.push(self.juno(token, DLC_DETAILS_QUERY, json!({"offerIds": chunk}))?); }
+        Ok(extras_of(game, &answers))
+    }
+    /// Adds the chosen DLC to a game that is in place. What went wrong, for the person; the game itself stays as it is.
+    fn add_dlc(&self, token: &str, g: &GameRef, dir: &Path, m: &mut ei::Marker, keys: &[String], progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Option<String> {
+        progress(&format!("{}: asking EA for its DLC", g.name), 0, 0);
+        let wanted: Vec<(String, String)> = match self.owned_dlc(token, &m.offer) { Ok(l) => l.into_iter().filter(|(k, _)| keys.contains(k) && !m.dlc.iter().any(|d| d.offer == *k)).collect(), Err(e) => return Some(format!("its DLC could not be downloaded: {e}")) };
+        let (mut done, mut steps, mut failed) = (vec![], vec![], vec![]);
+        for (n, (id, name)) in wanted.iter().enumerate() {
+            let of = if wanted.len() > 1 { format!(" (DLC {} of {})", n + 1, wanted.len()) } else { String::new() };
+            let got = self.build_of(token, id).and_then(|b| b.ok_or_else(|| "EA has no download of it for this account".to_string())).and_then(|build| {
+                let d = ei::Dlc { offer: id.clone(), name: name.clone(), build };
+                ei::download_dlc(&*self.http, &|| self.build_address(token, id, &d.build), dir, &d, &|| cancel.is_set(), &mut |a, b| progress(&format!("Downloading {name}{of}: {}", super::folder::progress_of(a, b)), a, b)).map(|s| (d, s))
+            });
+            match got {
+                Ok((d, s)) => { log(&format!("EA install: DLC {name:?} downloaded")); done.push(d); steps.extend(s); }
+                Err(e) if e == "Cancelled" => { failed.push(format!("{name} was cancelled")); break; }
+                Err(e) => { log(&format!("EA install: DLC {name:?}: {e}")); failed.push(format!("{name}: {e}")); }
+            }
+        }
+        if !steps.is_empty() { progress(&format!("{}: setting up its DLC", g.name), 0, 0); }
+        if let Err(e) = ei::set_up_dlc(&self.native_prefix(g.appid), dir, &steps) { log(&format!("EA install: {:?}: {e}", g.name)); failed.push(e); }
+        m.dlc.extend(done.iter().cloned());
+        if let Err(e) = ei::finish(dir, m) { failed.push(e); } else { for d in &done { ei::dlc_finished(dir, &d.offer); } }
+        (!failed.is_empty()).then(|| failed.join(". "))
+    }
     fn native_install(&self, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
         let token = self.token().ok_or("Connect your EA account (Plugins) to download EA games")?;
         let name = g.name.clone();
+        let dlc = super::take_dlc_choice(g.appid);
+        if let (Some(keys), Some((dir, mut m))) = (&dlc, Self::native_game(g).and_then(|d| ei::read_marker(&d).map(|m| (d, m)))) {
+            if crate::wine::prefix_has_running_process(&self.native_prefix(g.appid)) { return Err(format!("{name} is running. Close it to add DLC.")); }
+            crate::installdir::check_writable(&dir)?;
+            let before = m.dlc.len();
+            let problem = self.add_dlc(&token, g, &dir, &mut m, keys, progress, cancel);
+            let n = m.dlc.len() - before;
+            if n == 0 { return Err(problem.unwrap_or_else(|| "Nothing to add".into())); }
+            let note = format!("Added {n} DLC to {name}{}", problem.map(|p| format!(", but {p}")).unwrap_or_default());
+            return Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(m.exe), note: Some(note) });
+        }
         progress(&format!("{name}: asking EA for the download"), 0, 0);
         let id = g.platform_id.as_str();
         let d = self.juno(&token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { contentId displayName executePathOverride executeParameters } }", json!({"offerIds": [id]}))?;
@@ -298,19 +371,14 @@ impl EaSource {
         if content.is_empty() || !content.bytes().all(|b| b.is_ascii_alphanumeric()) { return Err(format!("EA does not say enough about {name} to install it here. Install it with the EA App instead.")); }
         // Battlelog's games start from a website, which starts the EA App
         if text(&offer, "executePathOverride").contains("://") { return Err(format!("{name} starts through a website that needs the EA App. Install it with the EA App instead.")); }
-        let builds = self.juno(&token, "query q($offerId: String!) { availableBuilds(offerId: $offerId) { buildId downloadType gameVersion } }", json!({"offerId": id}))?;
-        let build = builds["availableBuilds"].as_array().and_then(|b| b.iter().find(|b| text(b, "downloadType") == "LIVE")).map(|b| text(b, "buildId").to_string()).ok_or_else(|| format!("EA has no download of {name} for this account"))?;
-        let address = || -> Result<String, String> {
-            let u = self.juno(&token, "query q($offerId: String!, $buildId: String) { downloadUrl(offerId: $offerId, buildId: $buildId) { url } }", json!({"offerId": id, "buildId": build}))?;
-            Some(text(&u["downloadUrl"], "url").to_string()).filter(|u| u.starts_with("https://") || u.starts_with("http://")).ok_or_else(|| "EA gave no address for the download".to_string())
-        };
+        let build = self.build_of(&token, id)?.ok_or_else(|| format!("EA has no download of {name} for this account"))?;
+        let address = || self.build_address(&token, id, &build);
         let dir = Self::native_game(g).unwrap_or_else(|| super::folder::install_folder(&self.db, &self.native_dir(), g.appid, &g.name, &g.appname));
         crate::installdir::check_writable(&dir)?;
         let fresh = ei::read_marker(&dir).is_none();
         log(&format!("EA install: {name:?} into {}", dir.display()));
         let t = std::time::Instant::now();
-        let mb = super::folder::mb;
-        match ei::download(&*self.http, &address, &dir, &build, &|| cancel.is_set(), &mut |a, b| progress(&format!("Downloading {name}: {} of {} MB", mb(a), mb(b)), a, b)) {
+        match ei::download(&*self.http, &address, &dir, &build, &|| cancel.is_set(), &mut |a, b| progress(&format!("Downloading {name}: {}", super::folder::progress_of(a, b)), a, b)) {
             Ok(()) => log(&format!("EA install: {name:?} downloaded in {} s", t.elapsed().as_secs())),
             // a cancel removes what was downloaded (never an installed game); any other stop keeps it, so installing again continues
             Err(e) if e == "Cancelled" => { if fresh { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
@@ -320,11 +388,13 @@ impl EaSource {
         let xml = std::fs::read(super::ea_manifest::manifest_path(&dir.to_string_lossy())).map_err(|_| "The download has no setup file".to_string())?;
         let s = ei::read_setup(&xml, text(&offer, "executePathOverride"), text(&offer, "executeParameters"))?;
         let title = Some(text(&offer, "displayName").to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| name.clone());
-        let m = ei::Marker { offer: id.into(), content, title, version: s.version.clone(), build, exe: s.exe.clone(), args: s.args.clone() };
+        let mut m = ei::Marker { offer: id.into(), content, title, version: s.version.clone(), build: build.clone(), dlc: ei::read_marker(&dir).map(|m| m.dlc).unwrap_or_default(), exe: s.exe.clone(), args: s.args.clone() };
         progress(&format!("{name}: running the game's own setup (this can take a few minutes)"), 0, 0);
         let prefix = self.native_prefix(g.appid);
         let note = ei::set_up(&prefix, &dir, &m, &s).err().map(|e| { log(&format!("EA install: {name:?}: {e}")); format!("Installed {name}, but {} It may not start.", e.replacen("The game's own setup", "its setup", 1) + ".") });
         ei::finish(&dir, &m)?;
+        let missing = dlc.filter(|k| !k.is_empty()).and_then(|k| self.add_dlc(&token, g, &dir, &mut m, &k, progress, cancel)).map(|p| format!("Installed {name}, but {p}"));
+        let note = match (note, missing) { (Some(a), Some(b)) => Some(format!("{a} {b}")), (a, b) => a.or(b) };
         log(&format!("EA install: {name:?} done ({} s in all)", t.elapsed().as_secs()));
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(s.exe), note })
     }
@@ -380,6 +450,27 @@ impl LibrarySource for EaSource {
     fn native_install_choice(&self) -> Option<bool> { cfg!(target_os = "linux").then(|| self.native_on()) }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ea_app", "native_install", on) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
+    fn has_dlc(&self, g: &GameRef) -> bool { self.native_on() && (!g.installed || Self::native_game(g).is_some()) }
+    fn dlc_offers(&self, g: &GameRef) -> Result<Vec<DlcOffer>, String> {
+        let token = self.token().ok_or("Connect your EA account (Plugins) to download EA games")?;
+        let have = Self::native_game(g).and_then(|d| ei::read_marker(&d)).map(|m| m.dlc).unwrap_or_default();
+        let owned = self.owned_dlc(&token, &g.platform_id)?;
+        // the sizes are asked one by one, several at a time; what EA then has no download for is left out
+        let next = std::sync::atomic::AtomicUsize::new(0); let out = Mutex::new(vec![]);
+        std::thread::scope(|s| for _ in 0..6 { s.spawn(|| while let Some((id, name)) = owned.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let i = owned.iter().position(|(o, _)| o == id).unwrap_or(0);
+            match self.build_of(&token, id).and_then(|b| b.ok_or_else(|| "no build".to_string())).and_then(|b| ei::build_size(&*self.http, &|| self.build_address(&token, id, &b))) {
+                Ok(bytes) => out.lock().unwrap().push((i, DlcOffer { key: id.clone(), name: name.clone(), bytes, installed: have.iter().any(|d| d.offer == *id) })),
+                Err(e) => log(&format!("EA: DLC {name:?} has no download: {e}")),
+            }
+        }); });
+        let mut l = out.into_inner().unwrap(); l.sort_by_key(|(i, _)| *i);
+        // one DLC granted under two offers is the same download to the byte
+        let mut sizes: Vec<u64> = vec![]; let mut l: Vec<DlcOffer> = l.into_iter().map(|(_, d)| d).collect(); l.sort_by_key(|d| !d.installed);
+        l.retain(|d| { let new = !sizes.contains(&d.bytes); sizes.push(d.bytes); new });
+        l.sort_by_key(|d| d.name.to_lowercase());
+        Ok(l)
+    }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> { self.native_install(g, progress, cancel) }
     fn purchase_dates(&self, cx: &SourceCtx, appids: &[i64]) -> Result<Vec<(i64, Option<i64>)>, String> {
         let token = self.token().ok_or("Not connected to EA: please connect again")?;
@@ -536,7 +627,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
     /// Against a real account: downloads, sets up and starts one game, all in `ZEST_EA_GAMES` (run it under a display of its own). `ZEST_REAL_DIR` as below; `ZEST_EA_NAME` = the game;
-    /// `ZEST_EA_SECONDS` = how long it may stay open.
+    /// `ZEST_EA_SECONDS` = how long it may stay open (0 = install only).
     #[test] #[ignore] fn real_ea_install() {
         let v = |k: &str| std::env::var(k).expect(k);
         let (dir, games) = (PathBuf::from(v("ZEST_REAL_DIR")), PathBuf::from(v("ZEST_EA_GAMES")));
@@ -555,8 +646,30 @@ mod tests {
         let mut last = String::new();
         let i = s.install(&cx(&dir), &g, &mut |m, _, _| if last != m { last = m.into(); }, &Cancel::new()).unwrap();
         println!("last progress: {last}\ninstalled {} ({:?}), note {:?}", i.install_path, i.executable, i.note);
+        if v("ZEST_EA_SECONDS") == "0" { return; }
         g.installed = true; g.install_path = Some(i.install_path.clone());
-        let Action::Many(l) = s.launch(&g).unwrap().action else { panic!() };
+        play(http, &s, &g);
+    }
+    /// The game in `ZEST_EA_GAMES`/`ZEST_EA_FOLDER`, started as it is there (a display of its own, as above).
+    #[test] #[ignore] fn real_ea_play() {
+        let v = |k: &str| std::env::var(k).expect(k);
+        let (dir, games) = (PathBuf::from(v("ZEST_REAL_DIR")), PathBuf::from(v("ZEST_EA_GAMES")));
+        assert!(dir.starts_with(std::env::temp_dir()), "only on a copy in the temp folder");
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring");
+        let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
+        crate::net::set_logger(|m| println!("{m}"));
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let http: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new());
+        let s = EaSource::new(http.clone(), dir.clone(), db.clone());
+        crate::installdir::set_plugin_flag(&dir, "ea_app", "native_install", true).unwrap(); crate::installdir::set_games_dir(&dir, "ea_app", &games.to_string_lossy()).unwrap();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let mut g = c.query_row("SELECT appid, name, platform_id FROM games WHERE platform='ea_app' AND name LIKE ?1", [v("ZEST_EA_NAME")], |r| Ok(GameRef { appid: r.get(0)?, name: r.get(1)?, platform_id: r.get(2)?, ..Default::default() })).unwrap();
+        g.installed = true; g.install_path = Some(games.join(v("ZEST_EA_FOLDER")).to_string_lossy().into());
+        play(http, &s, &g);
+    }
+    fn play(http: Arc<dyn Http>, s: &EaSource, g: &GameRef) {
+        let v = |k: &str| std::env::var(k).expect(k);
+        let Action::Many(l) = s.launch(g).unwrap().action else { panic!() };
         let Some(Action::Spawn { args, env, .. }) = l.into_iter().last() else { panic!() };
         assert_eq!(args, ["--ea-play"]);
         let order = super::super::ea_play::Order::from_text(env[0].1.as_deref().unwrap()).unwrap();
@@ -568,7 +681,31 @@ mod tests {
         for (_, p) in crate::wine::prefix_processes(&prefix) { println!("  {p}"); }
         if !t.is_finished() { crate::wine::end_session(&prefix).unwrap(); }
         println!("the run said {:?}", t.join().unwrap());
-        assert!(matches!(s.uninstall(&g), Ok(Action::RemoveInstall { delete: true, .. })));
+        assert!(matches!(s.uninstall(g), Ok(Action::RemoveInstall { delete: true, .. })));
+    }
+    /// Against a real account: lists a game's DLC (`ZEST_EA_NAME`), then adds the ones whose name holds a word of `ZEST_EA_DLC` (split by |; empty = only list) to the copy of the game in
+    /// `ZEST_EA_GAMES`/`ZEST_EA_FOLDER`. `ZEST_REAL_DIR` as above.
+    #[test] #[ignore] fn real_ea_dlc() {
+        let v = |k: &str| std::env::var(k).expect(k);
+        let (dir, games) = (PathBuf::from(v("ZEST_REAL_DIR")), PathBuf::from(v("ZEST_EA_GAMES")));
+        assert!(dir.starts_with(std::env::temp_dir()), "only on a copy in the temp folder");
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring");
+        let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
+        crate::net::set_logger(|m| println!("{m}"));
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), dir.clone(), db.clone());
+        crate::installdir::set_plugin_flag(&dir, "ea_app", "native_install", true).unwrap(); crate::installdir::set_games_dir(&dir, "ea_app", &games.to_string_lossy()).unwrap();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let mut g = c.query_row("SELECT appid, name, platform_id, COALESCE(platform_appname,'') FROM games WHERE platform='ea_app' AND name LIKE ?1", [v("ZEST_EA_NAME")], |r| Ok(GameRef { appid: r.get(0)?, name: r.get(1)?, platform_id: r.get(2)?, appname: r.get(3)?, ..Default::default() })).unwrap();
+        if let Ok(f) = std::env::var("ZEST_EA_FOLDER") { g.installed = true; g.install_path = Some(games.join(f).to_string_lossy().into()); }
+        let t = std::time::Instant::now(); let l = s.dlc_offers(&g).unwrap();
+        println!("{} DLC in {} ms", l.len(), t.elapsed().as_millis()); for d in &l { println!("  {} | {} | {:.1} MB | installed: {}", d.key, d.name, d.bytes as f64 / 1e6, d.installed); }
+        let want = v("ZEST_EA_DLC"); if want.is_empty() { return; }
+        assert!(EaSource::native_game(&g).is_some(), "the copy is there");
+        let keys: Vec<String> = l.iter().filter(|d| want.split('|').any(|w| d.name.contains(w))).map(|d| d.key.clone()).collect();
+        crate::sources::set_dlc_choice(g.appid, keys);
+        let i = s.install(&cx(&dir), &g, &mut |_, _, _| {}, &Cancel::new()).unwrap();
+        println!("{:?} in {} s\n{:?}", i.note, t.elapsed().as_secs(), ei::read_marker(&games.join(v("ZEST_EA_FOLDER"))).unwrap().dlc);
     }
     /// Against a real account: does the whole library still sync, with art and grant dates? `ZEST_REAL_DIR` = a COPY of the data folder, whose EA games are removed first so all count as new.
     /// `cargo test -p pd-filter real_ea_sync -- --ignored --nocapture`
@@ -621,6 +758,15 @@ mod tests {
             let url = live.and_then(|b| s.juno(&token, "query q($offerId: String!, $buildId: String) { downloadUrl(offerId: $offerId, buildId: $buildId) { url } }", json!({"offerId": id, "buildId": text(b, "buildId")})).ok());
             println!("  download address: {}", url.is_some_and(|u| !text(&u["downloadUrl"], "url").is_empty()));   // the address is signed: say only that there is one
         }
+    }
+    #[test] fn a_games_dlc_is_what_names_it_and_has_a_download() {
+        let offer = |id: &str, name: &str, ty: Value, dl: bool| json!({"offerId": id, "displayName": name, "displayType": ty, "isDownloadable": dl});
+        let product = |id: &str, slug: &str, base: Value| json!({"originOfferId": id, "name": "P", "gameSlug": slug, "baseItem": {"baseGameSlug": base}});
+        let game = json!({"legacyOffers": [offer("G", "Game", json!("FullGame"), true)], "gameProducts": {"items": [product("G", "game-2", Value::Null)]}});
+        let extras = json!({"legacyOffers": [offer("A", "Legacy ", json!("Addon"), true), offer("B", "Sword", json!("Addon"), false), offer("C", "Other game's", json!("Addon"), true), offer("D", "Game Deluxe", json!("FullGame"), true), offer("E", "", Value::Null, true), offer("A", "Legacy", json!("Addon"), true), offer("F", "Nameless game", Value::Null, true)],
+            "gameProducts": {"items": [product("A", "legacy", json!("game-2")), product("B", "sword", json!("game-2")), product("C", "c", json!("game-1")), product("D", "d", json!("game-2")), product("E", "e", json!("game-2")), product("F", "f", Value::Null)]}});
+        assert_eq!(extras_of("G", &[game.clone(), extras.clone()]), [("A".to_string(), "Legacy".to_string()), ("E".to_string(), "P".to_string())]);
+        assert!(extras_of("G", &[extras]).is_empty(), "EA does not know the game: nothing is guessed");
     }
     fn golden() -> Value { serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ea_golden.json")).unwrap()).unwrap() }
     fn ok(body: Value) -> Result<Response, NetError> { Ok(Response { status: 200, retry_after: None, body: body.to_string() }) }

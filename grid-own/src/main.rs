@@ -12,6 +12,7 @@ mod machine;
 mod pick_page;
 mod ui_kit;
 mod edit_dialog;
+mod dlc_dialog;
 mod details_page;
 mod avif;
 mod clips;
@@ -366,6 +367,9 @@ struct HomeState {
     /// "Ask each time": the builds a store offered for a game (filled by a worker thread), and the question on screen.
     install_opts_slot: Arc<std::sync::Mutex<Option<(i64, String, Result<Vec<pd_filter::sources::InstallOption>, String>)>>>,
     install_pick: Option<(i64, String, Vec<pd_filter::sources::InstallOption>)>,
+    /// A game's DLC as its store lists it (filled by a worker thread; the flag = the game is installed already), and the picker on screen.
+    dlc_slot: Arc<std::sync::Mutex<Option<(i64, bool, Result<Vec<pd_filter::sources::DlcOffer>, String>)>>>,
+    dlc_pick: Option<dlc_dialog::DlcDialog>,
     /// Launch on a game whose updates Zest installs: the store's answer (filled by a worker thread), then the question on screen when there is a newer build.
     update_slot: Arc<std::sync::Mutex<Option<(i64, Result<Option<pd_filter::sources::GameUpdate>, String>)>>>,
     update_ask: Option<(i64, String, pd_filter::sources::GameUpdate)>,
@@ -859,6 +863,7 @@ impl HomeState {
     /// What the browser script reported: sign-ins and purchase dates are told in the status line; library data is saved as a job (one at a time, so it waits for a running one).
     fn companion_tick(&mut self) {
         self.poll_install_options();
+        self.poll_dlc();
         self.poll_update_check();
         let late: Vec<String> = self.late_notices.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
         for m in late { self.toast(m); }
@@ -1188,6 +1193,27 @@ impl HomeState {
         }
     }
 
+    /// Asks a game's store for its DLC on a thread; `poll_dlc` picks the answer up.
+    fn ask_dlc(&mut self, src: Arc<dyn pd_filter::sources::LibrarySource>, gr: pd_filter::sources::GameRef) {
+        self.toast(format!("Looking for DLC of {}...", gr.name));
+        let (slot, ctx) = (self.dlc_slot.clone(), self.companion_ctx.clone());
+        std::thread::spawn(move || { let r = src.dlc_offers(&gr); if let Ok(mut s) = slot.lock() { *s = Some((gr.appid, gr.installed, r)); } if let Some(c) = ctx { c.request_repaint(); } });
+    }
+    /// The DLC a worker found: some to choose from opens the picker, none starts the install as usual (or says so, for a game that is installed).
+    fn poll_dlc(&mut self) {
+        let Some((appid, adding, r)) = self.dlc_slot.lock().ok().and_then(|mut s| s.take()) else { return };
+        if let Some(c) = &self.companion_ctx { c.request_repaint(); }
+        let Some(gr) = self.data.game_ref(appid) else { return };
+        match r {
+            Ok(l) if !l.is_empty() => self.dlc_pick = Some(dlc_dialog::DlcDialog::new(appid, gr.name, l, adding)),
+            Ok(_) if adding => self.toast(format!("You own no DLC for {} that Zest can download", gr.name)),
+            Err(e) if adding => self.fail(e),
+            Ok(_) => self.begin_install(appid, &gr.platform, &gr.name),
+            // the game matters more than its DLC, which can be added later
+            Err(e) => { pd_filter::net::log(&format!("DLC of {:?}: {e}", gr.name)); self.toast("Could not look up the DLC. You can add it later from the game's menu."); self.begin_install(appid, &gr.platform, &gr.name); }
+        }
+    }
+
     /// A notice about something that did not start.
     fn fail(&mut self, msg: impl Into<String>) { sfx::want(sfx::Sound::Error); self.toast(msg); }
 
@@ -1325,6 +1351,10 @@ impl HomeState {
             "open_folder" => match self.data.install_path(appid) {
                 Some(p) if std::path::Path::new(&p).exists() => open_url(&p),
                 _ => self.toast("This game is not installed") },
+            "dlc" => {
+                let Some(gr) = self.data.game_ref(appid) else { return };
+                if let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() { self.ask_dlc(src, gr); }
+            }
             "launch" | "uninstall" => {
                 let Some(gr) = self.data.game_ref(appid) else { return };
                 // a game run in an emulator has no store source: the Emulators setup says how to start it (uninstalling one is not a thing, the ROM is the user's)
@@ -1347,6 +1377,7 @@ impl HomeState {
                             return;
                         }
                     }
+                    if src.has_dlc(&gr) { self.ask_dlc(src, gr); return; }
                     self.begin_install(appid, &gr.platform, &gr.name);
                 } else if action == "launch" && src.updates_itself(&gr) {
                     // a game Zest installed and keeps up to date: ask the store for a newer build first (off the UI thread), then play or offer the update
@@ -4027,7 +4058,7 @@ impl Own {
             let (mut update, mut play) = (false, false);
             let out = ui_kit::modal(ui.ctx(), "update_ask", "Update available", 30.0, |ui, r| {
                 ui.label(egui::RichText::new(&name).size(0.95 * r).strong().color(ui_kit::TEXT()));
-                ui.label(ui_kit::muted(format!("Version {} is out (you have {}). About {} MB to download; files that did not change are kept.", u.to, u.from, (u.bytes as f64 / 1e6).ceil()), 0.85 * r));
+                ui.label(ui_kit::muted(format!("Version {} is out (you have {}). About {} to download; files that did not change are kept.", u.to, u.from, pd_filter::sources::folder::size(u.bytes)), 0.85 * r));
                 ui.add_space(0.4 * r);
                 ui.horizontal(|ui| {
                     if ui_kit::button(ui, "UPDATE NOW", ui_kit::Kind::Primary, accent, r).clicked() { update = true; }
@@ -4057,6 +4088,16 @@ impl Own {
                 hs.begin_install(appid, &platform, &name);
             }
         }
+        if let Some(mut d) = hs.dlc_pick.take() {
+            match d.show(ui.ctx(), hs.accent) {
+                dlc_dialog::DlcOut::None => hs.dlc_pick = Some(d),
+                dlc_dialog::DlcOut::Closed => {}
+                dlc_dialog::DlcOut::Go(keys) => if let Some(g) = hs.data.game_ref(d.appid) {
+                    pd_filter::sources::set_dlc_choice(d.appid, keys);
+                    hs.begin_install(d.appid, &g.platform, &g.name);
+                }
+            }
+        }
         if let Some(appid) = hs.confirm {
             let name = hs.data.info(appid).map(|g| g.name.clone()).unwrap_or_default();
             let accent = hs.accent;
@@ -4079,6 +4120,7 @@ impl Own {
             if let Some(g) = hs.data.info(appid).cloned() {
                 let gr = hs.data.game_ref(appid);
                 let caps = gr.as_ref().and_then(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).map(|s| s.caps())).unwrap_or_default();
+                let has_dlc = g.installed && gr.as_ref().and_then(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).map(|s| s.has_dlc(gr))).unwrap_or(false);
                 // Epic's page can differ from the stored slug (`store_pages::epic_slug`)
                 let page = gr.as_ref().and_then(|gr| hs.sources.store_page(gr));
                 let slug = match &page { Some(p) if g.platform == "epic_games" => p.url().strip_prefix("https://store.epicgames.com/p/").unwrap_or(""), _ => gr.as_ref().map_or("", |gr| &gr.slug) };
@@ -4119,6 +4161,7 @@ impl Own {
                         comp = Some(c.rect); main_ids.push(c.id);
                         let t = trailer_store.is_some().then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
                         if let Some(t) = &t { film = Some(t.rect); main_ids.push(t.id); }
+                        if has_dlc { let rr = ui_kit::menu_row(ui, "\u{002B}", "Add DLC", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("dlc".into()); } }
                         // a rule above the two red rows, so a pad press one row too far does not land on them unnoticed
                         { ui.add_space(0.2 * r); let (rule, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover()); ui.painter().rect_filled(rule, 0.0, ui_kit::RULE()); ui.add_space(0.2 * r); }
                         if g.installed { let rr = ui_kit::menu_row(ui, "\u{232B}", "Uninstall Game", red, false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("uninstall".into()); } }
@@ -6383,7 +6426,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
@@ -6449,6 +6492,11 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     if let Some(id) = arg("--card-menu").and_then(|v| v.parse::<i64>().ok()) { if let Some(h) = app.home.as_mut() { h.menu = Some((id, egui::pos2(300.0, 260.0))); } app.pad_show = true; }   // test hook: the card context menu, as if opened by the pad
     if let Some(id) = arg("--edit").and_then(|v| v.parse::<i64>().ok()) { app.edit_arg = Some((id, arg("--edit-tab").as_deref() == Some("info"))); }
     if arg("--modal").as_deref() == Some("pagywosg") { app.pag_open = true; }   // test hook: the PAGYWOSG builder has no menu entry of its own
+    // test hook: the DLC picker with made-up DLC (`dlc` = with an install, `dlc_add` = for an installed game)
+    if let (Some(adding), Some(hs)) = (match arg("--modal").as_deref() { Some("dlc") => Some(false), Some("dlc_add") => Some(true), _ => None }, app.home.as_mut()) {
+        let l = (0..18).map(|i| pd_filter::sources::DlcOffer { key: i.to_string(), name: if i == 4 { "A Very Long Name of a DLC Pack That Does Not Fit on One Line of This Window (Part One, Part Two, Part Three)".into() } else { format!("Sample DLC {}", i + 1) }, bytes: 1_400_000 * (i + 1) * (i + 1) * (i + 1), installed: adding && i % 5 == 1 }).collect();
+        hs.dlc_pick = Some(dlc_dialog::DlcDialog::new(0, "Sample Game".into(), l, adding));
+    }
     if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "help", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app

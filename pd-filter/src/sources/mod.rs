@@ -55,6 +55,14 @@ pub struct InstallOption { pub key: String, pub label: String }
 /// A newer build of a game Zest installed: the version on disk, the store's, and roughly how much has to be downloaded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameUpdate { pub from: String, pub to: String, pub bytes: u64 }
+/// One DLC the account owns for a game and the store has files for. `key` is the store's own id.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DlcOffer { pub key: String, pub name: String, /// How much there is to download.
+    pub bytes: u64, pub installed: bool }
+/// The DLC picked for a game's next install (keys of `DlcOffer`). For a game that is installed already the install job then only adds these.
+static DLC_CHOICE: std::sync::Mutex<Vec<(i64, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+pub fn set_dlc_choice(appid: i64, keys: Vec<String>) { if let Ok(mut v) = DLC_CHOICE.lock() { v.retain(|(a, _)| *a != appid); v.push((appid, keys)); } }
+pub fn take_dlc_choice(appid: i64) -> Option<Vec<String>> { DLC_CHOICE.lock().ok().and_then(|mut v| v.iter().position(|(a, _)| *a == appid).map(|i| v.remove(i).1)) }
 /// The choice the person made for a game's next install (set by the app just before the install starts, taken by the install).
 /// The program picked for one launch of a game that holds several (a pack of games): used once.
 static LAUNCH_CHOICE: std::sync::Mutex<Vec<(i64, String)>> = std::sync::Mutex::new(Vec::new());
@@ -172,6 +180,10 @@ pub trait LibrarySource: Send + Sync {
     fn set_native_install(&self, _on: bool) -> Result<(), String> { Err(format!("{} has no download choice", self.label())) }
     /// The builds on offer for one game, so the person can pick one when there are several (needs the network).
     fn install_options(&self, _cx: &SourceCtx, _g: &GameRef) -> Result<Vec<InstallOption>, String> { Ok(vec![]) }
+    /// Cheap (no network): can this store have DLC for this game that Zest downloads? Then `dlc_offers` is asked before an install, and the game's menu offers its DLC once it is installed.
+    fn has_dlc(&self, _g: &GameRef) -> bool { false }
+    /// The DLC the account owns for a game, only what has files to download (needs the network).
+    fn dlc_offers(&self, _g: &GameRef) -> Result<Vec<DlcOffer>, String> { Ok(vec![]) }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, _progress: &mut dyn FnMut(&str, u64, u64), _cancel: &crate::net::Cancel) -> Result<Installed, String> { Err(format!("Installing {} games is not supported yet ({})", self.label(), g.name)) }
     /// The Blacklist Manager's Deep Plugin Scan (PlayDate's `scan_junk`): re-check this store's imported games that were never touched (no playtime, not installed, never played)
     /// against the store's current import rules and return the ones that now look like non-games. Asks the store over the network; `Ok(vec![])` when not connected.

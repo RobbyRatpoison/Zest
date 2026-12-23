@@ -393,7 +393,7 @@ impl LibrarySource for GogSource {
         crate::installdir::check_writable(&dir)?;
         crate::installdir::check_disk_space(&dir, total)?;
         let name = g.name.clone();
-        let r = gi::download_files(&dir, &files, total, &cdn, &fetch, &|| cancel.is_set(), &mut |d, t| progress(&format!("Downloading {name}: {} of {} MB", super::folder::mb(d), super::folder::mb(t)), d, t));
+        let r = gi::download_files(&dir, &files, total, &cdn, &fetch, &|| cancel.is_set(), &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t));
         if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
         let exe = match super::gog_launch::find_executable(&dir, &g.platform_id, &|n| which(n)) { super::gog_launch::GogExe::File(f) => Some(f), _ => None };
         log(&format!("GOG install complete: {:?} -> {} (exe: {exe:?})", g.name, dir.display()));

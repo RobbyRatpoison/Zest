@@ -24,11 +24,15 @@ const WORKERS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Marker { pub offer: String, pub content: String, pub title: String, pub version: String, pub build: String, /// The program to start, relative to the game's folder.
-    pub exe: String, pub args: String }
+    pub exe: String, pub args: String, /// The DLC installed with it.
+    pub dlc: Vec<Dlc> }
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Dlc { pub offer: String, pub name: String, pub build: String }
 pub fn read_marker(dir: &Path) -> Option<Marker> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(MARKER)).ok()?).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    let m = Marker { offer: s("offer"), content: s("content"), title: s("title"), version: s("version"), build: s("build"), exe: s("exe"), args: s("args") };
+    let m = Marker { offer: s("offer"), content: s("content"), title: s("title"), version: s("version"), build: s("build"), exe: s("exe"), args: s("args"),
+        dlc: v["dlc"].as_array().into_iter().flatten().map(|d| { let s = |k: &str| d[k].as_str().unwrap_or("").to_string(); Dlc { offer: s("offer"), name: s("name"), build: s("build") } }).collect() };
     (!m.content.is_empty() && !m.exe.is_empty()).then_some(m)
 }
 
@@ -149,18 +153,28 @@ fn jobs(entries: &[Entry], files: Vec<(usize, PathBuf)>) -> Vec<Vec<(usize, Path
 
 /// Downloads and unpacks the build into `dir`. What an earlier try of the same build finished is kept. Err("Cancelled") leaves the files for the caller to remove.
 pub fn download(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> + Sync), dir: &Path, build: &str, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
-    let mut first = Remote::open(http, address)?;
-    let entries = zip_entries(&mut first)?;
+    let (first, entries) = open_build(http, address)?;
     if anti_cheat(&entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()) { return Err("This game's anti-cheat needs the EA App. Install it with the EA App instead.".into()); }
     let todo = targets(&entries);
     let same = std::fs::read_to_string(dir.join(PARTIAL)).is_ok_and(|b| b == build) || read_marker(dir).is_some_and(|m| m.build == build);
     let there = |i: usize, p: &Path| same && std::fs::metadata(dir.join(p)).is_ok_and(|m| m.is_file() && m.len() == entries[i].size);
-    let total: u64 = todo.iter().map(|(i, _)| entries[*i].size).sum();
     let (have, left): (Vec<_>, Vec<_>) = todo.into_iter().partition(|(i, p)| there(*i, p));
+    let start = || std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join(PARTIAL), build));
+    unpack(&first, &entries, dir, have, left, &start, cancelled, progress)
+}
+fn open_build<'a>(http: &'a dyn Http, address: &'a (dyn Fn() -> Result<String, String> + Sync)) -> Result<(Remote<'a>, Vec<Entry>), String> {
+    let mut r = Remote::open(http, address)?; let e = zip_entries(&mut r)?; Ok((r, e))
+}
+/// How much a build is to download.
+pub fn build_size(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> + Sync)) -> Result<u64, String> { Remote::open(http, address).map(|r| r.len) }
+
+/// The files in `left` out of the archive into `dir`; `have` is there already. `start` notes the download in the folder once there is room for it.
+fn unpack(first: &Remote, entries: &[Entry], dir: &Path, have: Vec<(usize, PathBuf)>, left: Vec<(usize, PathBuf)>, start: &dyn Fn() -> std::io::Result<()>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+    let total: u64 = have.iter().chain(&left).map(|(i, _)| entries[*i].size).sum();
     let done = AtomicU64::new(have.iter().map(|(i, _)| entries[*i].size).sum());
     crate::installdir::check_disk_space(dir, total.saturating_sub(done.load(Ordering::Relaxed)))?;
-    std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join(PARTIAL), build)).map_err(|e| format!("Could not write to {}: {e}", dir.display()))?;
-    let (left, stop, problem) = (Mutex::new(jobs(&entries, left)), AtomicBool::new(false), Mutex::new(None::<String>));
+    start().map_err(|e| format!("Could not write to {}: {e}", dir.display()))?;
+    let (left, stop, problem) = (Mutex::new(jobs(entries, left)), AtomicBool::new(false), Mutex::new(None::<String>));
     let work = |mut r: Remote| loop {
         let Some(job) = left.lock().unwrap().pop() else { return };
         r.until = job.last().map_or(r.len, |(i, _)| entries[*i].offset + entries[*i].comp + 65_536);   // the file's own header (its name again) comes before its data
@@ -184,9 +198,62 @@ pub fn download(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> +
     if cancelled() { return Err("Cancelled".into()); }
     match problem.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
 }
+// ---------------------------------------------------------------- DLC: a zip of its own, unpacked over the game
+
+/// What a DLC's unfinished download has put in the game's folder: the build, and the files that were not there before (all a cancel may delete).
+fn dlc_state(dir: &Path, offer: &str) -> PathBuf { dir.join(format!(".zest-ea-dlc-{}", offer.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>())) }
+fn read_dlc_state(p: &Path) -> (String, Vec<PathBuf>) {
+    let v: Value = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    (v["build"].as_str().unwrap_or("").into(), v["new"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter_map(safe_rel).collect())
+}
+/// Takes an unfinished DLC back out of the game's folder.
+fn remove_dlc_files(dir: &Path, offer: &str) {
+    let state = dlc_state(dir, offer);
+    for rel in read_dlc_state(&state).1 {
+        let p = dir.join(&rel); let _ = std::fs::remove_file(&p);
+        // folders it leaves empty go too, never the game's own
+        let mut up = p.parent(); while let Some(d) = up.filter(|d| *d != dir && d.starts_with(dir)) { if std::fs::remove_dir(d).is_err() { break; } up = d.parent(); }
+    }
+    let _ = std::fs::remove_file(state);
+}
+/// Downloads and unpacks a DLC into the game's folder `dir`. Gives its setup step, when it has one: (program relative to `dir`, arguments). Err("Cancelled") has removed the DLC again.
+pub fn download_dlc(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> + Sync), dir: &Path, d: &Dlc, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<Option<(PathBuf, String)>, String> {
+    let (first, entries) = open_build(http, address)?;
+    // the game's folder may spell a folder another way: on Windows it is the same one
+    let todo: Vec<(usize, PathBuf)> = targets(&entries).into_iter().map(|(i, p)| { let to = case_insensitive_join(dir, &p.to_string_lossy()); (i, to.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(p)) }).collect();
+    let state = dlc_state(dir, &d.offer);
+    let (build, mut new) = read_dlc_state(&state);
+    let ours: HashSet<PathBuf> = new.iter().cloned().collect();
+    new.extend(todo.iter().filter(|(_, p)| !ours.contains(p) && !dir.join(p).exists()).map(|(_, p)| p.clone()));
+    let setup = todo.iter().map(|(_, p)| p).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("installerdata.xml"))).cloned();
+    // the setup program lies beside that file, whatever path the file gives: that one can also mean the game's own
+    let touchup = setup.as_ref().and_then(|x| todo.iter().map(|(_, p)| p).find(|p| p.parent() == x.parent() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("touchup.exe")))).cloned();
+    let there = |i: usize, p: &PathBuf| build == d.build && ours.contains(p) && std::fs::metadata(dir.join(p)).is_ok_and(|m| m.is_file() && m.len() == entries[i].size);
+    let (have, left): (Vec<_>, Vec<_>) = todo.iter().cloned().partition(|(i, p)| there(*i, p));
+    let note = json!({"build": d.build, "new": new.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()}).to_string();
+    let r = unpack(&first, &entries, dir, have, left, &|| std::fs::write(&state, &note), cancelled, progress);
+    if r.as_ref().is_err_and(|e| e == "Cancelled") { remove_dlc_files(dir, &d.offer); }
+    r?;
+    let args = setup.and_then(|x| std::fs::read(dir.join(x)).ok()).and_then(|b| {
+        let t = manifest_text(&b); let doc = roxmltree::Document::parse(&t).ok()?;
+        let n = doc.descendants().find(|n| n.children().any(|c| c.has_tag_name("filePath") && c.text().is_some_and(|t| t.trim().to_ascii_lowercase().ends_with("touchup.exe"))))?;
+        n.children().find(|c| c.has_tag_name("parameters")).and_then(|c| c.text()).map(String::from)
+    });
+    Ok(touchup.zip(args))
+}
+/// Runs the setup steps of the DLC that has one, all in one go.
+pub fn set_up_dlc(prefix: &Path, dir: &Path, steps: &[(PathBuf, String)]) -> Result<(), String> {
+    if steps.is_empty() { return Ok(()); }
+    let lines: Vec<String> = steps.iter().map(|(p, args)| format!("\"{}\" {}", bat_quote(&win_path(&dir.join(p))), bat_quote(&touchup_args(args, dir)))).collect();
+    run_batch(prefix, &lines, Duration::from_secs(600)).map_err(|e| format!("The setup of its DLC did not finish: {e}"))
+}
+/// The DLC is complete: its download is no longer an unfinished one.
+pub fn dlc_finished(dir: &Path, offer: &str) { let _ = std::fs::remove_file(dlc_state(dir, offer)); }
+
 /// The download is complete and set up: `dir` now counts as an installed game.
 pub fn finish(dir: &Path, m: &Marker) -> Result<(), String> {
-    std::fs::write(dir.join(MARKER), serde_json::to_string_pretty(&json!({"offer": m.offer, "content": m.content, "title": m.title, "version": m.version, "build": m.build, "exe": m.exe, "args": m.args})).unwrap_or_default()).map_err(|e| format!("Could not finish the install: {e}"))?;
+    std::fs::write(dir.join(MARKER), serde_json::to_string_pretty(&json!({"offer": m.offer, "content": m.content, "title": m.title, "version": m.version, "build": m.build, "exe": m.exe, "args": m.args,
+        "dlc": m.dlc.iter().map(|d| json!({"offer": d.offer, "name": d.name, "build": d.build})).collect::<Vec<_>>()})).unwrap_or_default()).map_err(|e| format!("Could not finish the install: {e}"))?;
     let _ = std::fs::remove_file(dir.join(PARTIAL));
     Ok(())
 }
@@ -342,6 +409,30 @@ mod tests {
         assert!(get(&c, &d, "b").unwrap_err().contains("did not arrive intact") && !d.join("b.bin").exists() && !d.join("b.bin.zest-part").exists());
         assert_eq!(download(&cdn(&[("a.bin", b"x")]), &|| Ok("u".into()), &d, "b", &|| true, &mut |_, _| {}).unwrap_err(), "Cancelled");
         let d2 = tmpdir("ac"); assert!(get(&cdn(&[("EAAntiCheat.Installer.exe", b"x")]), &d2, "b").unwrap_err().contains("EA App") && !d2.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test] fn a_dlc_goes_over_the_game_and_a_cancel_takes_only_the_dlc_out() {
+        let xml = b"<game><executable><filePath>/__Installer/touchup.exe</filePath><parameters>pdlcinstall -pdlcInstallPath \"{installLocation}\"</parameters></executable></game>";
+        let files: Vec<(&str, &[u8])> = vec![("addins/x/a.txt", b"dlc a"), ("Data/shared.txt", b"new"), ("addins/x/__Installer/installerdata.xml", xml), ("addins/x/__Installer/Touchup.exe", b"t")];
+        let d = tmpdir("dlc"); std::fs::create_dir_all(d.join("data")).unwrap(); std::fs::create_dir_all(d.join("__Installer")).unwrap();
+        std::fs::write(d.join("data/shared.txt"), b"old").unwrap(); std::fs::write(d.join("__Installer/Touchup.exe"), b"the game's own").unwrap();
+        let get = |c: &Cdn, build: &str, cancel: bool| { let n = AtomicU64::new(0); download_dlc(c, &|| Ok("u".into()), &d, &Dlc { offer: "OFB-A:1".into(), name: "X".into(), build: build.into() }, &|| cancel && n.fetch_add(1, Ordering::SeqCst) > 0, &mut |_, _| {}) };
+        // cancelled: the game's files stay, the DLC's and the folders it made go
+        assert_eq!(get(&cdn(&files), "b1", true).unwrap_err(), "Cancelled");
+        assert!(!d.join("addins").exists() && !d.join("Data").exists() && d.join("data/shared.txt").is_file() && !dlc_state(&d, "OFB-A:1").exists());
+        // the setup program is the DLC's, not the game's that its file seems to name; a folder spelled another way is the same folder
+        let step = get(&cdn(&files), "b1", false).unwrap().unwrap();
+        assert_eq!(step, (PathBuf::from("addins/x/__Installer/Touchup.exe"), "pdlcinstall -pdlcInstallPath \"{installLocation}\"".to_string()));
+        assert_eq!((std::fs::read(d.join("data/shared.txt")).unwrap(), std::fs::read(d.join("__Installer/Touchup.exe")).unwrap()), (b"new".to_vec(), b"the game's own".to_vec()));
+        // again before it was finished: only what is missing (and what the game had too) is fetched; another build trusts nothing
+        std::fs::write(d.join("addins/x/a.txt"), b"DLC A").unwrap(); get(&cdn(&files), "b1", false).unwrap();
+        assert_eq!(std::fs::read(d.join("addins/x/a.txt")).unwrap(), b"DLC A");
+        get(&cdn(&files), "b2", false).unwrap(); assert_eq!(std::fs::read(d.join("addins/x/a.txt")).unwrap(), b"dlc a");
+        dlc_finished(&d, "OFB-A:1"); assert!(!dlc_state(&d, "OFB-A:1").exists());
+        // no setup step of its own is fine
+        assert_eq!(download_dlc(&cdn(&[("BioGame/DLC/y.pcc", b"y")]), &|| Ok("u".into()), &d, &Dlc { offer: "2".into(), ..Default::default() }, &|| false, &mut |_, _| {}).unwrap(), None);
+        let m = Marker { content: "1".into(), exe: "a.exe".into(), dlc: vec![Dlc { offer: "O".into(), name: "N".into(), build: "B".into() }], ..Default::default() };
+        finish(&d, &m).unwrap(); assert_eq!(read_marker(&d), Some(m));
         let _ = std::fs::remove_dir_all(&d);
     }
     const NEW: &str = r#"<?xml version='1.0' encoding='utf-8'?><DiPManifest version="4.0"><buildMetaData><gameVersion version="1.0.3.1" /></buildMetaData><runtime>

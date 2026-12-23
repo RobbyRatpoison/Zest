@@ -607,7 +607,7 @@ impl LibrarySource for EpicSource {
         crate::installdir::check_disk_space(&dir, m.install_size().saturating_sub(have))?;
         log(&format!("Epic install: {:?} build {} ({} files, {:.1} MB to download, {:.1} MB installed) into {}", g.name, m.build_version, m.files.len(), m.download_size() as f64 / 1e6, m.install_size() as f64 / 1e6, dir.display()));
         let name = g.name.clone();
-        let r = ei::download(&dir, &m, &base, &fetch, &|| cancel.is_set(), &mut |d, t| progress(&format!("Downloading {name}: {} of {} MB", super::folder::mb(d), super::folder::mb(t)), d, t));
+        let r = ei::download(&dir, &m, &base, &fetch, &|| cancel.is_set(), &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t));
         match r {
             Ok(o) => log(&format!("Epic install: {:?} done ({:.1} MB written, {} files already there, {} links skipped)", g.name, o.written as f64 / 1e6, o.already_there, o.symlinks_skipped)),
             // a cancel removes what was downloaded; any other stop keeps it, so installing again continues where it stopped (games can be tens of GB)
