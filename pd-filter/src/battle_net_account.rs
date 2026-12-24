@@ -127,7 +127,12 @@ impl<'a> Session<'a> {
         match self.get(&format!("{BASE}/api/"), Duration::from_secs(10)) {
             Err(_) => None,
             Ok(r) if r.status == 401 || r.status == 403 => Some(false),
-            Ok(r) => { crate::net::log(&format!("Battle.net account: /api/ answered {} {}", r.status, r.body.chars().take(120).collect::<String>())); serde_json::from_str::<serde_json::Value>(&r.body).ok().map(|v| v["authenticated"].as_bool().unwrap_or(false)) }
+            Ok(r) => {
+                let ok = serde_json::from_str::<serde_json::Value>(&r.body).ok().map(|v| v["authenticated"].as_bool().unwrap_or(false));
+                // never the answer itself: it holds the user's IP address and account number
+                crate::net::log(&format!("Battle.net account: /api/ answered {} ({})", r.status, match ok { Some(true) => "signed in", Some(false) => "signed out", None => "not JSON" }));
+                ok
+            }
         }
     }
     pub fn battletag(&mut self) -> Option<String> {

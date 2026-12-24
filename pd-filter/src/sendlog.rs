@@ -22,7 +22,11 @@ pub fn redact(text: &str) -> String {
     let h = H.get_or_init(|| Regex::new(r#"(?i)(?P<pre>(?:authorization|cookie|x-api-key)\s*[:=]\s*(?:bearer\s+|basic\s+)?)(?P<val>[^\s'",;]+)"#).unwrap());
     let t = q.replace_all(text, |c: &Captures| format!("{}{}={PLACEHOLDER}", &c["pre"], &c["name"]));
     let t = j.replace_all(&t, |c: &Captures| format!("{}{PLACEHOLDER}", &c["pre"]));
-    h.replace_all(&t, |c: &Captures| format!("{}{PLACEHOLDER}", &c["pre"])).into_owned()
+    let t = h.replace_all(&t, |c: &Captures| format!("{}{PLACEHOLDER}", &c["pre"]));
+    // logs written before v2026.12.8 hold the start of Battle.net's account answer: the user's IP address and account number
+    static P: OnceLock<Regex> = OnceLock::new();
+    let p = P.get_or_init(|| Regex::new(r#"(?i)(?P<pre>"(?:userIp|userProxiedIp|accountId)"\s*:\s*)(?:"[^"]*"?|\d+)"#).unwrap());
+    p.replace_all(&t, |c: &Captures| format!("{}\"{PLACEHOLDER}\"", &c["pre"])).into_owned()
 }
 
 fn civil(days: i64) -> (i64, i64, i64) {
@@ -109,6 +113,8 @@ mod tests {
                   format!("POST https://x/token?access_token={KEY}&scope=a"), format!("Cookie: sessionid={KEY}; other=1")] {
             let c = redact(&t); assert!(!c.contains(KEY) && !c.contains("76561198000000000"), "{c}");
         }
+        let old = redact(r#"Battle.net account: /api/ answered 200 {"userIp":"203.0.113.7","userProxiedIp":"","accountId":123456789,"loginUri":"<url>"#);
+        assert!(!old.contains("203.0.113.7") && !old.contains("123456789") && old.contains("answered 200") && old.contains("loginUri"), "{old}");
         assert!(redact("https://x/y?key=K&format=json").contains("format=json"));
         let plain = "ordinary line with no secrets, key figures and exit code=1"; assert_eq!(redact(plain), plain);
     }
