@@ -412,6 +412,27 @@ fn already_written(path: &Path, f: &FileEntry) -> bool {
     ctx.finish().as_ref() == f.sha1
 }
 
+/// A file whose writing was cut off: open at the end of its last whole piece but one, with the checksum so far and how many pieces are there. The checksum at the end proves it all.
+fn continue_part(tmp: &Path, f: &FileEntry) -> Option<(std::fs::File, digest::Context, usize)> {
+    use std::io::Seek;
+    let len = std::fs::metadata(tmp).ok()?.len();
+    if f.sha1 == [0u8; 20] { return None; }
+    let (mut n, mut at) = (0, 0u64);
+    for p in &f.parts { if at + p.size as u64 >= len { break; } at += p.size as u64; n += 1; }
+    if n == 0 { return None; }
+    let mut fh = std::fs::OpenOptions::new().read(true).write(true).open(tmp).ok()?;
+    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    let (mut buf, mut left) = (vec![0u8; 1 << 20], at);
+    while left > 0 { let k = buf.len().min(left as usize); fh.read_exact(&mut buf[..k]).ok()?; ctx.update(&buf[..k]); left -= k as u64; }
+    fh.set_len(at).ok()?; fh.seek(std::io::SeekFrom::Start(at)).ok()?;
+    Some((fh, ctx, n))
+}
+/// How much of `m` is in `root` already, unfinished files included.
+pub fn on_disk(root: &Path, m: &Manifest) -> u64 {
+    m.files.iter().filter_map(|f| { let p = root.join(safe_rel(&f.filename)?); let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        Some(if len(&p) == f.size() { f.size() } else { len(&p.with_file_name(format!("{}.zest-part", p.file_name()?.to_string_lossy()))).min(f.size()) }) }).sum()
+}
+
 /// Writes every file of `m` into `root`, fetching chunks from `base`. Files already present and correct are kept, so a second run continues an interrupted one.
 /// `progress(done, total)` counts install bytes (files' sizes). Err("Cancelled") on cancel; nothing is cleaned up here.
 pub fn download(root: &Path, m: &Manifest, base: &str, fetch: Fetch, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<Outcome, String> {
@@ -438,9 +459,18 @@ pub fn download(root: &Path, m: &Manifest, base: &str, fetch: Fetch, cancelled: 
         if let Some(d) = dest.parent() { std::fs::create_dir_all(d).map_err(|e| format!("Could not make {}: {e}", d.display()))?; }
         // written under a temporary name and renamed when complete and checked, so a half-written file never passes for a finished one
         let tmp = dest.with_file_name(format!("{}.zest-part", dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-        let mut fh = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp).map_err(|e| format!("Could not write {rel}: {e}"))?);
-        let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-        for p in &f.parts {
+        let before = done;
+        let mut again = continue_part(&tmp, f);
+        loop {
+        let resumed = again.is_some();
+        let (file, mut ctx, skip) = match again.take() { Some(x) => x, None => (std::fs::File::create(&tmp).map_err(|e| format!("Could not write {rel}: {e}"))?, digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY), 0) };
+        let mut fh = std::io::BufWriter::with_capacity(1 << 20, file);
+        for p in &f.parts[..skip] {
+            done += p.size as u64;
+            if let Some(n) = refs.get_mut(&p.guid) { *n = n.saturating_sub(1); if *n == 0 && cache.remove(&p.guid).map(|d| cached -= d.len()).is_some() { order.retain(|g| *g != p.guid); } }
+        }
+        if skip > 0 { progress(done, total); }
+        for p in &f.parts[skip..] {
             if cancelled() { return Err("Cancelled".into()); }
             if !cache.contains_key(&p.guid) {
                 let info = m.chunks.get(&p.guid).ok_or_else(|| format!("{rel} needs chunk {} that the manifest does not list", guid_hex(&p.guid)))?;
@@ -457,7 +487,12 @@ pub fn download(root: &Path, m: &Manifest, base: &str, fetch: Fetch, cancelled: 
         }
         fh.flush().map_err(|e| format!("Could not write {rel}: {e}"))?;
         drop(fh);
-        if f.sha1 != [0u8; 20] && ctx.finish().as_ref() != f.sha1 { let _ = std::fs::remove_file(&tmp); return Err(format!("{rel} did not match its checksum after downloading")); }
+        if f.sha1 != [0u8; 20] && ctx.finish().as_ref() != f.sha1 {
+            // what was there belonged to another build: this file once more, from its start
+            if resumed { done = before; continue; }
+            let _ = std::fs::remove_file(&tmp); return Err(format!("{rel} did not match its checksum after downloading")); }
+        break;
+        }
         std::fs::rename(&tmp, &dest).map_err(|e| format!("Could not write {rel}: {e}"))?;
         #[cfg(unix)] if f.executable() { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)); }
     }
@@ -759,6 +794,15 @@ pub mod tests {
             let fix = download(&dir, &m, "https://cdn/base", &fetch, &|| false, &mut |_, _| {}).unwrap();
             assert_eq!((fix.written, fix.already_there), (11, 4));
             assert_eq!(std::fs::read(dir.join("Content/a.pak")).unwrap(), b"hello world");
+            // a big file cut off in the middle goes on from there; one whose start is another build's is written again
+            let (big, data, _) = f.iter().max_by_key(|x| x.1.len()).unwrap(); let part = dir.join(format!("{big}.zest-part"));
+            assert!(data.len() > 2100);
+            for (start, all) in [(data[..2100].to_vec(), false), (vec![9u8; 2100], true)] {
+                std::fs::remove_file(dir.join(big)).unwrap(); std::fs::write(&part, &start).unwrap();
+                assert_eq!(on_disk(&dir, &m), m.install_size() - data.len() as u64 + 2100);
+                let o = download(&dir, &m, "https://cdn/base", &fetch, &|| false, &mut |_, _| {}).unwrap();
+                assert_eq!(&std::fs::read(dir.join(big)).unwrap(), data); assert!(!part.exists()); assert_eq!(o.written >= data.len() as u64, all, "{}", o.written);
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

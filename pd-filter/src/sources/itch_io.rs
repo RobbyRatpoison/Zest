@@ -311,21 +311,19 @@ impl LibrarySource for ItchSource {
         let filename = Some(text(upload, "filename")).filter(|f| !f.is_empty() && !f.contains(['/', '\\'])).unwrap_or("game.zip").to_string();
         let dir = self.dir().join(format!("{}_{}", super::indiegala::safe_dirname(&g.name), g.platform_id));
         crate::installdir::check_writable(&dir)?;
-        let archive = dir.join(format!("_dl_{filename}"));
+        let archive = dir.join(&filename);
         let name = g.name.clone();
         log(&format!("itch.io: downloading {filename:?} for {name:?}"));
         let fail = |e: String| { let _ = std::fs::remove_dir_all(&dir); e };
-        super::folder::download(self.http.as_ref(), &url, &archive, cancel, &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t)).map_err(fail)?;
+        // only a cancel removes what there is: anything else can be continued
+        super::folder::download_resuming(self.http.as_ref(), &url, &archive, cancel, &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t)).map_err(|e| if e == "Cancelled" || !super::folder::unfinished(&archive) { fail(e) } else { e })?;
         let mut note = None;
         if crate::archive::kind_of(&filename).is_none() && !crate::archive::is_zip_payload(&archive) {
             // a single program (an AppImage, a .exe, a .sh): it is the game
-            let dest = dir.join(&filename);
-            std::fs::rename(&archive, &dest).map_err(|e| fail(format!("Could not save the download: {e}")))?;
+            super::folder::settle(&archive);
         } else {
-            let named = dir.join(&filename);   // unpack() decides by the file name, so it gets the real one
-            std::fs::rename(&archive, &named).map_err(|e| fail(format!("Could not save the download: {e}")))?;
             progress(&format!("Unpacking {name}"), 0, 0);
-            note = super::folder::unpack(&named, &dir, cancel, &mut |d, t| progress(&format!("Unpacking {name}: {}", super::folder::progress_of(d, t)), d, t)).map_err(fail)?;
+            note = super::folder::unpack(&archive, &dir, cancel, &mut |d, t| progress(&format!("Unpacking {name}: {}", super::folder::progress_of(d, t)), d, t)).map_err(fail)?;
         }
         flatten_single_folder(&dir);
         mark_executables(&dir);
@@ -577,7 +575,7 @@ mod behaviour {
         let got = s.install(&cx(&d, site.clone()), &g, &mut |m, _, _| says.push(m.to_string()), &Cancel::new()).unwrap();
         let dir = d.join("games").join(format!("{}_11", super::super::indiegala::safe_dirname("Game: A!")));
         assert_eq!(got.install_path, dir.to_string_lossy());
-        assert!(dir.join("empty.txt").is_file() && !dir.join("game.zip").exists() && !dir.join("_dl_game.zip").exists(), "unpacked, archive removed");
+        assert!(dir.join("empty.txt").is_file() && !dir.join("game.zip").exists(), "unpacked, archive removed");
         let asked = site.asked.lock().unwrap().clone();
         assert!(asked.iter().any(|u| u.ends_with("/GOODKEY/download-key/1/uploads")) && asked.iter().any(|u| u.ends_with("/GOODKEY/game/11/uploads")), "falls back to the game endpoint when the key lists nothing");
         assert!(asked.iter().any(|u| u.ends_with("/upload/77/download?download_key_id=1")) && asked.iter().any(|u| u == "https://cdn.example/file.zip"));

@@ -94,8 +94,104 @@ pub fn download(http: &dyn crate::net::Http, url: &str, dest: &Path, cancel: &cr
     Ok(s.done)
 }
 
+/// Beside a file that is being downloaded: its unfinished part, and a note of how long the whole is. Both start with a dot, so a folder with nothing else in it still counts as empty.
+fn part_of(dest: &Path) -> (PathBuf, PathBuf) {
+    let n = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (dest.with_file_name(format!(".{n}.zest-part")), dest.with_file_name(format!(".{n}.zest-size")))
+}
+/// How much of an unfinished download of `dest` is there.
+pub fn part_len(dest: &Path) -> u64 { std::fs::metadata(part_of(dest).0).map_or(0, |m| m.len()) }
+/// A download of `dest` was started and can be continued.
+pub fn unfinished(dest: &Path) -> bool { part_of(dest).1.is_file() && part_len(dest) > 0 }
+/// `dest` has been used (unpacked, checked): the next download of it starts from nothing.
+pub fn settle(dest: &Path) { let (part, note) = part_of(dest); let _ = std::fs::remove_file(part); let _ = std::fs::remove_file(note); }
+
+/// `download` that continues where an earlier one stopped (Zest was closed, the network went away). The end of what is there is asked for again and compared, so only the same file is continued;
+/// a server that cannot send the rest, or has another file by now, gets it from the start. A file that was complete but not settled is checked the same way and kept. A cancel leaves nothing behind.
+pub fn download_resuming(http: &dyn crate::net::Http, url: &str, dest: &Path, cancel: &crate::net::Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<u64, String> {
+    const CHECK: u64 = 64 * 1024;
+    let (part, note) = part_of(dest);
+    let total = std::fs::read_to_string(&note).ok().and_then(|t| t.trim().parse::<u64>().ok()).filter(|t| *t > 0);
+    if total.is_some() && std::fs::metadata(dest).ok().map(|m| m.len()) == total { let _ = std::fs::rename(dest, &part); }
+    let have = part_len(dest);
+    if let Some(total) = total.filter(|t| have > 0 && have <= *t) {
+        let from = have.saturating_sub(CHECK);
+        if let Some(r) = fetch_part(http, url, dest, Some((from, have, total)), cancel, progress) {
+            if r.is_ok() { crate::net::log(&format!("download: continued at {} of {}", size(have), size(total))); }
+            return r;
+        }
+        crate::net::log("download: the file is not the one that was started, or the server cannot continue it; starting over");
+    }
+    fetch_part(http, url, dest, None, cancel, progress).unwrap_or_else(|| Err("The download failed".into()))
+}
+/// One request of `download_resuming`: the whole file, or from `(from, have, total)` on. None = it cannot be continued.
+fn fetch_part(http: &dyn crate::net::Http, url: &str, dest: &Path, on: Option<(u64, u64, u64)>, cancel: &crate::net::Cancel, progress: &mut dyn FnMut(u64, u64)) -> Option<Result<u64, String>> {
+    use std::cell::RefCell;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    struct St { file: Option<std::fs::File>, tail: Vec<u8>, other: bool, problem: Option<String>, total: u64, done: u64, last: std::time::Instant }
+    let (part, note) = part_of(dest);
+    let dir = dest.parent()?;
+    let mut st = St { file: None, tail: vec![], other: false, problem: None, total: 0, done: 0, last: std::time::Instant::now() };
+    let mut headers = vec![];
+    let range = on.map(|(from, _, _)| format!("bytes={from}-"));
+    if let Some((from, have, total)) = on {
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&part).ok()?;
+        f.seek(SeekFrom::Start(from)).ok()?;
+        Read::by_ref(&mut f).take(have - from).read_to_end(&mut st.tail).ok()?;
+        st.file = Some(f); st.total = total; st.done = have;
+        headers.push(("Range", range.as_deref()?));
+    }
+    let st = RefCell::new(st);
+    let prog = RefCell::new(progress);
+    let r = http.get_stream(url, &headers,
+        &mut |status, len| {
+            let mut s = st.borrow_mut();
+            if let Some((from, have, total)) = on {
+                if status != 206 || len != Some(total - from) { s.other = true; return false; }
+                if let Err(e) = crate::installdir::check_disk_space(dir, total - have) { s.problem = Some(e); return false; }
+                return true;
+            }
+            if status != 200 { s.problem = Some(format!("The download was refused (HTTP {status})")); return false; }
+            s.total = len.unwrap_or(0);
+            if s.total > 0 { if let Err(e) = crate::installdir::check_disk_space(dir, s.total) { s.problem = Some(e); return false; } }
+            let _ = std::fs::remove_file(&note);
+            match std::fs::File::create(&part) { Ok(f) => s.file = Some(f), Err(e) => { s.problem = Some(format!("Could not write {}: {e}", dest.display())); return false; } }
+            if s.total > 0 { let _ = std::fs::write(&note, s.total.to_string()); }
+            true
+        },
+        &mut |chunk| {
+            let mut s = st.borrow_mut();
+            if cancel.is_set() { s.problem = Some("Cancelled".into()); return false; }
+            // the end of what is there comes first, to be compared
+            let n = chunk.len().min(s.tail.len());
+            if s.tail[..n] != chunk[..n] { s.other = true; return false; }
+            s.tail.drain(..n);
+            let new = &chunk[n..];
+            if let Some(f) = s.file.as_mut() { if let Err(e) = f.write_all(new) { s.problem = Some(format!("Could not write the download: {e}")); return false; } }
+            s.done += new.len() as u64;
+            if s.last.elapsed() >= std::time::Duration::from_millis(250) { s.last = std::time::Instant::now(); (prog.borrow_mut())(s.done, s.total); }
+            true
+        });
+    let s = st.into_inner();
+    drop(s.file);
+    if s.other { return None; }
+    if let Some(p) = s.problem { if p == "Cancelled" { settle(dest); } return Some(Err(p)); }
+    let stopped = |why: String| { let kept = unfinished(dest); if !kept { settle(dest); } Some(Err(if kept { format!("{why}. Install again to continue where it stopped.") } else { why })) };
+    if let Err(e) = r { return stopped(format!("The download failed: {e}")); }
+    if s.total > 0 && s.done < s.total || !s.tail.is_empty() { return stopped("The download ended early".into()); }
+    if let Err(e) = std::fs::rename(&part, dest) { return Some(Err(format!("Could not write {}: {e}", dest.display()))); }
+    (prog.into_inner())(s.done, s.total.max(s.done));
+    Some(Ok(s.done))
+}
+
 /// Unpacks a downloaded archive into its folder and removes the archive; for a file Zest cannot unpack it is left in place and the note says so.
 pub fn unpack(archive: &Path, dir: &Path, cancel: &crate::net::Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<Option<String>, String> {
+    // done with, or not usable: either way the next install downloads it again (only an unpacking cut off by closing Zest goes on with the same archive)
+    let r = unpack_it(archive, dir, cancel, progress);
+    settle(archive);
+    r
+}
+fn unpack_it(archive: &Path, dir: &Path, cancel: &crate::net::Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<Option<String>, String> {
     let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if crate::archive::kind_of(&name).is_none() && crate::archive::is_zip_payload(archive) { unpack_installer(archive, dir, cancel, progress)?; return Ok(None); }
     if crate::archive::kind_of(&name).is_none() { return Ok(Some(format!("{name} was downloaded to {} but Zest cannot unpack that kind of file; open it yourself.", dir.display()))); }
@@ -328,6 +424,55 @@ mod pick_tests {
         assert_eq!(folder_used_by(&db, -2, &first).as_deref(), Some("Game: Deluxe"));
         assert_eq!(folder_used_by(&db, -1, &first), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+    /// A server with one file. `ranges` = it can send the rest of a file; `stop` = the connection ends after that many bytes.
+    struct Files { data: Vec<u8>, ranges: bool, stop: Option<usize>, sent: std::sync::Mutex<usize> }
+    impl crate::net::Http for Files {
+        fn get(&self, _u: &str, _h: &[(&str, &str)], _t: std::time::Duration) -> Result<crate::net::Response, crate::net::NetError> { unreachable!() }
+        fn get_stream(&self, _u: &str, h: &[(&str, &str)], on_head: &mut dyn FnMut(u16, Option<u64>) -> bool, on_chunk: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), crate::net::NetError> {
+            let from = h.iter().find(|(k, _)| *k == "Range").filter(|_| self.ranges).map(|(_, v)| v.trim_start_matches("bytes=").trim_end_matches('-').parse::<usize>().unwrap());
+            let d = &self.data[from.unwrap_or(0)..];
+            if !on_head(if from.is_some() { 206 } else { 200 }, Some(d.len() as u64)) { return Ok(()); }
+            let mut n = 0;
+            for c in d.chunks(10_000) { if self.stop.is_some_and(|s| n >= s) { return Err(crate::net::NetError("gone".into())); } n += c.len(); *self.sent.lock().unwrap() += c.len(); if !on_chunk(c) { return Ok(()); } }
+            Ok(())
+        }
+    }
+    #[test] fn a_download_goes_on_where_it_stopped_but_only_with_the_same_file() {
+        let d = std::env::temp_dir().join(format!("zest_folder_resume_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); let dest = d.join("game.zip");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i / 7 % 251) as u8).collect(); let mut other = data.clone(); other[150_000] ^= 1;
+        let get = |data: &[u8], ranges: bool, stop: Option<usize>, c: &crate::net::Cancel| { let s = Files { data: data.to_vec(), ranges, stop, sent: Default::default() }; let r = download_resuming(&s, "u", &dest, c, &mut |_, _| {}); let n = *s.sent.lock().unwrap(); (r, n) };
+        let go = crate::net::Cancel::new();
+        let start = |stop: usize| { let (r, _) = get(&data, true, Some(stop), &go); assert!(r.unwrap_err().contains("continue where it stopped")); assert_eq!(part_len(&dest), stop as u64); assert!(!dest.exists() && !has_content(&d), "a part does not look like an installed game"); };
+        start(200_000);
+        let (r, sent) = get(&data, true, None, &go); assert_eq!((r.unwrap(), sent), (300_000, 100_000 + 65_536)); assert_eq!(std::fs::read(&dest).unwrap(), data);
+        // complete but not unpacked yet: only its end is asked for again
+        let (r, sent) = get(&data, true, None, &go); assert_eq!((r.unwrap(), sent), (300_000, 65_536)); assert_eq!(std::fs::read(&dest).unwrap(), data);
+        settle(&dest); std::fs::remove_file(&dest).unwrap();
+        // the file changed meanwhile (same length), has another length, or the server cannot continue: from the start
+        for (new, ranges) in [(other.clone(), true), (data[..250_000].to_vec(), true), (data.clone(), false)] {
+            start(200_000); let (r, _) = get(&new, ranges, None, &go); assert!(r.is_ok()); assert_eq!(std::fs::read(&dest).unwrap(), new); settle(&dest); std::fs::remove_file(&dest).unwrap();
+        }
+        // a cancel leaves nothing
+        start(200_000); let c = crate::net::Cancel::new(); c.cancel(); assert_eq!(get(&data, true, None, &c).0.unwrap_err(), "Cancelled"); assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// Over the real network: a 29 MB file of NVIDIA's, cut off in the middle and continued, has the right checksum.
+    #[test] #[ignore] fn real_download_is_continued() {
+        struct Cut(crate::net::UreqHttp, std::sync::atomic::AtomicU64, u64);
+        impl crate::net::Http for Cut {
+            fn get(&self, _u: &str, _h: &[(&str, &str)], _t: std::time::Duration) -> Result<crate::net::Response, crate::net::NetError> { unreachable!() }
+            fn get_stream(&self, u: &str, h: &[(&str, &str)], a: &mut dyn FnMut(u16, Option<u64>) -> bool, b: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), crate::net::NetError> {
+                println!("asked with {h:?}"); self.1.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.0.get_stream(u, h, &mut |s, l| { println!("HTTP {s}, {l:?} bytes"); a(s, l) }, &mut |c| { self.1.fetch_add(c.len() as u64, std::sync::atomic::Ordering::Relaxed) + (c.len() as u64) < self.2 && b(c) })
+            }
+        }
+        let d = std::env::temp_dir().join(format!("zest_real_resume_{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); let dest = d.join("physx.exe");
+        let (u, go) = ("https://us.download.nvidia.com/Windows/9.23.1019/PhysX_9.23.1019_SystemSoftware.exe", crate::net::Cancel::new());
+        println!("{:?}, {} there", download_resuming(&Cut(crate::net::UreqHttp::new(), Default::default(), 12_000_000), u, &dest, &go, &mut |_, _| {}), part_len(&dest));
+        println!("{:?}", download_resuming(&Cut(crate::net::UreqHttp::new(), Default::default(), u64::MAX), u, &dest, &go, &mut |_, _| {}));
+        let sum: String = ring::digest::digest(&ring::digest::SHA256, &std::fs::read(&dest).unwrap()).as_ref().iter().map(|b| format!("{b:02x}")).collect(); let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(sum, "9b42b84e881769d681e09f62a1b51532616b2e6a2d5d99d0ccae6eb5fbbc208c");
     }
     #[test] fn the_same_folder_gives_the_same_key() {
         assert_eq!(path_key("/a/games/Game/"), path_key("/a/games/Game"));

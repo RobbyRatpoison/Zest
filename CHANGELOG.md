@@ -28,6 +28,7 @@ Sharper covers, and Windows links that open the right page.
 ## v2026.12.6
 A details page for List view, with wide art and full store descriptions.
 
+- An install cut off by closing Zest continues at the next start, where it stopped.
 ### New
 - List view shows the selected game on a details page: wide art, its facts and the full store description.
 - Descriptions show the store's pictures and short clips.

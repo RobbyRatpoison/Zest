@@ -224,7 +224,7 @@ impl LibrarySource for IndiegalaSource {
         crate::installdir::check_writable(&dir)?;
         let archive = dir.join(&filename);
         let name = g.name.clone();
-        super::folder::download(self.http.as_ref(), &url, &archive, cancel, &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t))?;
+        super::folder::download_resuming(self.http.as_ref(), &url, &archive, cancel, &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t))?;
         progress(&format!("Unpacking {name}"), 0, 0);
         let mut note = super::folder::unpack(&archive, &dir, cancel, &mut |d, t| progress(&format!("Unpacking {name}: {}", super::folder::progress_of(d, t)), d, t))?;
         // a game shipped as a Windows setup program: run it once into the game's folder

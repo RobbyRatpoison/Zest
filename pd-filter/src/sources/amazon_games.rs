@@ -302,7 +302,9 @@ impl LibrarySource for AmazonSource {
         let dir = games.join(folder_name(&g.name, &g.platform_id));
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         crate::installdir::check_writable(&dir)?;
-        crate::installdir::check_disk_space(&dir, total)?;
+        // what an install that stopped left there does not need the space again
+        let there: u64 = files.iter().filter_map(|f| { let p = safe_join(&dir, &f.path)?; let n = std::fs::metadata(&p).map_or(0, |m| m.len()); Some(if n == f.size { n } else { super::folder::part_len(&p).min(f.size) }) }).sum();
+        crate::installdir::check_disk_space(&dir, total.saturating_sub(there))?;
         self.ensure_sdk(cancel);
         let name = g.name.clone();
         let mut done = 0u64;
@@ -311,10 +313,11 @@ impl LibrarySource for AmazonSource {
             let dest = safe_join(&dir, &f.path).ok_or_else(|| format!("Refusing a file outside the game folder: {}", f.path))?;
             if let Some(d) = dest.parent() { std::fs::create_dir_all(d).map_err(|e| format!("Could not create {}: {e}", d.display()))?; }
             let matches = |p: &std::path::Path| f.hash.algorithm == "sha256" && sha256_file(p).as_deref() == Some(f.hash.value.as_str());
-            if dest.is_file() && matches(&dest) { done += f.size; progress(&format!("Downloading {name}: {}", super::folder::progress_of(done, total)), done, total); continue; }
+            if dest.is_file() && matches(&dest) { super::folder::settle(&dest); done += f.size; progress(&format!("Downloading {name}: {}", super::folder::progress_of(done, total)), done, total); continue; }
             let before = done;
-            super::folder::download(self.http.as_ref(), &path_url(&base, &format!("/files/{}", f.hash.value)), &dest, cancel, &mut |d, _| progress(&format!("Downloading {name}: {}", super::folder::progress_of(before + d, total)), before + d, total))
+            super::folder::download_resuming(self.http.as_ref(), &path_url(&base, &format!("/files/{}", f.hash.value)), &dest, cancel, &mut |d, _| progress(&format!("Downloading {name}: {}", super::folder::progress_of(before + d, total)), before + d, total))
                 .map_err(|e| if e == "Cancelled" { e } else { format!("Download failed for {}: {e}", f.path) })?;
+            super::folder::settle(&dest);
             if !matches(&dest) { return Err(format!("Checksum mismatch for {} (got {:?}, want {} {})", f.path, sha256_file(&dest), f.hash.algorithm, f.hash.value)); }
             done += f.size;
         }

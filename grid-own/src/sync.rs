@@ -26,7 +26,7 @@ pub enum Kind { Rescrape, ProtonDb, Hltb, Backfill, Art, ArtEdit, PluginSync, Pl
 
 /// The kinds that continue after a restart, by the name the pending-jobs file stores. Not continued: one-game art changes from the Edit dialog, downloads
 /// and launcher installs (large, and started by hand), the Xbox import and purchase dates (quick, account steps), and Populate (it runs at every start anyway).
-const RESUMABLE: [(Kind, &str); 8] = [(Kind::EpicDetails, "epic_details"), (Kind::Rescrape, "rescrape"), (Kind::ProtonDb, "protondb"), (Kind::Hltb, "hltb"), (Kind::Backfill, "backfill"), (Kind::Art, "art"), (Kind::PluginSync, "plugin_sync"), (Kind::HltbConfirm, "hltb_confirm")];
+const RESUMABLE: [(Kind, &str); 9] = [(Kind::PluginInstall, "install"), (Kind::EpicDetails, "epic_details"), (Kind::Rescrape, "rescrape"), (Kind::ProtonDb, "protondb"), (Kind::Hltb, "hltb"), (Kind::Backfill, "backfill"), (Kind::Art, "art"), (Kind::PluginSync, "plugin_sync"), (Kind::HltbConfirm, "hltb_confirm")];
 impl Kind {
     pub fn resume_name(self) -> Option<&'static str> { RESUMABLE.iter().find(|(k, _)| *k == self).map(|(_, n)| *n) }
     pub fn from_resume_name(n: &str) -> Option<Kind> { RESUMABLE.iter().find(|(_, m)| *m == n).map(|(k, _)| *k) }
@@ -55,7 +55,7 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pend
     let total = if two_pass { appids.len() * 2 } else { appids.len() };
     // a store sync is one task: its entry names the store, not games
     let listed: Vec<i64> = if p.kind == Kind::PluginSync { vec![] } else { appids.clone() };
-    let pending = p.kind.resume_name().map(|name| (p.db.clone(), pending.unwrap_or_else(|| pd_filter::pending_jobs::add(&p.db, name, label, p.plugin_platform.as_deref(), &listed))));
+    let pending = p.kind.resume_name().map(|name| (p.db.clone(), pending.unwrap_or_else(|| if p.kind == Kind::PluginInstall { record_install(&p.db, label, p.plugin_platform.as_deref(), listed[0]) } else { pd_filter::pending_jobs::add(&p.db, name, label, p.plugin_platform.as_deref(), &listed) })));
     let progress = pd_filter::pending_jobs::Progress::new(&listed, if two_pass { 2 } else { 1 });
     let (c2, tx2, db) = (cancel.clone(), tx.clone(), p.db.clone());
     let (promote, downgrade, p_kind, hltb_threshold, root) = (p.promote, p.downgrade, p.kind, p.hltb_threshold, p.root.clone());
@@ -199,6 +199,9 @@ pub struct Queued { pub ctx: egui::Context, pub kind: Kind, pub appids: Vec<i64>
 
 /// Jobs waiting for the running one to end (the fill-in of games just added, jobs continued from the last run). A job whose kind continues after a restart is
 /// recorded in the pending-jobs file as it is queued, so a queue cut off by a quit is not lost; starting it hands that entry to the running job.
+/// An install in the pending-jobs file, with what was picked for it: closing Zest in the middle continues it at the next start.
+fn record_install(db: &Path, label: &str, platform: Option<&str>, appid: i64) -> u64 { pd_filter::pending_jobs::add_with(db, "install", label, platform, &[appid], pd_filter::sources::install_picks(appid)) }
+
 pub struct JobQueue { db: PathBuf, items: Vec<Queued> }
 impl JobQueue {
     pub fn new(db: PathBuf) -> JobQueue { JobQueue { db, items: Vec::new() } }
@@ -216,13 +219,15 @@ impl JobQueue {
     /// An install asked for while another job runs: first in line (installs are not continued after a quit, so it has no entry in the pending file).
     pub fn push_front_install(&mut self, ctx: egui::Context, platform: String, appid: i64, label: String) {
         if self.has(Kind::PluginInstall, Some(&platform), &[appid]) { return; }
-        self.items.insert(0, Queued { ctx, kind: Kind::PluginInstall, appids: vec![appid], label, platform: Some(platform), pending: None });
+        let pending = Some(record_install(&self.db, &label, Some(&platform), appid));
+        self.items.insert(0, Queued { ctx, kind: Kind::PluginInstall, appids: vec![appid], label, platform: Some(platform), pending });
     }
     /// A job left over from the last run: it keeps its entry (and id) in the file.
     pub fn push_resumed(&mut self, ctx: egui::Context, kind: Kind, e: pd_filter::pending_jobs::Entry) {
         pd_filter::pending_jobs::put_back(&self.db, &e);
         let appids = if kind == Kind::PluginSync { vec![0] } else { e.appids.clone() };
         if self.has(kind, e.platform.as_deref(), &appids) { pd_filter::pending_jobs::remove(&self.db, e.id); return; }
+        if kind == Kind::PluginInstall { for a in &appids { pd_filter::sources::restore_picks(*a, &e.picks); } }
         self.items.push(Queued { ctx, kind, appids, label: e.label, platform: e.platform, pending: Some(e.id) });
     }
     pub fn first_kind(&self) -> Option<Kind> { self.items.first().map(|q| q.kind) }
@@ -525,6 +530,18 @@ pub fn fetch_install_options(src: Arc<dyn pd_filter::sources::LibrarySource>, g:
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+    #[test] fn an_install_cut_off_by_closing_zest_is_queued_again_with_its_picks() {
+        let db = std::env::temp_dir().join(format!("zest_queue_resume_{}.db", std::process::id())); let ctx = egui::Context::default();
+        pd_filter::sources::set_dlc_choice(-815, vec!["maps".into()]);
+        JobQueue::new(db.clone()).push_front_install(ctx.clone(), "gog".into(), -815, "Installing A".into());
+        assert!(pd_filter::sources::take_dlc_choice(-815).is_some());   // the next start knows nothing of it
+        let e = pd_filter::pending_jobs::load_all(&db).remove(0); let kind = Kind::from_resume_name(&e.kind).unwrap();
+        let mut q = JobQueue::new(db.clone()); q.push_resumed(ctx, kind, e);
+        let j = q.take_first().unwrap();
+        assert!(j.kind == Kind::PluginInstall && j.platform.as_deref() == Some("gog") && j.appids == [-815] && j.pending.is_some());
+        assert_eq!(pd_filter::sources::take_dlc_choice(-815), Some(vec!["maps".to_string()]));
+        let _ = std::fs::remove_file(pd_filter::pending_jobs::path_for(&db));
+    }
     #[test] fn the_same_job_is_never_queued_twice() {
         let db = std::env::temp_dir().join(format!("zest_queue_{}.db", std::process::id()));
         let mut q = JobQueue::new(db.clone());

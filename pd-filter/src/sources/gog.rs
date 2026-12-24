@@ -206,6 +206,9 @@ fn which(name: &str) -> Option<PathBuf> { std::env::var_os("PATH").and_then(|p| 
 
 pub struct GogSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf }
 
+/// In a folder GOG's files are being downloaded to: which build.
+const GOG_PARTIAL: &str = ".zest-gog-build";
+
 impl GogSource {
     pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { GogSource { http, config_dir, db } }
     /// `launch` with the program lookup supplied (tests choose what is "installed").
@@ -391,10 +394,22 @@ impl LibrarySource for GogSource {
         log(&format!("GOG install: {} files, {:.1} MB, {chosen} build of {:?}", files.len(), total as f64 / 1e6, g.name));
         if files.is_empty() { return Err("No files found in depot manifests".into()); }
         crate::installdir::check_writable(&dir)?;
-        crate::installdir::check_disk_space(&dir, total)?;
+        // the build an unfinished download is of: only the same one is continued
+        let (started, id) = (dir.join(GOG_PARTIAL), link.split('?').next().unwrap_or(link));
+        let keep = std::fs::read_to_string(&started).is_ok_and(|b| b == id);
+        crate::installdir::check_disk_space(&dir, if keep { total.saturating_sub(gi::on_disk(&dir, &files)) } else { total })?;
+        std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&started, id)).map_err(|e| format!("Could not write to {}: {e}", dir.display()))?;
         let name = g.name.clone();
-        let r = gi::download_files(&dir, &files, total, &cdn, &fetch, &|| cancel.is_set(), &mut |d, t| progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t));
-        if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
+        let mut got = 0u64;
+        let r = gi::download_files(&dir, &files, total, &cdn, keep, &fetch, &|| cancel.is_set(), &mut |d, t| { got = d; progress(&format!("Downloading {name}: {}", super::folder::progress_of(d, t)), d, t) });
+        if let Err(e) = r {
+            // a cancel removes what was downloaded (never an installed game); any other stop keeps it, so installing again continues
+            if e != "Cancelled" && got > 0 { return Err(format!("{e}. Install again to continue where it stopped.")); }
+            let _ = std::fs::remove_file(&started);
+            if !g.installed { let _ = std::fs::remove_dir_all(&dir); }
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&started);
         let exe = match super::gog_launch::find_executable(&dir, &g.platform_id, &|n| which(n)) { super::gog_launch::GogExe::File(f) => Some(f), _ => None };
         log(&format!("GOG install complete: {:?} -> {} (exe: {exe:?})", g.name, dir.display()));
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: exe, note: None })

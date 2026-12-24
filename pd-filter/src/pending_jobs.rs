@@ -23,6 +23,8 @@ pub struct Entry {
     pub platform: Option<String>,
     /// The games still to do (empty for a store sync, which is one task).
     pub appids: Vec<i64>,
+    /// What the person picked for an install (`sources::install_picks`), else null.
+    pub picks: Value,
 }
 
 /// The file beside a library database.
@@ -40,23 +42,25 @@ fn read(path: &Path) -> Vec<Entry> {
         label: j.get("label").and_then(|l| l.as_str()).unwrap_or("").to_string(),
         platform: j.get("platform").and_then(|p| p.as_str()).map(String::from),
         appids: j.get("appids").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default(),
+        picks: j.get("picks").cloned().unwrap_or(Value::Null),
     })).collect()).unwrap_or_default()
 }
 
 fn write(path: &Path, jobs: &[Entry]) {
     if jobs.is_empty() { let _ = std::fs::remove_file(path); return; }
-    let body = json!({ "jobs": jobs.iter().map(|e| json!({ "id": e.id, "kind": e.kind, "label": e.label, "platform": e.platform, "appids": e.appids })).collect::<Vec<_>>() });
+    let body = json!({ "jobs": jobs.iter().map(|e| json!({ "id": e.id, "kind": e.kind, "label": e.label, "platform": e.platform, "appids": e.appids, "picks": e.picks })).collect::<Vec<_>>() });
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, body.to_string()).is_ok() { let _ = std::fs::rename(&tmp, path); }
 }
 
 /// Records a job (running or queued) and returns its id.
-pub fn add(db: &Path, kind: &str, label: &str, platform: Option<&str>, appids: &[i64]) -> u64 {
+pub fn add(db: &Path, kind: &str, label: &str, platform: Option<&str>, appids: &[i64]) -> u64 { add_with(db, kind, label, platform, appids, Value::Null) }
+pub fn add_with(db: &Path, kind: &str, label: &str, platform: Option<&str>, appids: &[i64], picks: Value) -> u64 {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = path_for(db);
     let mut jobs = read(&path);
     let id = jobs.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-    jobs.push(Entry { id, kind: kind.into(), label: label.into(), platform: platform.map(String::from), appids: appids.to_vec() });
+    jobs.push(Entry { id, kind: kind.into(), label: label.into(), platform: platform.map(String::from), appids: appids.to_vec(), picks });
     write(&path, &jobs);
     id
 }
@@ -124,6 +128,15 @@ mod tests {
         let d = std::env::temp_dir().join(format!("zest-pending-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
         d.join("games_765.db")
+    }
+    #[test] fn an_install_keeps_what_was_picked_for_it() {
+        let db = tmpdb("picks");
+        crate::sources::set_dlc_choice(-4711, vec!["a".into(), "b".into()]); crate::sources::set_install_choice(-4711, "linux");
+        add_with(&db, "install", "Installing X", Some("gog"), &[-4711], crate::sources::install_picks(-4711));
+        assert_eq!((crate::sources::take_dlc_choice(-4711).unwrap().len(), crate::sources::take_install_choice(-4711).as_deref()), (2, Some("linux")), "saving takes nothing away");
+        let e = load_all(&db).remove(0); crate::sources::restore_picks(-4711, &e.picks);
+        assert_eq!((crate::sources::take_dlc_choice(-4711), crate::sources::take_install_choice(-4711).as_deref()), (Some(vec!["a".into(), "b".into()]), Some("linux")));
+        crate::sources::restore_picks(-4712, &crate::sources::install_picks(-4712)); assert_eq!(crate::sources::take_dlc_choice(-4712), None, "nothing picked stays nothing picked");
     }
     #[test] fn jobs_are_recorded_shrunk_removed_and_taken_back_at_start() {
         let db = tmpdb("cycle");

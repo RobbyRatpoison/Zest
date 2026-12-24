@@ -68,6 +68,19 @@ pub fn install_dir_name(meta: &Value, game_name: &str) -> String {
 
 #[derive(Debug, PartialEq)]
 pub struct FileJob { pub path: String, pub chunks: Vec<Value>, pub executable: bool }
+impl FileJob {
+    /// How big the finished file is, when the manifest says.
+    fn size(&self) -> Option<u64> {
+        let (mut pos, mut end) = (0u64, 0u64);
+        for c in &self.chunks { pos = c.get("offset").and_then(|o| o.as_u64()).unwrap_or(pos) + c.get("size")?.as_u64()?; end = end.max(pos); }
+        Some(end)
+    }
+}
+fn part_name(dest: &Path) -> PathBuf { let mut n = dest.as_os_str().to_owned(); n.push(".zest-part"); n.into() }
+/// How much of `files` an unfinished download left in `root`.
+pub fn on_disk(root: &Path, files: &[FileJob]) -> u64 {
+    files.iter().filter_map(|f| { let (p, n) = (root.join(safe_rel(&f.path)?), f.size()?); let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len()); Some(if len(&p) == n { n } else { len(&part_name(&p)).min(n) }) }).sum()
+}
 
 /// The files to download: every depot with a manifest and an English (or any-language) tag, its items that have chunks. A depot whose manifest cannot be fetched is skipped, as in PlayDate.
 pub fn collect_files(meta: &Value, fetch: Fetch, log: &mut dyn FnMut(&str)) -> (Vec<FileJob>, u64) {
@@ -90,7 +103,8 @@ pub fn collect_files(meta: &Value, fetch: Fetch, log: &mut dyn FnMut(&str)) -> (
 }
 
 /// Downloads every file into `root`; `progress(done, total)` after each chunk. Err("Cancelled") on cancel. Nothing is cleaned up here: the caller removes `root` on any Err.
-pub fn download_files(root: &Path, files: &[FileJob], total: u64, cdn_urls: &Value, fetch: Fetch, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+/// `keep` = what is in `root` is an unfinished download of this same build: finished files stay, and the file that was being written goes on after its last whole chunk.
+pub fn download_files(root: &Path, files: &[FileJob], total: u64, cdn_urls: &Value, keep: bool, fetch: Fetch, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
     let mut done = 0u64;
     for f in files {
@@ -98,10 +112,16 @@ pub fn download_files(root: &Path, files: &[FileJob], total: u64, cdn_urls: &Val
         let rel = safe_rel(&f.path).ok_or_else(|| format!("GOG listed a file outside the game folder ({:?}); skipped the install", f.path))?;
         let dest: PathBuf = root.join(&rel);
         if let Some(d) = dest.parent() { std::fs::create_dir_all(d).map_err(|e| format!("Could not make {}: {e}", d.display()))?; }
-        let mut fh = std::fs::File::create(&dest).map_err(|e| format!("Could not write {rel}: {e}"))?;
+        if keep && f.size().is_some_and(|n| std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == n)) { done += f.size().unwrap_or(0); progress(done, total); continue; }
+        // written under another name until it is complete
+        let tmp = part_name(&dest);
+        let there = if keep { std::fs::metadata(&tmp).map_or(0, |m| m.len()) } else { 0 };
+        let mut fh = std::fs::OpenOptions::new().write(true).create(true).truncate(there == 0).open(&tmp).map_err(|e| format!("Could not write {rel}: {e}"))?;
         let mut pos = 0u64;
         for c in &f.chunks {
-            if cancelled() { return Err("Cancelled".into()); }
+            if cancelled() { drop(fh); let _ = std::fs::remove_file(&tmp); return Err("Cancelled".into()); }
+            // chunks come in order, so all that ends before the last bytes written is whole
+            if let (Some(n), off) = (c.get("size").and_then(|s| s.as_u64()), c.get("offset").and_then(|o| o.as_u64()).unwrap_or(pos)) { if off == pos && off + n < there { pos += n; done += n; progress(done, total); continue; } }
             let md5 = c.get("compressedMd5").and_then(|m| m.as_str()).ok_or_else(|| format!("Download failed for {rel}: a chunk has no name"))?;
             let url = build_chunk_url(cdn_urls, md5)?;
             let raw = fetch(&url).and_then(|b| zlib_decomp(&b)).map_err(|e| format!("Download failed for {rel}: {e}"))?;
@@ -113,6 +133,7 @@ pub fn download_files(root: &Path, files: &[FileJob], total: u64, cdn_urls: &Val
             done += raw.len() as u64; progress(done, total);
         }
         drop(fh);
+        std::fs::rename(&tmp, &dest).map_err(|e| format!("Could not write {rel}: {e}"))?;
         #[cfg(unix)] if f.executable { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)); }
     }
     Ok(())
@@ -170,18 +191,23 @@ mod tests {
         assert!(logs.iter().any(|l| l.contains("language mismatch")) && logs.iter().any(|l| l.contains("99aabbcc")));
         let root = std::env::temp_dir().join(format!("zest_goginst_{}", std::process::id())); let _ = std::fs::remove_dir_all(&root);
         let mut seen = vec![];
-        download_files(&root, &files, total, &cdn(), &fetch, &|| false, &mut |d, t| seen.push((d, t))).unwrap();
+        download_files(&root, &files, total, &cdn(), false, &fetch, &|| false, &mut |d, t| seen.push((d, t))).unwrap();
         assert_eq!(std::fs::read(root.join("bin/run.sh")).unwrap(), b"helloabc");
         assert_eq!(std::fs::read(root.join("data/x.dat")).unwrap(), b"abc");
         assert_eq!(seen.last(), Some(&(11, 11)));
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(root.join("bin/run.sh")).unwrap().permissions().mode() & 0o777, 0o755); }
+        // an unfinished download of the same build: the finished file stays, the other goes on after its first chunk
+        let count = || urls.borrow().iter().filter(|u| u.contains("/aa/11/") || u.contains("/cc/33/")).count();
+        let n = count(); std::fs::remove_file(root.join("bin/run.sh")).unwrap(); std::fs::write(root.join("bin/run.sh.zest-part"), b"helloa").unwrap(); assert_eq!(on_disk(&root, &files), 6 + 3);
+        download_files(&root, &files, total, &cdn(), true, &fetch, &|| false, &mut |_, _| {}).unwrap();
+        assert_eq!((std::fs::read(root.join("bin/run.sh")).unwrap(), count() - n), (b"helloabc".to_vec(), 1)); assert!(!root.join("bin/run.sh.zest-part").exists());
         // cancel, a bad path, a wrong-sized chunk and a failed chunk each stop with a clear reason
-        assert_eq!(download_files(&root, &files, total, &cdn(), &fetch, &|| true, &mut |_, _| {}).unwrap_err(), "Cancelled");
+        assert_eq!(download_files(&root, &files, total, &cdn(), false, &fetch, &|| true, &mut |_, _| {}).unwrap_err(), "Cancelled");
         let evil = vec![FileJob { path: "../evil".into(), chunks: vec![json!({"compressedMd5": a, "size": 5})], executable: false }];
-        assert!(download_files(&root, &evil, 5, &cdn(), &fetch, &|| false, &mut |_, _| {}).unwrap_err().contains("outside the game folder") && !root.parent().unwrap().join("evil").exists());
+        assert!(download_files(&root, &evil, 5, &cdn(), false, &fetch, &|| false, &mut |_, _| {}).unwrap_err().contains("outside the game folder") && !root.parent().unwrap().join("evil").exists());
         let short = vec![FileJob { path: "s".into(), chunks: vec![json!({"compressedMd5": a, "size": 9})], executable: false }];
-        assert!(download_files(&root, &short, 9, &cdn(), &fetch, &|| false, &mut |_, _| {}).unwrap_err().contains("expected 9"));
+        assert!(download_files(&root, &short, 9, &cdn(), false, &fetch, &|| false, &mut |_, _| {}).unwrap_err().contains("expected 9"));
         let gone = vec![FileJob { path: "g".into(), chunks: vec![json!({"compressedMd5": "ffee0011", "size": 1})], executable: false }];
-        assert!(download_files(&root, &gone, 1, &cdn(), &fetch, &|| false, &mut |_, _| {}).unwrap_err().starts_with("Download failed for g: 404"));
+        assert!(download_files(&root, &gone, 1, &cdn(), false, &fetch, &|| false, &mut |_, _| {}).unwrap_err().starts_with("Download failed for g: 404"));
     }
 }

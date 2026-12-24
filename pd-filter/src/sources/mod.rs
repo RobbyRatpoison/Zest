@@ -71,6 +71,16 @@ pub fn set_launch_choice(appid: i64, rel: &str) { if let Ok(mut v) = LAUNCH_CHOI
 pub fn take_launch_choice(appid: i64) -> Option<String> { LAUNCH_CHOICE.lock().ok().and_then(|mut v| v.iter().position(|(a, _)| *a == appid).map(|i| v.remove(i).1)) }
 static INSTALL_CHOICE: std::sync::Mutex<Vec<(i64, String)>> = std::sync::Mutex::new(Vec::new());
 pub fn set_install_choice(appid: i64, key: &str) { if let Ok(mut v) = INSTALL_CHOICE.lock() { v.retain(|(a, _)| *a != appid); v.push((appid, key.to_string())); } }
+/// What was picked for a game's next install, without taking it: saved with the install, so one continued after a restart takes the same.
+pub fn install_picks(appid: i64) -> serde_json::Value {
+    let dlc = DLC_CHOICE.lock().ok().and_then(|v| v.iter().find(|(a, _)| *a == appid).map(|(_, k)| k.clone()));
+    let build = INSTALL_CHOICE.lock().ok().and_then(|v| v.iter().find(|(a, _)| *a == appid).map(|(_, k)| k.clone()));
+    serde_json::json!({"dlc": dlc, "build": build})
+}
+pub fn restore_picks(appid: i64, p: &serde_json::Value) {
+    if let Some(l) = p["dlc"].as_array() { set_dlc_choice(appid, l.iter().filter_map(|k| k.as_str().map(String::from)).collect()); }
+    if let Some(b) = p["build"].as_str() { set_install_choice(appid, b); }
+}
 pub fn take_install_choice(appid: i64) -> Option<String> { INSTALL_CHOICE.lock().ok().and_then(|mut v| v.iter().position(|(a, _)| *a == appid).map(|i| v.remove(i).1)) }
 
 #[derive(Clone, Debug, PartialEq)]

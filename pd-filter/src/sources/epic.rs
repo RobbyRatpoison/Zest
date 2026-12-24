@@ -383,7 +383,7 @@ impl EpicSource {
             progress(&format!("{name}{of}: reading the file list"), 0, 0);
             let fetch = |u: &str| self.cdn_get(u);
             let r = self.native_build(platform, ns, &d.cid, &d.app).and_then(|b| ei::fetch_manifest(&b, &fetch).map(|m| (b, m))).and_then(|(b, (m, base, raw))| {
-                let there: u64 = m.files.iter().filter_map(|f| std::fs::metadata(dir.join(f.filename.replace('\\', "/"))).ok().filter(|md| md.len() == f.size())).map(|md| md.len()).sum();
+                let there = ei::on_disk(dir, &m);
                 crate::installdir::check_disk_space(dir, m.install_size().saturating_sub(there))?;
                 match ei::download(dir, &m, &base, &fetch, &|| cancel.is_set(), &mut |a, t| progress(&format!("Downloading {name}{of}: {}", super::folder::progress_of(a, t)), a, t)) {
                     Ok(_) => {}
@@ -757,7 +757,7 @@ impl LibrarySource for EpicSource {
         let old = std::fs::read(dir.join(NATIVE_MANIFEST)).ok().and_then(|b| ei::parse_manifest(&b).ok());
         crate::installdir::check_writable(&dir)?;
         // what is already there (an install that stopped) does not need the space again
-        let have: u64 = m.files.iter().filter_map(|f| std::fs::metadata(dir.join(f.filename.replace('\\', "/"))).ok().filter(|md| md.len() == f.size())).map(|md| md.len()).sum();
+        let have = ei::on_disk(&dir, &m);
         crate::installdir::check_disk_space(&dir, m.install_size().saturating_sub(have))?;
         log(&format!("Epic install: {:?} build {} ({} files, {:.1} MB to download, {:.1} MB installed) into {}", g.name, m.build_version, m.files.len(), m.download_size() as f64 / 1e6, m.install_size() as f64 / 1e6, dir.display()));
         let name = g.name.clone();
