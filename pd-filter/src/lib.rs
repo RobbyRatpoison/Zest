@@ -11,7 +11,7 @@ pub mod startup_sync;
 pub mod pending_jobs;
 pub mod battle_net_account;
 pub mod battle_net_local;
-pub use query::strip_search_condition as strip_search;
+pub use query::{search_words, strip_search_condition as strip_search};
 pub mod shelf;
 pub mod home;
 pub mod pick;
@@ -262,6 +262,13 @@ fn cover_quality_sql(op: &str, val: &Value, ctx: &Ctx) -> String {
 
 // ---------------------------------------------------------------- the compiler
 
+/// A game without a recorded playtime counts as 0 minutes: "less than 60" lists it too.
+fn unplayed_counts(col: &str, op: &str, val: &Value) -> bool {
+    let Ok(n) = py_str(val).trim().parse::<f64>() else { return false };
+    col == "playtime_forever" && match op { "=" => n == 0.0, "<" => n > 0.0, "<=" => n >= 0.0, _ => false }
+}
+
+/// One condition as SQL. Unlike PlayDate, the "is not", "excludes" and "does not contain" operators keep the games whose value is missing (NULL): a game without tags has no RPG tag.
 pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> String {
     let col = cond.get("column").and_then(|v| v.as_str()).unwrap_or("");
     let op = cond.get("operator").and_then(|v| v.as_str()).unwrap_or("=");
@@ -286,7 +293,7 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
         let mut parts = Vec::new();
         for item in &items {
             params.push(Value::String(format!("%,{item},%")));
-            parts.push(format!("',' || {col} || ',' {}LIKE ?", if positive { "" } else { "NOT " }));
+            parts.push(if positive { format!("',' || {col} || ',' LIKE ?") } else { format!("',' || COALESCE({col}, '') || ',' NOT LIKE ?") });
         }
         return if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(if positive { " OR " } else { " AND " })) };
     }
@@ -296,7 +303,7 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
     // "not set" and "is set" are about the whole list, handled below with the other columns
     if COMMA_COLUMNS.contains(&col) && op != "IS NULL" && op != "IS NOT NULL" {
         params.push(Value::String(format!("%,{},%", py_str(val))));
-        return format!("',' || {col} || ',' {}LIKE ?", if op == "LIKE" || op == "=" { "" } else { "NOT " });
+        return if op == "LIKE" || op == "=" { format!("',' || {col} || ',' LIKE ?") } else { format!("',' || COALESCE({col}, '') || ',' NOT LIKE ?") };
     }
 
     let is_date = DATE_COLUMNS.contains(&col);
@@ -309,6 +316,7 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
                 return format!("({col} >= ? AND {col} < ?)");
             }
             params.push(val.clone());
+            if unplayed_counts(col, op, val) { return format!("({col} IS NULL OR {col} = ?)"); }
             format!("{col} = ? COLLATE NOCASE")
         }
         "!=" => {
@@ -318,7 +326,7 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
                 return format!("({col} < ? OR {col} >= ?)");
             }
             params.push(val.clone());
-            format!("{col} != ? COLLATE NOCASE")
+            format!("({col} IS NULL OR {col} != ? COLLATE NOCASE)")
         }
         "LIKE" | "NOT LIKE" => {
             let not = if op == "NOT LIKE" { "NOT " } else { "" };
@@ -328,7 +336,7 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
                 return format!("({col} IS NOT NULL AND {col} != 0 AND strftime('%Y-%m-%d', {col}, 'unixepoch') {not}LIKE ?)");
             }
             params.push(Value::String(format!("%{}%", sval())));
-            format!("{col} {not}LIKE ?")
+            if op == "NOT LIKE" { format!("({col} IS NULL OR {col} NOT LIKE ?)") } else { format!("{col} LIKE ?") }
         }
         "STARTS_WITH" => { params.push(Value::String(format!("{}%", sval()))); format!("{col} LIKE ?") }
         ">" | "<" | ">=" | "<=" => {
@@ -336,11 +344,14 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
                 let Some(ts) = date_to_ts(val) else { return one() };
                 return match op {
                     ">" => { params.push(Value::from(ts + 86400)); format!("{col} >= ?") }
-                    "<=" => { params.push(Value::from(ts + 86400)); format!("{col} < ?") }
+                    // 0 is "never", not a day in 1970
+                    "<=" => { params.push(Value::from(ts + 86400)); format!("({col} < ? AND {col} != 0)") }
+                    "<" => { params.push(Value::from(ts)); format!("({col} < ? AND {col} != 0)") }
                     _ => { params.push(Value::from(ts)); format!("{col} {op} ?") }
                 };
             }
             params.push(val.clone());
+            if unplayed_counts(col, op, val) { return format!("({col} IS NULL OR {col} {op} ?)"); }
             format!("{col} {op} ?")
         }
         "STRFTIME_MONTH" => { params.push(Value::String(zfill2(&sval()))); format!("({col} IS NOT NULL AND {col} != 0 AND strftime('%m', {col}, 'unixepoch') = ?)") }
@@ -380,7 +391,7 @@ fn saved_filter_ref_sql(node: &Value, params: &mut Vec<Value>, ctx: &Ctx, stack:
         let mut st = stack.to_vec(); st.push(key);
         build_tree_sql_inner(tree, params, ctx, &st)
     };
-    if node.get("negate").map_or(false, truthy) { format!("NOT ({sql})") } else { sql }
+    if node.get("negate").map_or(false, truthy) { format!("NOT COALESCE(({sql}), 0)") } else { sql }
 }
 
 pub fn build_tree_sql(node: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> String { build_tree_sql_inner(node, params, ctx, &[]) }

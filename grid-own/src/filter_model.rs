@@ -44,10 +44,10 @@ const REVIEW: Opts = Opts::Static(&[("Overwhelmingly Positive", "Overwhelmingly 
     ("Mixed", "Mixed"), ("Mostly Negative", "Mostly Negative"), ("Negative", "Negative"), ("Very Negative", "Very Negative"), ("Overwhelmingly Negative", "Overwhelmingly Negative"),
     ("No Reviews", "No Reviews"), ("Not Enough Reviews", "Not Enough Reviews")]);
 const TIERS: Opts = Opts::Static(&[("platinum", "platinum"), ("gold", "gold"), ("silver", "silver"), ("bronze", "bronze"), ("borked", "borked")]);
-const CONF: Opts = Opts::Static(&[("strong", "strong"), ("good", "good"), ("weak", "weak")]);
-const VART: Opts = Opts::Static(&[("capsule_2x", "capsule_2x"), ("capsule", "capsule"), ("sgdb_grid", "sgdb_grid"), ("custom", "custom"), ("missing", "missing")]);
-const HART: Opts = Opts::Static(&[("header", "header"), ("sgdb_grid_wide", "sgdb_grid_wide"), ("custom", "custom"), ("missing", "missing")]);
-const ICONS: Opts = Opts::Static(&[("steam", "steam"), ("sgdb_icon", "sgdb_icon"), ("custom", "custom"), ("missing", "missing")]);
+const CONF: Opts = Opts::Static(&[("strong", "strong"), ("good", "good"), ("moderate", "moderate"), ("low", "low"), ("inadequate", "inadequate")]);
+const VART: Opts = Opts::Static(&[("capsule_2x", "Steam 2x Capsule"), ("capsule", "Steam Capsule"), ("capsule_2x_steam", "Steam 2x Capsule (matched by name)"), ("capsule_steam", "Steam Capsule (matched by name)"), ("steam", "Steam"), ("store", "Store (the library's own art)"), ("sgdb_grid", "SteamGridDB Grid"), ("custom", "Custom"), ("missing", "Missing")]);
+const HART: Opts = Opts::Static(&[("header", "Steam Header"), ("header_steam", "Steam Header (matched by name)"), ("steam", "Steam"), ("store", "Store (the library's own art)"), ("sgdb_grid_wide", "SteamGridDB Wide"), ("custom", "Custom"), ("missing", "Missing")]);
+const ICONS: Opts = Opts::Static(&[("steam", "Steam"), ("store", "Store (the library's own art)"), ("sgdb_icon", "SteamGridDB Icon"), ("sgdb_icon_steam", "SteamGridDB Icon (matched by name)"), ("custom", "Custom"), ("missing", "Missing")]);
 const QUALITY: Opts = Opts::Static(&[("low", "Low resolution"), ("wrong", "Wrong shape for the card"), ("missing", "No cover"), ("ok", "Fits and sharp enough"), ("q95", "Saved at JPEG quality 95")]);
 const FIT: Opts = Opts::Static(&[("wrong", "Wrong shape for the card"), ("fits", "Fits the card"), ("none", "No cover")]);
 
@@ -112,7 +112,17 @@ pub fn can_compare(col: &str, op: &str) -> bool { COMPARE_OPS.contains(&op) && !
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Row { pub col: String, pub op: String, pub text: String, pub vals: Vec<String>, pub pill_in: String, pub val_col: String, pub name: String }
 
+/// A tag-like column's rows say LIKE and NOT LIKE; an older tree may say = and != for the same thing, which a row would lose.
+fn row_op(col: &str, op: &str) -> String { match op { "=" if is_multi_col(col) => "LIKE", "!=" if is_multi_col(col) => "NOT LIKE", o => o }.to_string() }
+
 impl Row {
+    /// A tag typed but not confirmed with Enter still counts. True when there was one.
+    pub fn take_typed(&mut self) -> bool {
+        let v = std::mem::take(&mut self.pill_in).trim().trim_matches(',').to_string();
+        if v.is_empty() || !self.uses_pills() || self.vals.contains(&v) { return false; }
+        self.vals.push(v);
+        true
+    }
     pub fn new(col: &str) -> Row {
         let fd = field(col).unwrap_or(&FIELDS[0]);
         Row { col: fd.key.into(), op: fd.ops[0].0.into(), text: fd.default.into(), vals: Vec::new(), pill_in: String::new(), val_col: String::new(), name: String::new() }
@@ -150,27 +160,19 @@ pub fn value_text(v: &Value) -> String {
     match v { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), Value::Bool(b) => (*b as i64).to_string(), _ => String::new() }
 }
 
-fn is_search(it: &Value) -> bool {
-    it.get("type").and_then(|v| v.as_str()) == Some("condition") && it.get("column").and_then(|v| v.as_str()) == Some("name") && it.get("operator").and_then(|v| v.as_str()) == Some("LIKE")
-}
-
-/// `_strip_search_condition`: the quick-search box's `name LIKE` condition is not part of the filter.
-pub fn without_search(tree: &Value) -> Value {
-    let Some(items) = tree.get("items").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) else { return tree.clone() };
-    let kept: Vec<Value> = items.iter().filter(|it| !is_search(it)).cloned().collect();
-    if kept.len() == 1 && kept[0].get("type").and_then(|v| v.as_str()) == Some("group") { return kept[0].clone(); }
-    let mut out = tree.clone();
-    out["items"] = Value::Array(kept);
-    out
-}
+pub use pd_filter::strip_search as without_search;
 
 /// `buildSearchTree`: the quick-search words as a top-level `name LIKE` condition ANDed with the tree, which is how the web page shows the search
 /// (as a "Game Title contains" row) when the Filters dialog opens. A plain AND list of rows takes the condition as its first row (the same filter,
 /// and the builder can still show it); anything else (OR, custom SQL, a game list, a nested group) is nested under it, like the web page does.
 pub fn with_search(tree: &Value, q: &str) -> Value {
-    let base = without_search(tree);
+    add_search(&without_search(tree), q)
+}
+
+/// `with_search` for a tree that holds no search yet (a saved filter's own tree: its title rows are all rules).
+pub fn add_search(base: &Value, q: &str) -> Value {
     let q = q.trim();
-    if q.is_empty() { return base; }
+    if q.is_empty() { return base.clone(); }
     let node = json!({"type": "condition", "column": "name", "operator": "LIKE", "value": q});
     let has_sql = base.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty());
     let items = base.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -179,6 +181,18 @@ pub fn with_search(tree: &Value, q: &str) -> Value {
         && items.iter().all(|it| it.get("type").and_then(|v| v.as_str()) == Some("condition"));
     if flat_and { let mut out = base.clone(); let mut all = vec![node]; all.extend(items); out["items"] = Value::Array(all); return out; }
     json!({"type": "group", "logic": "AND", "items": [node, base]})
+}
+
+/// The tree the search box saves: its words ANDed with the rest of the filter. With no words, a title row the filter has of its own is put in a group,
+/// so it is not taken for the search.
+pub fn save_search(tree: Option<&Value>, q: &str) -> Value {
+    let group = |items: Vec<Value>| json!({"type": "group", "logic": "AND", "items": items});
+    let base = tree.map(without_search).unwrap_or_else(|| group(vec![]));
+    let has_base = base.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty()) || base.get("items").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty());
+    let q = q.trim();
+    if q.is_empty() { return if pd_filter::search_words(&base).is_empty() { base } else { group(vec![base]) }; }
+    let node = json!({"type": "condition", "column": "name", "operator": "LIKE", "value": q});
+    group(if has_base { vec![node, base] } else { vec![node] })
 }
 
 /// What rows can and cannot say: the builder shows only flat lists of conditions.
@@ -232,7 +246,7 @@ pub fn rows_from_tree(tree: &Value) -> FromTree {
             rows.push(Row { col: col.into(), op: op.into(), val_col: vc.into(), ..Default::default() });
             continue;
         }
-        let op = it.get("operator").and_then(|v| v.as_str()).unwrap_or(fd.ops[0].0).to_string();
+        let op = row_op(col, it.get("operator").and_then(|v| v.as_str()).unwrap_or(fd.ops[0].0));
         let mut row = Row { col: col.into(), op: op.clone(), text: String::new(), vals: Vec::new(), pill_in: String::new(), ..Default::default() };
         match it.get("value") {
             Some(Value::Array(a)) => row.vals = a.iter().map(value_text).filter(|s| !s.is_empty()).collect(),
@@ -261,7 +275,7 @@ fn row_from_condition(it: &Value) -> Option<Row> {
     }
     let col = it.get("column").and_then(|v| v.as_str())?;
     let fd = field(col)?;
-    let op = it.get("operator").and_then(|v| v.as_str()).unwrap_or(fd.ops[0].0).to_string();
+    let op = row_op(col, it.get("operator").and_then(|v| v.as_str()).unwrap_or(fd.ops[0].0));
     if let Some(vc) = it.get("value_col").and_then(|v| v.as_str()) { return Some(Row { col: col.into(), op, val_col: vc.into(), ..Default::default() }); }
     let mut row = Row { col: col.into(), op, ..Default::default() };
     match it.get("value") {
@@ -274,6 +288,13 @@ fn row_from_condition(it: &Value) -> Option<Row> {
 }
 
 impl Group {
+    /// `Row::take_typed` for every row in the group and the groups inside it.
+    pub fn take_typed(&mut self) -> bool {
+        let mut any = false;
+        for n in &mut self.items { any |= match n { Node::Cond(r) => r.take_typed(), Node::Group(g) => g.take_typed(), _ => false }; }
+        any
+    }
+
     /// Any saved tree as a group; what the builder has no row for (an unknown column, a list of games) stays as it was.
     pub fn from_tree(tree: &Value) -> Group {
         let or = tree.get("logic").and_then(|v| v.as_str()).map_or(false, |l| l.eq_ignore_ascii_case("OR"));
@@ -409,6 +430,74 @@ mod tests {
         let base = without_search(&tree);
         assert_eq!(base["items"][0]["column"], "installed");   // a lone nested group takes the tree's place
         assert!(is_empty_tree(&without_search(&json!({"type": "group", "logic": "AND", "items": [{"type": "condition", "column": "name", "operator": "LIKE", "value": "x"}]}))));
+    }
+
+    #[test]
+    fn title_rows_of_the_filter_are_not_the_search() {
+        let title = |v: &str| json!({"type": "condition", "column": "name", "operator": "LIKE", "value": v});
+        let tree = |logic: &str, items: Vec<Value>| json!({"type": "group", "logic": logic, "items": items});
+        let found = |state: Value| pd_filter::query::library_query(&state, &Default::default(), None).params;
+        // x OR y: both are rules, and the dialog shows both again
+        let or = tree("OR", vec![title("x"), title("y")]);
+        assert_eq!(pd_filter::search_words(&or), "");
+        assert_eq!(without_search(&or), or);
+        assert_eq!(with_search(&or, ""), or);
+        assert_eq!(found(json!({"filter_tree": or, "hide_duplicates": false})), vec![json!("%x%"), json!("%y%")]);
+        // x AND y: the search box takes the first, the other stays a rule
+        let and = tree("AND", vec![title("x"), title("y")]);
+        assert_eq!(pd_filter::search_words(&and), "x");
+        assert_eq!(found(json!({"filter_tree": and, "hide_duplicates": false})), vec![json!("%y%")]);
+        assert_eq!(with_search(&and, "x"), and);
+        // new words replace the search only; no words leave the rule alone, however often it is saved
+        let z = save_search(Some(&and), "z");
+        assert_eq!((pd_filter::search_words(&z), without_search(&z)), ("z".to_string(), tree("AND", vec![title("y")])));
+        let none = save_search(Some(&z), "");
+        assert_eq!((pd_filter::search_words(&none), without_search(&none)), (String::new(), tree("AND", vec![title("y")])));
+        assert_eq!(save_search(Some(&none), " "), none);
+        // a saved filter's title rows are rules, also a single one
+        let saved = json!({"filter_tree": {"saved_filter": "S"}, "saved_filters": {"S": {"id": "1", "tree": tree("AND", vec![title("x")])}}, "hide_duplicates": false});
+        assert_eq!(found(saved), vec![json!("%x%")]);
+    }
+
+    #[test]
+    fn two_rows_of_any_field_both_reach_the_query() {
+        for fd in FIELDS.iter().filter(|f| f.key != "saved_filter") {
+            for (op, _) in fd.ops {
+                for or in [false, true] {
+                    let vals: Vec<String> = match (fd.opts, fd.kind) {
+                        (Opts::Static(l), _) => vec![l[0].0.into(), l[1].0.into()],
+                        (_, Kind::Date) if !op.starts_with("STRFTIME") => vec!["2020-01-02".into(), "2021-03-04".into()],
+                        _ => vec!["11".into(), "12".into()],
+                    };
+                    let rows: Vec<Row> = vals.iter().map(|v| { let mut r = Row { col: fd.key.into(), op: op.to_string(), ..Default::default() }; if r.uses_pills() { r.vals = vec![v.clone()]; } else { r.text = v.clone(); } r }).collect();
+                    let tree = tree_from_rows(or, &rows);
+                    let what = format!("{} {op} or={or}", fd.key);
+                    let q = pd_filter::query::library_query(&json!({"filter_tree": tree, "hide_duplicates": false}), &Default::default(), None).query;
+                    let mut want = String::new();
+                    let search = !or && fd.key == "name" && *op == "LIKE";   // the first of these is the search box's
+                    for r in &rows[search as usize..] {
+                        let one = pd_filter::build_condition_sql(&r.to_node(), &mut Vec::new(), &Default::default());
+                        assert_ne!(one, "1=1", "{what}: a row that does nothing");
+                        want = if want.is_empty() { one } else { format!("({want} {} {one})", if or { "OR" } else { "AND" }) };
+                    }
+                    assert!(q.contains(&format!("WHERE {want} ORDER")), "{what}: {q}");
+                    // the dialog opens on the same filter
+                    let FromTree::Rows { or: o, rows: back } = rows_from_tree(&tree) else { panic!("{what}") };
+                    if o && is_multi_col(fd.key) && *op == "LIKE" { assert_eq!(back[0].vals, vals, "{what}"); } else { assert_eq!((o, tree_from_rows(o, &back)), (or, tree), "{what}"); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn older_tag_operators_and_typed_tags_are_kept() {
+        let tree = json!({"type": "group", "logic": "AND", "items": [{"type": "condition", "column": "tags", "operator": "=", "value": "RPG"}, {"type": "condition", "column": "genres", "operator": "!=", "value": ["A", "B"]}]});
+        let FromTree::Rows { rows, .. } = rows_from_tree(&tree) else { panic!() };
+        assert_eq!(tree_from_rows(false, &rows)["items"].as_array().unwrap().len(), 2);
+        assert_eq!(Group::from_tree(&tree).to_value()["items"][1], json!({"type": "condition", "column": "genres", "operator": "NOT LIKE", "value": ["A", "B"]}));
+        let mut g = Group { items: vec![Node::Group(Group { items: vec![Node::Cond(Row { pill_in: " RPG ".into(), ..Row::new("tags") })], ..Default::default() })], ..Default::default() };
+        assert!(g.take_typed() && !g.take_typed());
+        assert_eq!(g.to_value()["items"][0]["items"][0]["value"], "RPG");
     }
 
     #[test]

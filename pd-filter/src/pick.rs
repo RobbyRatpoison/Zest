@@ -75,7 +75,7 @@ pub fn build_pick_where(state: &Value, use_filtered: bool, supplements: &HashMap
         };
         if let Some(tree) = tree.filter(truthy) {
             let custom = strip_sql_wrapper(tree.get("custom_sql").and_then(|v| v.as_str()).unwrap_or(""));
-            if !custom.is_empty() { where_ = if is_safe_sql(&custom) { custom } else { "1=0".into() }; }
+            if !custom.is_empty() { where_ = if is_safe_sql(&custom) { crate::auto_cast_int_division(&custom) } else { "1=0".into() }; }
             else {
                 let sql = build_tree_sql(&tree, &mut params, &ctx);
                 if !sql.is_empty() && sql != "1=1" { where_ = sql; }

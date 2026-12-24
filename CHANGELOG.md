@@ -14,12 +14,21 @@ Sharper covers, and Windows links that open the right page.
 - List view shows a new completion status right after a launch.
 - Last Played shows your local date.
 
+### Filters
+- A filter with several Game Title rows uses all of them, also when combined with OR or saved.
+- "Is not", "excludes" and "does not contain" keep games that have no value, like games without tags.
+- Playtime under a number includes games with no recorded playtime. Last Played before a date leaves out never-played games.
+- ProtonDB Confidence and the art sources list every value.
+- A tag you typed without pressing Enter counts when you apply or save.
+- Pick 6: custom filters that divide numbers match the Library.
+
 ### Other stores
 - Linux and Mac: Epic games install without the Epic launcher by default.
 - Linux: EA games can install without the EA App (experimental, off by default).
 - Linux and Mac: Epic games can include the DLC you own. Pick it when installing, or later with Add DLC in the game's menu.
 - Linux: EA games installed without the EA App can include your DLC the same way.
 - Downloads of 1 GB or more show their progress in GB.
+- An install cut off by closing Zest continues at the next start, where it stopped.
 - EA App: signing in works again, and stays signed in for weeks.
 - EA App: store links work again after EA moved pages.
 
@@ -29,7 +38,6 @@ Sharper covers, and Windows links that open the right page.
 ## v2026.12.6
 A details page for List view, with wide art and full store descriptions.
 
-- An install cut off by closing Zest continues at the next start, where it stopped.
 ### New
 - List view shows the selected game on a details page: wide art, its facts and the full store description.
 - Descriptions show the store's pictures and short clips.

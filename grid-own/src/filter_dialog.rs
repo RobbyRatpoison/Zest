@@ -71,7 +71,7 @@ impl FilterDialog {
             None => Some(tree.clone()),
         };
         if let Some(q) = tree.get("quick").and_then(|v| v.as_str()) { d.loaded_quick = Some((q.to_string(), m::without_search(tree))); }
-        if let Some(t) = resolved { d.show_tree(&m::with_search(&t, search), true); }
+        if let Some(t) = resolved { d.show_tree(&if d.loaded_name.is_some() { m::add_search(&t, search) } else { m::with_search(&t, search) }, true); }
         // a filter the simple builder cannot show (nested groups, an expression, custom SQL, a game list...) opens on the Advanced tab
         if d.unsupported.is_some() { d.set_mode(true); }
         d
@@ -103,6 +103,12 @@ impl FilterDialog {
             FromTree::Rows { or, rows } => { self.or = or; self.rows = rows; self.unsupported = None; }
             FromTree::Unsupported(why) => { self.unsupported = Some(why); self.rows.clear(); }
         }
+    }
+
+    /// A tag typed but not confirmed with Enter counts when the filter is applied, saved or carried to the other tab.
+    fn take_typed(&mut self) {
+        for r in &mut self.rows { r.take_typed(); }
+        self.adv.take_typed();
     }
 
     fn touched(&mut self) { self.unsupported = None; }
@@ -350,6 +356,7 @@ impl FilterDialog {
                     ui.painter().text(rect.center(), Align2::CENTER_CENTER, "APPLY", crate::theme::bold(1.0 * r), crate::ui_kit::ON_ACCENT());
                     if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                     if resp.clicked() {
+                        me.take_typed();
                         let tree = if me.adv_mode { Some(me.adv_tree()) } else if me.unsupported.is_some() { None } else { Some(me.apply_tree()) };
                         out = FilterOut::Apply { tree, hidden: me.hidden.clone() };
                     }
@@ -371,7 +378,9 @@ impl FilterDialog {
     fn apply_tree(&self) -> Value {
         let mut tree = self.current_tree();
         if let (Some(name), Some(loaded)) = (&self.loaded_name, &self.loaded_tree) {
-            if m::without_search(loaded) == tree || tree_eq(loaded, &tree) { return json!({"saved_filter": name}); }
+            // `loaded` also has the search box's row; without it the rows are the saved filter's own tree
+            let own = self.saved.get(name).map(|e| e.get("tree").unwrap_or(e));
+            if own.map_or(false, |o| tree_eq(o, &tree)) || tree_eq(loaded, &tree) { return json!({"saved_filter": name}); }
         }
         // a quick filter applied again unchanged keeps its name for the header
         if let Some((name, opened)) = &self.loaded_quick {
@@ -384,6 +393,7 @@ impl FilterDialog {
 
     /// Simple <-> Advanced: carry the filter over (what simple cannot show stays on the advanced side with a note).
     fn set_mode(&mut self, adv: bool) {
+        self.take_typed();
         if adv {
             let mut tree = if self.unsupported.is_some() { self.loaded_tree.clone().unwrap_or_else(|| self.current_tree()) } else { self.current_tree() };
             // a PAGYWOSG filter is shown the way PlayDate shows it: ordinary groups, conditions and appid lists the user can change (its markers stay with the filter)
@@ -734,6 +744,7 @@ ui.horizontal_top(|ui| {
         match kind {
             Sub::Save => {
                 if name.is_empty() { *out = FilterOut::Toast("Name cannot be empty.".into()); self.sub = Some((kind, name)); return; }
+                self.take_typed();
                 let tree = self.save_tree();
                 if m::is_empty_tree(&tree) { *out = FilterOut::Toast("No filter to save.".into()); return; }
                 let id = self.saved.get(&name).and_then(|e| e.get("id")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(m::new_id);

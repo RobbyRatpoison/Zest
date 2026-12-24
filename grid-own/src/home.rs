@@ -613,12 +613,12 @@ impl HomeData {
         let real_filter = ft.map_or(false, |f| f.get("saved_filter").is_some() || f.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty()) || f.get("items").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty()));
         let filtered = real_filter || !q.hidden_platforms.is_empty();
         // what the toolbar's CLEAR answers to (the page's `has_real_filter`): a saved filter, custom SQL or any row other than the search box's own; hidden libraries alone do not count
-        let is_search = |it: &serde_json::Value| it.get("type").and_then(|v| v.as_str()) == Some("condition") && it.get("column").and_then(|v| v.as_str()) == Some("name") && it.get("operator").and_then(|v| v.as_str()) == Some("LIKE");
-        let clearable = ft.map_or(false, |f| f.get("saved_filter").is_some() || f.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty()) || f.get("items").and_then(|v| v.as_array()).map_or(false, |a| a.iter().any(|it| !is_search(it))));
+        let clearable = ft.map_or(false, |f| f.get("saved_filter").is_some() || f.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
+            || pd_filter::strip_search(f).get("items").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty()));
         // the header's parts after the count, each one only when it differs from the default; the duplicates count shows on the count's hover
         let mut parts: Vec<HeadPart> = Vec::new();
         if let Some(n) = &q.active_filter_name { parts.push(HeadPart::new(n.clone(), HeadAct::Filter)); }
-        else if let Some(desc) = ft.map(|f| describe_filter(&crate::tree_without_search(f))).flatten() { parts.push(desc); }
+        else if let Some(desc) = ft.map(|f| describe_filter(&pd_filter::strip_search(f))).flatten() { parts.push(desc); }
         if !q.hidden_platforms.is_empty() {
             let shown: Vec<String> = self.conn.prepare("SELECT DISTINCT platform FROM games ORDER BY platform").ok()
                 .and_then(|mut s| s.query_map([], |r| r.get::<_, Option<String>>(0)).ok().map(|it| it.flatten().flatten().collect())).unwrap_or_default();

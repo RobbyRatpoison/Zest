@@ -58,11 +58,26 @@ pub fn hide_duplicates_where(where_: &str, params: &[Value], priority: Option<&[
     (format!("({where_}) AND (NOT {grouped} OR NOT {better})"), p)
 }
 
-/// `_strip_search_condition`: drop a top-level `name LIKE` condition (the quick-search bar) from a tree.
+/// Where the search box's words sit in the Library's filter tree: the first top-level `name LIKE` condition. Every other title condition is a rule of the filter,
+/// and an OR of several conditions holds no search at all (the search narrows the whole filter, so it is always ANDed).
+fn search_at(tree: &Value) -> Option<usize> {
+    let items = tree.get("items")?.as_array()?;
+    if items.len() > 1 && tree.get("logic").and_then(|v| v.as_str()).map_or(false, |l| l.eq_ignore_ascii_case("OR")) { return None; }
+    let is = |it: &Value, k: &str, v: &str| it.get(k).and_then(|x| x.as_str()) == Some(v);
+    items.iter().position(|it| is(it, "type", "condition") && is(it, "column", "name") && is(it, "operator", "LIKE"))
+}
+
+/// The words the tree searches for, or nothing.
+pub fn search_words(tree: &Value) -> String {
+    search_at(tree).and_then(|i| tree["items"][i].get("value")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+/// `_strip_search_condition`: the tree without the search box's condition; a lone nested group takes its place. Not for a saved filter's own tree: that holds no search.
+/// PlayDate drops every title condition, which lost the rows of "title contains x OR title contains y".
 pub fn strip_search_condition(node: &Value) -> Value {
     let Some(items) = node.get("items").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) else { return node.clone() };
-    let kept: Vec<Value> = items.iter().filter(|it| !(it.get("type").and_then(|v| v.as_str()) == Some("condition")
-        && it.get("column").and_then(|v| v.as_str()) == Some("name") && it.get("operator").and_then(|v| v.as_str()) == Some("LIKE"))).cloned().collect();
+    let mut kept = items.clone();
+    if let Some(i) = search_at(node) { kept.remove(i); }
     if kept.len() == 1 && kept[0].get("type").and_then(|v| v.as_str()) == Some("group") { return kept[0].clone(); }
     let mut out = node.clone();
     out["items"] = Value::Array(kept);
@@ -114,7 +129,8 @@ pub fn library_query(state: &Value, supplements: &std::collections::HashMap<Stri
         if !custom.is_empty() {
             where_ = if is_safe_sql(&custom) { auto_cast_int_division(&custom) } else { "1=0".into() };
         } else if tree.is_object() {
-            let sql = build_tree_sql(&strip_search_condition(&tree), &mut params, &ctx);
+            let tree = if active_filter_name.is_some() { tree } else { strip_search_condition(&tree) };
+            let sql = build_tree_sql(&tree, &mut params, &ctx);
             if !sql.is_empty() && sql != "1=1" { where_ = sql; }
         }
     }

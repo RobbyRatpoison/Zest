@@ -37,7 +37,7 @@ Set `CARGO_TARGET_DIR` outside the repo (`build-dev.sh` uses `~/.cache/zest-targ
 
 Never run everything cargo builds in one sweep: the programs in `pd-filter/examples/` are dev checks that act on the real PC (`launcher_install_check` runs a store's installer in the user's own prefix).
 
-**Golden tests:** many modules are pinned by golden files generated from the PlayDate Python code. The generators (`gen_*.py`) live in the PlayDate repo, not here. `pd-filter/tests/golden.json` is built from a real library, so it is gitignored; `tests/golden.rs` skips without it (and finds the real database via `ZEST_GOLDEN_DB`, else `../PlayDate/games_*.db`).
+**Golden tests:** many modules are pinned by golden files generated from the PlayDate Python code. The generators (`gen_*.py`) live in the PlayDate repo, not here. `pd-filter/tests/golden.json` is built from a real library, so it is gitignored; `tests/golden.rs` skips without it (and finds the real database via `ZEST_GOLDEN_DB`, else `../PlayDate/games_*.db`). Filters differ from PlayDate on purpose since v2026.12.7 (only the first title row of an AND is the search box's; "is not" keeps games without a value; playtime NULL counts as 0; date 0 is never "before"), so a regenerated `golden.json` shows those cases as differences.
 
 **Windows** compiles from Linux with the mingw target (see the `reference_zest_cross_platform_builds` memory); Windows lib tests don't compile there, use `examples/` in the test VM.
 

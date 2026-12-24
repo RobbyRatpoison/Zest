@@ -1418,24 +1418,6 @@ static SHOT_PAD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new())
 /// Test hook `--script "click 640,300;type abc;key Enter;wait"`: mouse and keyboard actions for screenshot runs, one every fourth frame once `ZEST_PAD_WAIT_MS` has passed.
 static SHOT_SCRIPT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// The words a saved filter tree searches for (its top-level `name LIKE` condition), or nothing.
-fn search_in_tree(tree: &serde_json::Value) -> String {
-    tree.get("items").and_then(|v| v.as_array()).and_then(|a| a.iter().find(|it| it.get("type").and_then(|v| v.as_str()) == Some("condition")
-        && it.get("column").and_then(|v| v.as_str()) == Some("name") && it.get("operator").and_then(|v| v.as_str()) == Some("LIKE")))
-        .and_then(|it| it.get("value")).and_then(|v| v.as_str()).unwrap_or("").to_string()
-}
-
-/// The tree without its top-level search condition (`_strip_search_condition`): a lone nested group takes its place.
-fn tree_without_search(tree: &serde_json::Value) -> serde_json::Value {
-    let Some(items) = tree.get("items").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) else { return tree.clone() };
-    let kept: Vec<serde_json::Value> = items.iter().filter(|it| !(it.get("type").and_then(|v| v.as_str()) == Some("condition")
-        && it.get("column").and_then(|v| v.as_str()) == Some("name") && it.get("operator").and_then(|v| v.as_str()) == Some("LIKE"))).cloned().collect();
-    if kept.len() == 1 && kept[0].get("type").and_then(|v| v.as_str()) == Some("group") { return kept[0].clone(); }
-    let mut out = tree.clone();
-    out["items"] = serde_json::Value::Array(kept);
-    out
-}
-
 /// The dice's pick: it scrolls to the card (a jump to two screens away, then a 4 s ease-out), and once a third of the card is on screen the card
 /// flashes (`dice-flash` in the web page: five pulses over 3.5 s, then a long fade, 7 s in all).
 struct Dice { appid: i64, glow_at: Option<Instant>, scroll: Option<(Instant, f32, f32)> }
@@ -2170,13 +2152,8 @@ impl Own {
     fn persist_search(&self, h: &mut HomeState) {
         let q = self.search.trim();
         let cur = h.data.state_json().get("filter_tree").cloned();
-        let base = cur.as_ref().map(tree_without_search);
-        if base.as_ref().map_or(false, |b| b.get("saved_filter").is_some()) { return; }   // a saved-filter pointer cannot be nested: leave it alone
-        let has_base = base.as_ref().map_or(false, |b| b.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty()) || b.get("items").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty()));
-        let tree = if q.is_empty() { base.unwrap_or_else(|| serde_json::json!({"type": "group", "logic": "AND", "items": []})) } else {
-            let node = serde_json::json!({"type": "condition", "column": "name", "operator": "LIKE", "value": q});
-            if has_base { serde_json::json!({"type": "group", "logic": "AND", "items": [node, base.unwrap()]}) } else { serde_json::json!({"type": "group", "logic": "AND", "items": [node]}) }
-        };
+        if cur.as_ref().map_or(false, |t| t.get("saved_filter").is_some()) { return; }   // a saved-filter pointer cannot be nested: leave it alone
+        let tree = filter_model::save_search(cur.as_ref(), q);
         h.data.save_pref("filter_tree", tree);
     }
 
@@ -2362,9 +2339,7 @@ impl Own {
                 self.list_center = true;
             }
         }
-        let mut on_screen: Vec<i64> = vec![];
         if !LIST_EDIT_FORM {
-            on_screen.extend(rows[range.clone()].iter().filter(|(h, _)| h.is_none()).map(|(_, i)| self.core.games[*i].appid));
             let near: Vec<i64> = self.list_sel.and_then(|a| self.core.games.iter().position(|g| g.appid == a)).map(|i| [Some(i + 1), i.checked_sub(1)].into_iter().flatten().filter_map(|j| self.core.games.get(j)).map(|g| g.appid).collect()).unwrap_or_default();
             self.details.paint_backdrop(ui, avail, avail.min.x + pane_w + 22.0, &near);
         }
@@ -2387,7 +2362,9 @@ impl Own {
                 area = area.vertical_scroll_offset((ri as f32 * row_h - (list_rect.height() - row_h) / 2.0).max(0.0));
             }
         }
+        let mut on_screen: Vec<i64> = vec![];
         area.show_rows(&mut list_ui, row_h, rows.len(), |ui, range| {
+            on_screen.extend(rows[range.clone()].iter().filter(|(h, _)| h.is_none()).map(|(_, i)| self.core.games[*i].appid));
             ui.spacing_mut().item_spacing.y = 0.0;
             for ri in range {
                 let (hdr, idx) = rows[ri];
@@ -2416,7 +2393,6 @@ impl Own {
                 // the icon's room is kept when a game has none (or it is still loading), so every title starts at the same place
                 let side = row_h - 6.0;
                 let own = self.list_icons.get(&appid_row).cloned().flatten();
-        if !LIST_EDIT_FORM { self.details.set_rows(ui.ctx(), on_screen); }
                 // a game without its own icon shows its store's: the one chosen in Settings > Game Cards, else the bundled logo the card badge uses
                 let shown = own.or_else(|| self.store_icon(ui.ctx(), appid_row));
                 if let Some(t) = shown {
@@ -2440,6 +2416,7 @@ impl Own {
             }
         });
         if let Some(gi) = toggle_group { let k = self.groups[gi].key.clone(); if !self.collapsed.remove(&k) { self.collapsed.insert(k); } }
+        if !LIST_EDIT_FORM { self.details.set_rows(ui.ctx(), on_screen); }
         // the detail pane
         let det = egui::Rect::from_min_max(egui::pos2(list_rect.max.x + 14.0, avail.min.y), egui::pos2(avail.max.x - 8.0, avail.max.y - 8.0));
         if !LIST_EDIT_FORM {
@@ -2548,7 +2525,7 @@ impl Own {
         let (games, head, groups) = h.data.library_games();
         if !self.search_init {
             // a search left in state.json by the last session (the saved filter tree's `name LIKE` condition)
-            self.search = h.data.state_json().get("filter_tree").map(search_in_tree).unwrap_or_default();
+            self.search = h.data.state_json().get("filter_tree").map(pd_filter::search_words).unwrap_or_default();
             self.search_init = true;
         }
         self.lib_full = Some((games, groups));
@@ -2709,7 +2686,7 @@ impl Own {
             let hidden: Vec<String> = st.get("hidden_platforms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let uniques = ["tags", "groups", "genres", "categories"].map(|c| hs.data.unique_csv(c));
             // the search box's words (not yet read from state.json when the Library has not been opened: then the saved search is the box's content)
-            let words = if self.search_init { self.search.trim().to_string() } else { tree.as_ref().map(search_in_tree).unwrap_or_default() };
+            let words = if self.search_init { self.search.trim().to_string() } else { tree.as_ref().map(pd_filter::search_words).unwrap_or_default() };
             let mut d = filter_dialog::FilterDialog::new(tree.as_ref(), saved, hidden, hs.data.platforms_present(), uniques, &words);
             if self.filter_demo { d.demo(); }
             self.filter = Some(d);
@@ -2717,7 +2694,7 @@ impl Own {
         let Some(mut d) = self.filter.take() else { return };
         let preview = |tree: &serde_json::Value| -> String {
             let mut params = Vec::new();
-            let sql = pd_filter::build_tree_sql(&pd_filter::strip_search(tree), &mut params, &pd_filter::Ctx::default());
+            let sql = pd_filter::build_tree_sql(tree, &mut params, &pd_filter::Ctx::default());
             let mut it = params.iter();
             let mut out = String::from("WHERE ");
             for ch in if sql.is_empty() || sql == "1=1" { "1=1".to_string() } else { sql }.chars() {
@@ -2966,7 +2943,7 @@ impl Own {
         // the search is a row of the saved tree (the dialog showed it as "Game Title contains"): what remains of it stays in the box, and a tree
         // that has none (a preset, CLEAR ALL) empties it
         if saved_tree {
-            self.search = hs.data.state_json().get("filter_tree").map(search_in_tree).unwrap_or_default();
+            self.search = hs.data.state_json().get("filter_tree").map(pd_filter::search_words).unwrap_or_default();
             self.search_applied = self.search.clone();
         }
         self.search_edit_at = None;
