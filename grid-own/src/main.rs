@@ -1448,14 +1448,15 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section> }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
+enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
 /// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools, Community Tools and Help lists, Settings).
 const MENU: [(&str, &str); 7] = [("game_sources", "Game Sources \u{203A}"), ("library_tools", "Library Tools \u{203A}"), ("community", "Community Tools \u{203A}"), ("data", "Backup, Import & Export"),
     ("settings", "Settings \u{203A}"), ("help", "Help \u{203A}"), ("update", "Check for Updates")];
 /// Help: (menu key, title, what it does).
-const HELP: [(&str, &str, &str); 3] = [("tutorial", "Tutorial", "A tour of everything Zest does"),
+const HELP: [(&str, &str, &str); 4] = [("tutorial", "Tutorial", "A tour of everything Zest does"),
+    ("changelog", "Changelog", "What changed in this version and every one before it"),
     ("send_log", "Send Log to Developer", "Sends Zest's log (never your sign-ins or keys) so a problem can be looked into"),
     ("discord", "Discord \u{2197}", "The community server: questions, ideas and bug reports")];
 /// Library Tools: (menu key, title, what it does).
@@ -3131,7 +3132,8 @@ impl Own {
                 "playnite" => self.modal = Some(Modal::Playnite(Box::new(playnite_dialog::PlayniteDialog::new(hs.data.db_path())))),
                 "emulators" => self.modal = Some(Modal::Emulators(Box::new(emulators_dialog::EmulatorsDialog::new(&ui.ctx().clone(), hs.data.root_dir(), hs.data.db_path())))),
                 "community" => self.modal = Some(Modal::Community),
-                "whats_new" => self.modal = Some(Modal::WhatsNew { sections: pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG).into_iter().take(1).collect() }),   // test hook: the newest release's notes
+                "whats_new" => self.modal = Some(Modal::WhatsNew { sections: pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG).into_iter().take(1).collect(), all: false }),   // test hook: the newest release's notes
+                "changelog" => self.modal = Some(Modal::WhatsNew { sections: pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG), all: true }),
                 "library_tools" => self.modal = Some(Modal::LibraryTools),
                 "help" => self.modal = Some(Modal::Help),
                 "junk" => self.modal = Some(Modal::Junk(Box::new(junk_dialog::JunkDialog::new(&ui.ctx().clone(), hs.data.db_path(), hs.data.root_dir())))),
@@ -3173,11 +3175,11 @@ impl Own {
                 let from_playdate = hs.data.state_json().get(pd_filter::import_playdate::FROM_PLAYDATE_KEY).and_then(|v| v.as_bool()) == Some(true);
                 let run_t = pd_filter::whats_new::version_tuple(running);
                 let sections: Vec<_> = pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG).into_iter().filter(|s| pd_filter::whats_new::version_tuple(&s.version) == run_t).collect();
-                if from_playdate && !sections.is_empty() { self.modal = Some(Modal::WhatsNew { sections }); }
+                if from_playdate && !sections.is_empty() { self.modal = Some(Modal::WhatsNew { sections, all: false }); }
                 else { hs.data.save_pref("whats_new_seen", serde_json::json!(running)); self.modal = Some(Modal::Tutorial(Box::new(tutorial_dialog::TutorialDialog::new()))); }
             } else if seen.as_deref() != Some(running) {
                 let sections = pd_filter::whats_new::due(&pd_filter::whats_new::parse(pd_filter::whats_new::CHANGELOG), seen.as_deref(), running);
-                if sections.is_empty() { hs.data.save_pref("whats_new_seen", serde_json::json!(running)); } else { self.modal = Some(Modal::WhatsNew { sections }); }
+                if sections.is_empty() { hs.data.save_pref("whats_new_seen", serde_json::json!(running)); } else { self.modal = Some(Modal::WhatsNew { sections, all: false }); }
             }
         }
         let Some(m) = self.modal.take() else { return };
@@ -3571,11 +3573,12 @@ impl Own {
                     None
                 } else if out.closed { pd_filter::secrets::dismiss_pending(); None } else { Some(Modal::KeyringChoice) }
             }
-            Modal::WhatsNew { sections } => {
-                let offers_intro = sections.iter().any(|s| s.version == intro::SINCE);
+            Modal::WhatsNew { sections, all } => {
+                // from Help: every release, without the one-time offer to try the intro
+                let offers_intro = !all && sections.iter().any(|s| s.version == intro::SINCE);
                 let (mut play, mut at_start) = (false, None);
                 let intro_on = hs.data.state_bool("intro", false);
-                let out = ui_kit::modal(&ctx, "whats_new", "What's new in Zest", 36.0, |ui, r| {
+                let out = ui_kit::modal(&ctx, "whats_new", if all { "Changelog" } else { "What's new in Zest" }, 36.0, |ui, r| {
                     // the new intro can be tried and switched on right here: above the notes, so it is seen without scrolling
                     if offers_intro {
                         ui.horizontal(|ui| {
@@ -3605,7 +3608,7 @@ impl Own {
                 });
                 if let Some(on) = at_start { hs.data.save_pref("intro", serde_json::json!(on)); }
                 if play { self.play_intro = Some((hs.data.state_bool("intro_sound", true), None)); }
-                if out.closed { hs.data.save_pref("whats_new_seen", serde_json::json!(pd_filter::updater::VERSION)); None } else { Some(Modal::WhatsNew { sections }) }
+                if out.closed { hs.data.save_pref("whats_new_seen", serde_json::json!(pd_filter::updater::VERSION)); None } else { Some(Modal::WhatsNew { sections, all }) }
             }
             Modal::RolledBack(n) => {
                 let mut ok = false;
@@ -4258,7 +4261,14 @@ impl Own {
                     });
                     if !moved {
                         // a dialog: egui scrolls the area under the pointer, so put it on the focused control (that also hovers it, which the cursor ring already says)
-                        let at = focused.and_then(|id| self.ctx.read_response(id)).map(|r| r.rect.center());
+                        // (when that control lies outside every list, as the close cross does, or nothing is focused yet: on the largest list that can scroll)
+                        let control = focused.and_then(|id| self.ctx.read_response(id));
+                        let layer = control.as_ref().map(|r| r.layer_id).or_else(|| self.ctx.layer_id_at(self.ctx.content_rect().center()).filter(|l| l.order != egui::Order::Background));
+                        let at = control.map(|r| r.rect.center());
+                        let areas = layer.map_or_else(Vec::new, |l| Self::scroll_areas_in(&self.ctx, l));
+                        let at = if at.is_some_and(|p| areas.iter().any(|(v, _, _)| v.contains(p))) { at } else {
+                            areas.iter().filter(|(v, c, _)| c.height() > v.height() + 0.5).max_by(|x, y| x.0.area().total_cmp(&y.0.area())).map(|(v, _, _)| v.center()).or(at)
+                        };
                         if let Some(p) = at { raw.events.push(egui::Event::PointerMoved(p)); }
                         raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -self.rs_px), phase: egui::TouchPhase::Move, modifiers: Default::default() });
                     }
@@ -4374,6 +4384,7 @@ impl Own {
                 }
             }
         }
+        if let Some((id, dir)) = self.pad_dir { if self.pad_read_text(id, dir) { self.pad_dir = None; } }
         if let Some((id, dir)) = self.pad_dir.take() {
             // the last Up/Down in a dialog left the focus where it was (egui only looks in a cone: from the close cross nothing lies below it): step in creation order instead
             let now = self.ctx.memory(|m| m.focused());
@@ -4723,6 +4734,29 @@ impl Own {
         let setting = self.home.as_ref().map_or((false, 0), |h| (h.data.state_bool("sfx", false), h.data.state_json().get("sfx_volume").and_then(|v| v.as_u64()).unwrap_or(sfx::DEFAULT_VOLUME)));
         let off: Vec<&str> = self.home.as_ref().and_then(|h| h.data.state_json().get("sfx_off")).and_then(|v| v.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str()).collect());
         self.sfx.finish(clicked, h.finish(), setting, &off, &self.root);
+    }
+
+    /// Up/Down in a window that ends in text to read (Changelog, What's new): with no control further that way, the press scrolls the text and the focus stays.
+    /// Only when every control lies above the text, so windows with buttons under or beside a list keep moving between them. True when it scrolled.
+    fn pad_read_text(&mut self, id: egui::Id, dir: gamepad::Nav) -> bool {
+        use gamepad::Nav;
+        if !matches!(dir, Nav::Up | Nav::Down) || self.pad_free() || self.menu_open || self.typing() || egui::Popup::is_any_open(&self.ctx) { return false; }
+        let Some(a) = self.ctx.read_response(id) else { return false };
+        let areas = Self::scroll_areas_in(&self.ctx, a.layer_id);
+        let [(view, content, area_id)] = areas[..] else { return false };
+        let controls: Vec<egui::Rect> = self.ctx.memory(|m| m.focusable_ids()).into_iter().filter_map(|o| self.ctx.read_response(o)).filter(|r| r.layer_id == a.layer_id).map(|r| r.rect).collect();
+        if controls.iter().any(|r| r.bottom() > view.top() + 1.0) { return false; }
+        let y = a.rect.center().y;
+        if controls.iter().any(|r| if dir == Nav::Down { r.center().y > y + 1.0 } else { r.center().y < y - 1.0 }) { return false; }
+        let Some(mut st) = egui::scroll_area::State::load(&self.ctx, area_id) else { return false };
+        let step = view.height() * 0.15 * if dir == Nav::Down { 1.0 } else { -1.0 };
+        let to = (st.offset.y + step).clamp(0.0, (content.height() - view.height()).max(0.0));
+        if (to - st.offset.y).abs() < 0.5 { return false; }
+        st.jump_y(to);
+        st.store(&self.ctx, area_id);
+        self.ctx.memory_mut(|m| m.request_focus(id));
+        self.ctx.request_repaint();
+        true
     }
 
     /// A dialog driven by the pad with nothing focused (just opened, or the focused control went away) starts on its first control: the top row's
@@ -6477,7 +6511,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         let l = (0..18).map(|i| pd_filter::sources::DlcOffer { key: i.to_string(), name: if i == 4 { "A Very Long Name of a DLC Pack That Does Not Fit on One Line of This Window (Part One, Part Two, Part Three)".into() } else { format!("Sample DLC {}", i + 1) }, bytes: 1_400_000 * (i + 1) * (i + 1) * (i + 1), installed: adding && i % 5 == 1, sign_in: adding && i < 6 }).collect();
         hs.dlc_pick = Some(dlc_dialog::DlcDialog::new(0, "Sample Game".into(), l, adding));
     }
-    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "help", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }
+    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "help", "duplicates", "community", "whats_new", "changelog"].into_iter().find(|k| *k == m); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app
 }
