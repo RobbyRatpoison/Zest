@@ -6494,7 +6494,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     if arg("--modal").as_deref() == Some("pagywosg") { app.pag_open = true; }   // test hook: the PAGYWOSG builder has no menu entry of its own
     // test hook: the DLC picker with made-up DLC (`dlc` = with an install, `dlc_add` = for an installed game)
     if let (Some(adding), Some(hs)) = (match arg("--modal").as_deref() { Some("dlc") => Some(false), Some("dlc_add") => Some(true), _ => None }, app.home.as_mut()) {
-        let l = (0..18).map(|i| pd_filter::sources::DlcOffer { key: i.to_string(), name: if i == 4 { "A Very Long Name of a DLC Pack That Does Not Fit on One Line of This Window (Part One, Part Two, Part Three)".into() } else { format!("Sample DLC {}", i + 1) }, bytes: 1_400_000 * (i + 1) * (i + 1) * (i + 1), installed: adding && i % 5 == 1 }).collect();
+        let l = (0..18).map(|i| pd_filter::sources::DlcOffer { key: i.to_string(), name: if i == 4 { "A Very Long Name of a DLC Pack That Does Not Fit on One Line of This Window (Part One, Part Two, Part Three)".into() } else { format!("Sample DLC {}", i + 1) }, bytes: 1_400_000 * (i + 1) * (i + 1) * (i + 1), installed: adding && i % 5 == 1, sign_in: adding && i < 6 }).collect();
         hs.dlc_pick = Some(dlc_dialog::DlcDialog::new(0, "Sample Game".into(), l, adding));
     }
     if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "help", "duplicates", "community", "whats_new"].into_iter().find(|k| *k == m); }

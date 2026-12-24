@@ -392,6 +392,7 @@ impl EaSource {
         progress(&format!("{name}: running the game's own setup (this can take a few minutes)"), 0, 0);
         let prefix = self.native_prefix(g.appid);
         let note = ei::set_up(&prefix, &dir, &m, &s).err().map(|e| { log(&format!("EA install: {name:?}: {e}")); format!("Installed {name}, but {} It may not start.", e.replacen("The game's own setup", "its setup", 1) + ".") });
+        let note = match ei::physx(&*self.http, &prefix, &super::ea_manifest::case_insensitive_join(&dir, &m.exe)) { Err(e) if note.is_none() => { log(&format!("EA install: {name:?}: {e}")); Some(format!("Installed {name}. {e}. Zest tries again when you launch it.")) } _ => note };
         ei::finish(&dir, &m)?;
         let missing = dlc.filter(|k| !k.is_empty()).and_then(|k| self.add_dlc(&token, g, &dir, &mut m, &k, progress, cancel)).map(|p| format!("Installed {name}, but {p}"));
         let note = match (note, missing) { (Some(a), Some(b)) => Some(format!("{a} {b}")), (a, b) => a.or(b) };
@@ -459,8 +460,8 @@ impl LibrarySource for EaSource {
         let next = std::sync::atomic::AtomicUsize::new(0); let out = Mutex::new(vec![]);
         std::thread::scope(|s| for _ in 0..6 { s.spawn(|| while let Some((id, name)) = owned.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
             let i = owned.iter().position(|(o, _)| o == id).unwrap_or(0);
-            match self.build_of(&token, id).and_then(|b| b.ok_or_else(|| "no build".to_string())).and_then(|b| ei::build_size(&*self.http, &|| self.build_address(&token, id, &b))) {
-                Ok(bytes) => out.lock().unwrap().push((i, DlcOffer { key: id.clone(), name: name.clone(), bytes, installed: have.iter().any(|d| d.offer == *id) })),
+            match self.build_of(&token, id).and_then(|b| b.ok_or_else(|| "no build".to_string())).and_then(|b| ei::look_at_dlc(&*self.http, &|| self.build_address(&token, id, &b))) {
+                Ok((bytes, sign_in)) => out.lock().unwrap().push((i, DlcOffer { key: id.clone(), name: name.clone(), bytes, installed: have.iter().any(|d| d.offer == *id), sign_in })),
                 Err(e) => log(&format!("EA: DLC {name:?} has no download: {e}")),
             }
         }); });
@@ -699,7 +700,7 @@ mod tests {
         let mut g = c.query_row("SELECT appid, name, platform_id, COALESCE(platform_appname,'') FROM games WHERE platform='ea_app' AND name LIKE ?1", [v("ZEST_EA_NAME")], |r| Ok(GameRef { appid: r.get(0)?, name: r.get(1)?, platform_id: r.get(2)?, appname: r.get(3)?, ..Default::default() })).unwrap();
         if let Ok(f) = std::env::var("ZEST_EA_FOLDER") { g.installed = true; g.install_path = Some(games.join(f).to_string_lossy().into()); }
         let t = std::time::Instant::now(); let l = s.dlc_offers(&g).unwrap();
-        println!("{} DLC in {} ms", l.len(), t.elapsed().as_millis()); for d in &l { println!("  {} | {} | {:.1} MB | installed: {}", d.key, d.name, d.bytes as f64 / 1e6, d.installed); }
+        println!("{} DLC in {} ms", l.len(), t.elapsed().as_millis()); for d in &l { println!("  {} | {} | {:.1} MB | installed: {} | sign-in: {}", d.key, d.name, d.bytes as f64 / 1e6, d.installed, d.sign_in); }
         let want = v("ZEST_EA_DLC"); if want.is_empty() { return; }
         assert!(EaSource::native_game(&g).is_some(), "the copy is there");
         let keys: Vec<String> = l.iter().filter(|d| want.split('|').any(|w| d.name.contains(w))).map(|d| d.key.clone()).collect();

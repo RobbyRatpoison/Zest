@@ -58,7 +58,8 @@ pub struct GameUpdate { pub from: String, pub to: String, pub bytes: u64 }
 /// One DLC the account owns for a game and the store has files for. `key` is the store's own id.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DlcOffer { pub key: String, pub name: String, /// How much there is to download.
-    pub bytes: u64, pub installed: bool }
+    pub bytes: u64, pub installed: bool, /// The game may turn it on only once the player signed in to the store inside the game.
+    pub sign_in: bool }
 /// The DLC picked for a game's next install (keys of `DlcOffer`). For a game that is installed already the install job then only adds these.
 static DLC_CHOICE: std::sync::Mutex<Vec<(i64, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
 pub fn set_dlc_choice(appid: i64, keys: Vec<String>) { if let Ok(mut v) = DLC_CHOICE.lock() { v.retain(|(a, _)| *a != appid); v.push((appid, keys)); } }

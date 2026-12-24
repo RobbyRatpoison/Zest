@@ -165,8 +165,17 @@ pub fn download(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> +
 fn open_build<'a>(http: &'a dyn Http, address: &'a (dyn Fn() -> Result<String, String> + Sync)) -> Result<(Remote<'a>, Vec<Entry>), String> {
     let mut r = Remote::open(http, address)?; let e = zip_entries(&mut r)?; Ok((r, e))
 }
-/// How much a build is to download.
-pub fn build_size(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> + Sync)) -> Result<u64, String> { Remote::open(http, address).map(|r| r.len) }
+/// What the picker says about a DLC before it is downloaded: its size, and whether the game wants a sign-in of its own first (BioWare's say so in a file of theirs).
+pub fn look_at_dlc(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> + Sync)) -> Result<(u64, bool), String> {
+    let (mut r, entries) = open_build(http, address)?;
+    let Some(e) = entries.iter().find(|e| { let n = e.name.to_ascii_lowercase().replace('\\', "/"); n.starts_with("addins/") && n.ends_with("/manifest.xml") && n.split('/').count() == 3 && e.size < 1 << 20 }) else { return Ok((r.len, false)) };
+    r.until = e.offset + e.comp + 65_536;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let tmp = std::env::temp_dir().join(format!("zest-ea-dlc-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let got = extract_checked(&mut r, e, &tmp, &|_| true).ok().and_then(|_| std::fs::read(&tmp).ok());
+    let _ = std::fs::remove_file(&tmp);
+    Ok((r.len, got.is_some_and(|b| manifest_text(&b).contains("RequiresAuthorization=\"1\""))))
+}
 
 /// The files in `left` out of the archive into `dir`; `have` is there already. `start` notes the download in the folder once there is room for it.
 fn unpack(first: &Remote, entries: &[Entry], dir: &Path, have: Vec<(usize, PathBuf)>, left: Vec<(usize, PathBuf)>, start: &dyn Fn() -> std::io::Result<()>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
@@ -357,6 +366,40 @@ pub fn set_up(prefix: &Path, dir: &Path, m: &Marker, s: &Setup) -> Result<(), St
     place_stub(prefix)?;
     r.map_err(|e| format!("The game's own setup did not finish: {e}"))
 }
+/// NVIDIA's PhysX system software, which some older games expect on the PC and EA's download leaves out (Dragon Age: Origins: "Missing DLL: [NxCharacter.dll]").
+const PHYSX_URL: &str = "https://us.download.nvidia.com/Windows/9.23.1019/PhysX_9.23.1019_SystemSoftware.exe";
+const PHYSX_SHA256: &str = "9b42b84e881769d681e09f62a1b51532616b2e6a2d5d99d0ccae6eb5fbbc208c";
+/// Whether a program in the folder of the game's exe loads PhysX that the game does not bring along.
+pub fn wants_physx(exe: &Path) -> bool {
+    const NAME: &[u8] = b"physxloader";
+    let files: Vec<PathBuf> = exe.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let named = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if files.iter().any(|p| named(p).starts_with("physxloader")) { return false; }
+    files.iter().filter(|p| { let n = named(p); n.ends_with(".exe") || n.ends_with(".dll") }).any(|p| std::fs::read(p).is_ok_and(|b| b.windows(NAME.len()).any(|w| w[0] | 32 == b'p' && w.eq_ignore_ascii_case(NAME))))
+}
+/// Installs PhysX in the game's prefix when the game wants it and it is not there. Looked into once per prefix.
+pub fn physx(http: &dyn Http, prefix: &Path, exe: &Path) -> Result<(), String> {
+    let work = prefix.join("zest"); let checked = work.join("physx-checked");
+    if checked.is_file() { return Ok(()); }
+    let there = || crate::wine::c_drive(prefix).join("Program Files (x86)/NVIDIA Corporation/PhysX/Common/PhysXLoader.dll").is_file();
+    if wants_physx(exe) && !there() {
+        let get = || -> Result<(), String> {
+            let (st, b) = http.get_bytes(PHYSX_URL, &[], Duration::from_secs(180)).map_err(|e| e.to_string())?;
+            if st != 200 { return Err(format!("NVIDIA's server answered HTTP {st}")); }
+            if ring::digest::digest(&ring::digest::SHA256, &b).as_ref().iter().map(|x| format!("{x:02x}")).collect::<String>() != PHYSX_SHA256 { return Err("the download was damaged".into()); }
+            let file = work.join("physx.exe");
+            std::fs::create_dir_all(&work).and_then(|_| std::fs::write(&file, &b)).map_err(|e| e.to_string())?;
+            let r = run_batch(prefix, &[format!("\"{}\" /s", bat_quote(&win_path(&file)))], Duration::from_secs(180));
+            let _ = std::fs::remove_file(&file);
+            r?;
+            if there() { Ok(()) } else { Err("its installer did not finish".into()) }
+        };
+        get().map_err(|e| format!("NVIDIA PhysX, which this game needs, could not be installed: {e}"))?;
+        log("EA install: PhysX installed in the game's prefix");
+    }
+    let _ = std::fs::create_dir_all(&work).and_then(|_| std::fs::write(&checked, ""));
+    Ok(())
+}
 pub fn place_stub(prefix: &Path) -> Result<(), String> {
     let p = crate::wine::c_drive(prefix).join("Program Files (x86)/Origin");
     if std::fs::read(p.join("Origin.exe")).is_ok_and(|b| b == STUB) { return Ok(()); }
@@ -454,6 +497,18 @@ mod tests {
         let b = registry_file(&m, Path::new("/g/Some Game"), Some(&("EA Games\\Some Game".into(), "Install Dir".into())));
         let t = String::from_utf16(&b[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
         for k in ["[HKEY_LOCAL_MACHINE\\SOFTWARE\\EA Games\\Some Game]", "[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\EA Games\\Some Game]", "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Origin Games\\123]", "\"ClientPath\"=\"C:\\\\Program Files (x86)\\\\Origin\\\\Origin.exe\"", "\"Install Dir\"=\"Z:\\\\g\\\\Some Game\\\\\"", "\"DisplayName\"=\"Some \\\"Game\\\"\""] { assert!(t.contains(k), "{k}"); }
+    }
+    #[test] fn physx_is_wanted_only_by_a_game_that_loads_it_and_does_not_bring_it() {
+        let d = tmpdir("physx"); std::fs::create_dir_all(&d).unwrap(); let exe = d.join("game.exe");
+        std::fs::write(&exe, b"MZ plain").unwrap(); assert!(!wants_physx(&exe));
+        std::fs::write(d.join("nxcharacter.dll"), b"MZ..PhysXLoader.dll..").unwrap(); assert!(wants_physx(&exe));
+        std::fs::write(d.join("physxloader.dll"), b"MZ").unwrap(); assert!(!wants_physx(&exe), "it brings its own");
+        std::fs::remove_file(d.join("physxloader.dll")).unwrap();
+        // no answer from NVIDIA: said, and tried again next time
+        struct Down; impl Http for Down { fn get(&self, _u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<Response, NetError> { Err(NetError("no".into())) } }
+        let c = Down; let prefix = d.join("prefix"); assert!(physx(&c, &prefix, &exe).unwrap_err().contains("PhysX")); assert!(!prefix.join("zest/physx-checked").exists());
+        std::fs::remove_file(d.join("nxcharacter.dll")).unwrap(); physx(&c, &prefix, &exe).unwrap(); assert!(prefix.join("zest/physx-checked").is_file());
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn the_directx_installer_is_put_back() {
         let d = tmpdir("dx"); let r = d.join("__Installer/DirectX/redist"); std::fs::create_dir_all(&r).unwrap(); std::fs::write(r.join("dxsetup.exe"), b"real").unwrap();

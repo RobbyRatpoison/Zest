@@ -23,6 +23,7 @@ impl DlcDialog {
         let m = ui_kit::modal_footer(ctx, "dlc_pick", if adding { "Add DLC" } else { "Install with DLC" }, 34.0, |ui, r| {
             ui.label(RichText::new(&self.name).size(0.95 * r).strong().color(ui_kit::TEXT()));
             ui.label(ui_kit::muted(if free == 0 { "All the DLC you own for this game is installed." } else if adding { "Pick the DLC to add. Uninstalling the game removes its DLC too." } else { "You own DLC for this game. Pick what to install with it. Uninstalling the game removes its DLC too." }, 0.85 * r));
+            if self.offers.iter().any(|o| o.sign_in) { ui.label(RichText::new("For DLC marked *, the game may ask you to sign in to your account before it turns it on.").size(0.85 * r).color(ui_kit::TEXT())); }
             ui.add_space(0.4 * r);
             if free > 1 {
                 ui.horizontal(|ui| {
@@ -32,14 +33,15 @@ impl DlcDialog {
                 ui.add_space(0.3 * r);
             }
             egui::ScrollArea::vertical().id_salt("dlc_list").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| for (o, on) in self.offers.iter().zip(self.on.iter_mut()) {
+                let name = if o.sign_in { format!("* {}", o.name) } else { o.name.clone() };
                 ui.horizontal(|ui| {
                     // the size keeps its place on the right, whatever the name's length
                     let w = ui.available_width();
                     ui.scope(|ui| {
                         ui.set_max_width(w - 6.5 * r);
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        if o.installed { ui.add_enabled(false, egui::Checkbox::new(&mut true, RichText::new(&o.name).size(0.9 * r))); }
-                        else { let c = ui.checkbox(on, RichText::new(&o.name).size(0.9 * r).color(ui_kit::TEXT())); if c.gained_focus() { c.scroll_to_me(None); } c.on_hover_text(&o.name); }
+                        if o.installed { ui.add_enabled(false, egui::Checkbox::new(&mut true, RichText::new(&name).size(0.9 * r))); }
+                        else { let c = ui.checkbox(on, RichText::new(&name).size(0.9 * r).color(ui_kit::TEXT())); if c.gained_focus() { c.scroll_to_me(None); } c.on_hover_text(&o.name); }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.add_space(0.8 * r); ui.label(ui_kit::muted(if o.installed { "Installed".to_string() } else { size(o.bytes) }, 0.82 * r)); });
                 });
@@ -59,7 +61,7 @@ impl DlcDialog {
 mod tests {
     use super::*;
     #[test] fn everything_not_installed_is_picked_to_begin_with() {
-        let o = |k: &str, installed| DlcOffer { key: k.into(), name: k.into(), bytes: 5_000_000, installed };
+        let o = |k: &str, installed| DlcOffer { key: k.into(), name: k.into(), bytes: 5_000_000, installed, sign_in: false };
         let mut d = DlcDialog::new(1, "G".into(), vec![o("a", false), o("b", true), o("c", false)], true);
         assert_eq!(d.picked().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["a", "c"]);
         // SELECT ALL never downloads an installed one again

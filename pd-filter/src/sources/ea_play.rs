@@ -292,6 +292,7 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<(), String> {
     let exe = case_insensitive_join(&dir, &m.exe);
     if !exe.is_file() { return Err(format!("{} is missing from the game folder. Install the game again.", m.exe)); }
     place_stub(&prefix)?;
+    super::ea_install::physx(&*http, &prefix, &exe)?;
     let act = activation(&dir, &exe);
     let hash = { let prefix = prefix.clone(); move |a: Activation| -> Result<String, String> { machine_hash(&read_pc(&prefix)?, a.version).ok_or_else(|| "Wine did not say enough about this PC for EA's license".into()) } };
     // the prefix cannot be asked while the game runs, and Denuvo asks then: the hash (never the details) is kept beside the prefix's own files
