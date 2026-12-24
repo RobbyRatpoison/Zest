@@ -29,9 +29,7 @@ pub struct DataDialog {
 }
 
 fn stamp() -> String {
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let d = pd_filter::backup::ts_to_date(&Sql::Integer(s)).replace('-', "");
-    let t = s.rem_euclid(86400); format!("{d}_{:02}{:02}{:02}", t / 3600, t % 3600 / 60, t % 60)
+    pd_filter::sendlog::stamp(pd_filter::dates::now()).replace(['-', ':'], "").replace(' ', "_")
 }
 
 impl DataDialog {

@@ -82,7 +82,7 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pend
                 Ok(conn) => {
                     conn.busy_timeout(std::time::Duration::from_secs(10)).ok();
                     let h = pd_filter::hltbclient::Hltb::new(Arc::new(UreqHttp::new()));
-                    let day = rusqlite::Connection::open_in_memory().and_then(|c| c.query_row("SELECT date('now')", [], |r| r.get::<_, String>(0))).unwrap_or_default();
+                    let day = rusqlite::Connection::open_in_memory().and_then(|c| c.query_row("SELECT date('now','localtime')", [], |r| r.get::<_, String>(0))).unwrap_or_default();
                     let total = appids.len();
                     let c = pd_filter::hltb_ops::confirm_many(&conn, &h, &appids, &day, &c2, &mut |_, _| { cb(Event::Done { appid: 0, total }); });
                     Counts { done: c.done + c.cleared, failed: c.failed, aborted: c.aborted, cancelled: c.cancelled }
@@ -166,8 +166,8 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pend
         if p_kind == Kind::Hltb {
             let http: Arc<dyn pd_filter::net::Http> = Arc::new(UreqHttp::new());
             let map = Arc::new(pd_filter::hltbclient::steam_hltb_map(&root, http.as_ref()));
-            let utc: String = rusqlite::Connection::open_in_memory().and_then(|c| c.query_row("SELECT date('now')", [], |r| r.get(0))).unwrap_or_default();
-            let counts = jobs::bulk_hltb(db.clone(), Arc::new(pd_filter::hltbclient::Hltb::new(http)), map, hltb_threshold, utc, appids, c2, cb);
+            let day: String = rusqlite::Connection::open_in_memory().and_then(|c| c.query_row("SELECT date('now','localtime')", [], |r| r.get(0))).unwrap_or_default();
+            let counts = jobs::bulk_hltb(db.clone(), Arc::new(pd_filter::hltbclient::Hltb::new(http)), map, hltb_threshold, day, appids, c2, cb);
             let _ = tx2.send(Msg::End(counts)); ctx.request_repaint(); return;
         }
         if p_kind == Kind::ProtonDb {

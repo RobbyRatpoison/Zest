@@ -474,7 +474,7 @@ fn scroll_preview_text(db: Option<&std::path::Path>, sort: &str, appid: i64, nam
 fn scroll_preview_value(sort: &str, v: &[f64]) -> String {
     const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     match sort {
-        "release_date" | "last_played" | "date_added" => if v[0] <= 0.0 { "\u{2014}".into() } else { let (y, m, _, _) = pd_filter::pagywosg_filter::civil(v[0] as i64); format!("{} {y}", MON[(m.clamp(1, 12) - 1) as usize]) },
+        "release_date" | "last_played" | "date_added" => if v[0] <= 0.0 { "\u{2014}".into() } else { let (y, m, _, _) = pd_filter::pagywosg_filter::civil(pd_filter::dates::stored(v[0] as i64)); format!("{} {y}", MON[(m.clamp(1, 12) - 1) as usize]) },
         "playtime_forever" => home::fmt_hours(v[0]),
         "hltb_main" | "hltb_extras" | "hltb_completionist" => if v[0] > 0.0 { home::fmt_hours(v[0]) } else { "\u{2014}".into() },
         "hltb_min" | "hltb_max" => { let real: Vec<f64> = v.iter().copied().filter(|x| *x > 0.0).collect(); if real.is_empty() { "\u{2014}".into() } else { home::fmt_hours(if sort == "hltb_max" { real.iter().cloned().fold(f64::MIN, f64::max) } else { real.iter().cloned().fold(f64::MAX, f64::min) }) } }

@@ -166,12 +166,12 @@ fn civil(days: i64) -> (i64, i64, i64) {
     let mp = (5 * doy + 2) / 153; let d = doy - (153 * mp + 2) / 5 + 1; let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
-/// `ts_to_date`: a unix time as `YYYY-MM-DD` (UTC); a stored `YYYY-MM-DD...` string as it is; nothing for 0 or NULL.
+/// `ts_to_date`: a stored unix time as `YYYY-MM-DD`, the day the user sees (`crate::dates`); a stored `YYYY-MM-DD...` string as it is; nothing for 0 or NULL.
 pub fn ts_to_date(v: &Sql) -> String {
     match v {
         Sql::Integer(0) | Sql::Null => String::new(),
-        Sql::Integer(t) => { let (y, m, d) = civil(t.div_euclid(86400)); format!("{y:04}-{m:02}-{d:02}") }
-        Sql::Real(t) if *t != 0.0 => { let (y, m, d) = civil((*t as i64).div_euclid(86400)); format!("{y:04}-{m:02}-{d:02}") }
+        Sql::Integer(t) => { let (y, m, d) = civil(crate::dates::stored(*t).div_euclid(86400)); format!("{y:04}-{m:02}-{d:02}") }
+        Sql::Real(t) if *t != 0.0 => { let (y, m, d) = civil(crate::dates::stored(*t as i64).div_euclid(86400)); format!("{y:04}-{m:02}-{d:02}") }
         Sql::Text(s) if s.len() >= 10 && s.as_bytes()[4] == b'-' => s[..10].to_string(),
         Sql::Text(s) => s.parse::<i64>().map(|t| ts_to_date(&Sql::Integer(t))).unwrap_or_default(),
         _ => String::new(),
@@ -218,7 +218,7 @@ mod tests {
         let c = Connection::open(root.join(name)).unwrap();
         c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE games (appid INTEGER PRIMARY KEY, name TEXT, completion_status TEXT, tags TEXT, groups TEXT, playtime_forever INTEGER, last_played INTEGER, date_added INTEGER, installed INTEGER,
             review_score TEXT, review_percentage INTEGER, developers TEXT, publishers TEXT, release_date INTEGER, unlocked_achievements INTEGER, total_achievements INTEGER);
-            INSERT INTO games VALUES (1, 'Zed, the \"Game\"', 'Beaten', 'A,B', 'g', 150, 1700000000, 0, 1, 'Very Positive', 91, 'Dev', 'Pub', 1577923200, 5, 10),
+            INSERT INTO games VALUES (1, 'Zed, the \"Game\"', 'Beaten', 'A,B', 'g', 150, 1699963200, 0, 1, 'Very Positive', 91, 'Dev', 'Pub', 1577923200, 5, 10),
                                      (2, 'alpha', NULL, NULL, NULL, 0, NULL, 1600000000, 0, NULL, NULL, NULL, NULL, NULL, 0, 0);").unwrap();
     }
     #[test] fn csv_matches_what_the_python_export_writes() {
@@ -228,15 +228,15 @@ mod tests {
         assert!(t.starts_with('\u{feff}'));
         let lines: Vec<&str> = t[3..].split("\r\n").collect();
         assert_eq!(lines[0], CSV_HEADERS.join(","));
-        // sorted by name without case, text quoted and doubled, hours rounded to one place, dates in UTC, empty cells for nothing
+        // sorted by name without case, text quoted and doubled, hours rounded to one place, dates as days, empty cells for nothing
         assert_eq!(lines[1], "alpha,2,,,,0,,2020-09-13,No,,,,,,0,0,");
         assert_eq!(lines[2], "\"Zed, the \"\"Game\"\"\",1,Beaten,\"A,B\",g,2.5,2023-11-14,1970-01-01,Yes,Very Positive,91,Dev,Pub,2020-01-02,5,10,50.0%".replace("1970-01-01", ""));
         let some = csv_text(&c, Some(("SELECT * FROM games WHERE appid = ?", &[Sql::Integer(2)]))).unwrap();
         assert_eq!(some[3..].split("\r\n").filter(|l| !l.is_empty()).count(), 2);
     }
     #[test] fn dates_follow_python_ts_to_date() {
-        assert_eq!(ts_to_date(&Sql::Integer(0)), ""); assert_eq!(ts_to_date(&Sql::Null), ""); assert_eq!(ts_to_date(&Sql::Integer(86399)), "1970-01-01"); assert_eq!(ts_to_date(&Sql::Integer(951782400)), "2000-02-29");
-        assert_eq!(ts_to_date(&Sql::Text("2024-05-06 hello".into())), "2024-05-06"); assert_eq!(ts_to_date(&Sql::Text("1700000000".into())), "2023-11-14");
+        assert_eq!(ts_to_date(&Sql::Integer(0)), ""); assert_eq!(ts_to_date(&Sql::Null), ""); assert_eq!(ts_to_date(&Sql::Integer(43200)), "1970-01-01"); assert_eq!(ts_to_date(&Sql::Integer(951782400)), "2000-02-29");
+        assert_eq!(ts_to_date(&Sql::Text("2024-05-06 hello".into())), "2024-05-06"); assert_eq!(ts_to_date(&Sql::Text("1699963200".into())), "2023-11-14");
     }
     #[test] fn a_backup_round_trips_through_restore_and_keeps_the_library_consistent() {
         let a = tmp("a"); library(&a, "games_1.db");

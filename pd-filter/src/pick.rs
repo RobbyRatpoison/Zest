@@ -49,10 +49,10 @@ fn civil_from_days(z: i64) -> i64 {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     y + if m <= 2 { 1 } else { 0 }
 }
-/// The UTC year of a timestamp, None where Python's `datetime.fromtimestamp` would raise.
+/// The year of a stored date as the user sees it (`dates::stored`), None where Python's `datetime.fromtimestamp` would raise.
 pub fn year_of(ts: f64) -> Option<i64> {
     if !ts.is_finite() || ts < -62135596800.0 || ts > 253402300799.0 { return None; }
-    Some(civil_from_days((ts / 86400.0).floor() as i64))
+    Some(civil_from_days(crate::dates::stored(ts.floor() as i64).div_euclid(86400)))
 }
 
 // ---------------------------------------------------------------- the data query

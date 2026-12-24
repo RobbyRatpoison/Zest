@@ -16,6 +16,7 @@ pub mod shelf;
 pub mod home;
 pub mod pick;
 pub mod dupes;
+pub mod dates;
 pub mod descriptions;
 pub mod steamlocal;
 pub mod steamweb;
@@ -262,6 +263,14 @@ fn cover_quality_sql(op: &str, val: &Value, ctx: &Ctx) -> String {
 
 // ---------------------------------------------------------------- the compiler
 
+/// A date column against a day, by the day the user sees (`dates`). A date that cannot be read is no rule.
+fn date_sql(col: &str, op: &str, val: &Value, params: &mut Vec<Value>) -> String {
+    let Some(ts) = date_to_ts(val) else { return "1=1".into() };
+    params.push(Value::String(backup::ts_to_date(&rusqlite::types::Value::Integer(ts))));
+    let day = dates::sql(col, "%Y-%m-%d");
+    if op == "!=" { format!("({day} IS NULL OR {day} != ?)") } else { format!("{day} {op} ?") }
+}
+
 /// A game without a recorded playtime counts as 0 minutes: "less than 60" lists it too.
 fn unplayed_counts(col: &str, op: &str, val: &Value) -> bool {
     let Ok(n) = py_str(val).trim().parse::<f64>() else { return false };
@@ -282,7 +291,9 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
 
     if let Some(vc) = cond.get("value_col").filter(|v| truthy(v)) {
         let Some(vc) = vc.as_str().filter(|s| SAFE_COLUMNS.contains(s)) else { return one() };
-        return if ["=", "!=", "<", ">", "<=", ">="].contains(&op) { format!("{col} {op} {vc}") } else { one() };
+        if !["=", "!=", "<", ">", "<=", ">="].contains(&op) { return one(); }
+        if DATE_COLUMNS.contains(&col) && DATE_COLUMNS.contains(&vc) { return format!("{} {op} {}", dates::sql(col, "%Y-%m-%d"), dates::sql(vc, "%Y-%m-%d")); }
+        return format!("{col} {op} {vc}");
     }
 
     if let Value::Array(list) = val {
@@ -310,21 +321,13 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
     let sval = || py_str(val);
     match op {
         "=" => {
-            if is_date {
-                let Some(ts) = date_to_ts(val) else { return one() };
-                params.extend([Value::from(ts), Value::from(ts + 86400)]);
-                return format!("({col} >= ? AND {col} < ?)");
-            }
+            if is_date { return date_sql(col, op, val, params); }
             params.push(val.clone());
             if unplayed_counts(col, op, val) { return format!("({col} IS NULL OR {col} = ?)"); }
             format!("{col} = ? COLLATE NOCASE")
         }
         "!=" => {
-            if is_date {
-                let Some(ts) = date_to_ts(val) else { return one() };
-                params.extend([Value::from(ts), Value::from(ts + 86400)]);
-                return format!("({col} < ? OR {col} >= ?)");
-            }
+            if is_date { return date_sql(col, op, val, params); }
             params.push(val.clone());
             format!("({col} IS NULL OR {col} != ? COLLATE NOCASE)")
         }
@@ -333,31 +336,22 @@ pub fn build_condition_sql(cond: &Value, params: &mut Vec<Value>, ctx: &Ctx) -> 
             if is_date {
                 let s = sval();
                 params.push(Value::String(if s.contains('%') { s } else { format!("{s}%") }));
-                return format!("({col} IS NOT NULL AND {col} != 0 AND strftime('%Y-%m-%d', {col}, 'unixepoch') {not}LIKE ?)");
+                return format!("{} {not}LIKE ?", dates::sql(col, "%Y-%m-%d"));
             }
             params.push(Value::String(format!("%{}%", sval())));
             if op == "NOT LIKE" { format!("({col} IS NULL OR {col} NOT LIKE ?)") } else { format!("{col} LIKE ?") }
         }
         "STARTS_WITH" => { params.push(Value::String(format!("{}%", sval()))); format!("{col} LIKE ?") }
         ">" | "<" | ">=" | "<=" => {
-            if is_date {
-                let Some(ts) = date_to_ts(val) else { return one() };
-                return match op {
-                    ">" => { params.push(Value::from(ts + 86400)); format!("{col} >= ?") }
-                    // 0 is "never", not a day in 1970
-                    "<=" => { params.push(Value::from(ts + 86400)); format!("({col} < ? AND {col} != 0)") }
-                    "<" => { params.push(Value::from(ts)); format!("({col} < ? AND {col} != 0)") }
-                    _ => { params.push(Value::from(ts)); format!("{col} {op} ?") }
-                };
-            }
+            if is_date { return date_sql(col, op, val, params); }
             params.push(val.clone());
             if unplayed_counts(col, op, val) { return format!("({col} IS NULL OR {col} {op} ?)"); }
             format!("{col} {op} ?")
         }
-        "STRFTIME_MONTH" => { params.push(Value::String(zfill2(&sval()))); format!("({col} IS NOT NULL AND {col} != 0 AND strftime('%m', {col}, 'unixepoch') = ?)") }
-        "STRFTIME_DAY" => { params.push(Value::String(zfill2(&sval()))); format!("({col} IS NOT NULL AND {col} != 0 AND strftime('%d', {col}, 'unixepoch') = ?)") }
-        "STRFTIME_YEAR" => { params.push(val.clone()); format!("({col} IS NOT NULL AND {col} != 0 AND strftime('%Y', {col}, 'unixepoch') = ?)") }
-        "STRFTIME_WEEKDAY" => { params.push(Value::String(sval())); format!("({col} IS NOT NULL AND {col} != 0 AND strftime('%w', datetime({col}, 'unixepoch')) = ?)") }
+        "STRFTIME_MONTH" => { params.push(Value::String(zfill2(&sval()))); format!("{} = ?", dates::sql(col, "%m")) }
+        "STRFTIME_DAY" => { params.push(Value::String(zfill2(&sval()))); format!("{} = ?", dates::sql(col, "%d")) }
+        "STRFTIME_YEAR" => { params.push(val.clone()); format!("{} = ?", dates::sql(col, "%Y")) }
+        "STRFTIME_WEEKDAY" => { params.push(Value::String(sval())); format!("{} = ?", dates::sql(col, "%w")) }
         "IS NULL" => if is_date { format!("({col} IS NULL OR {col} = 0)") } else { format!("({col} IS NULL OR {col} = '')") },
         "IS NOT NULL" => if is_date { format!("({col} IS NOT NULL AND {col} != 0)") } else { format!("({col} IS NOT NULL AND {col} != '')") },
         _ => { params.push(val.clone()); format!("{col} = ?") }

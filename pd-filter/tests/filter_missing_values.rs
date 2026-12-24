@@ -40,3 +40,36 @@ fn never_played_games_count_as_zero_minutes_and_have_no_last_played_day() {
     assert_eq!(cond("last_played", "<", json!("2021-01-01")), vec![1]);
     assert_eq!(cond("last_played", ">", json!("2021-01-01")), Vec::<i64>::new());
 }
+
+#[test]
+fn date_filters_go_by_the_day_that_is_shown() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE games (appid INTEGER, date_added INTEGER, last_played INTEGER)").unwrap();
+    // a moment every hour over three days (so some fall on another day than in UTC, wherever this runs), and plain days
+    let times: Vec<i64> = (0..72).map(|h| 1798700000 + h * 3600).chain([1798675200, 1798761600, 1798848000]).collect();
+    for (i, t) in times.iter().enumerate() { c.execute("INSERT INTO games VALUES (?1, ?2, ?2)", rusqlite::params![i as i64, t]).unwrap(); }
+    let shown: Vec<String> = times.iter().map(|t| pd_filter::backup::ts_to_date(&rusqlite::types::Value::Integer(*t))).collect();
+    assert_eq!(&shown[72..], ["2026-12-31", "2027-01-01", "2027-01-02"], "plain days are the same in every time zone");
+    let run = |op: &str, val: &str| -> Vec<usize> {
+        let mut p = Vec::new();
+        let sql = build_tree_sql(&json!({"type": "condition", "column": "last_played", "operator": op, "value": val}), &mut p, &Ctx::default());
+        let p: Vec<String> = p.iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        let mut st = c.prepare(&format!("SELECT appid FROM games WHERE {sql} ORDER BY appid")).unwrap();
+        let r = st.query_map(rusqlite::params_from_iter(p), |r| r.get::<_, i64>(0)).unwrap().map(|x| x.unwrap() as usize).collect();
+        r
+    };
+    let want = |f: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..shown.len()).filter(|i| f(&shown[*i])).collect() };
+    let d = "2027-01-01";
+    assert_eq!(run("=", d), want(&|s| s == d));
+    assert_eq!(run("!=", d), want(&|s| s != d));
+    assert_eq!(run("<", d), want(&|s| s < d));
+    assert_eq!(run(">", d), want(&|s| s > d));
+    assert_eq!(run("<=", d), want(&|s| s <= d));
+    assert_eq!(run(">=", d), want(&|s| s >= d));
+    assert_eq!(run("LIKE", "%-01-%"), want(&|s| &s[5..7] == "01"));
+    assert_eq!(run("STRFTIME_YEAR", "2027"), want(&|s| s.starts_with("2027")));
+    assert_eq!(run("STRFTIME_MONTH", "1"), want(&|s| &s[5..7] == "01"));
+    assert_eq!(run("STRFTIME_DAY", "1"), want(&|s| &s[8..] == "01"));
+    assert_eq!(run("STRFTIME_WEEKDAY", "5"), want(&|s| s == d));   // a Friday
+    for (t, s) in times.iter().zip(&shown) { assert_eq!(pd_filter::pick::year_of(*t as f64).unwrap().to_string(), s[..4]); }
+}

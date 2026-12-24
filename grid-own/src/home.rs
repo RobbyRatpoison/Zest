@@ -1688,8 +1688,8 @@ fn group_by_label(g: &str) -> &str {
         "review_percentage" => "Review Score", "weighted_percentage" => "Weighted Score", "platform" => "Library", o => o }
 }
 
-fn year_of_ts(ts: i64) -> i64 {   // civil year of a unix timestamp (UTC)
-    let z = ts.div_euclid(86400) + 719468;
+fn year_of_ts(ts: i64) -> i64 {   // the year of a stored date, as the user sees it
+    let z = pd_filter::dates::stored(ts).div_euclid(86400) + 719468;
     let era = z.div_euclid(146097);
     let doe = z.rem_euclid(146097);
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -1859,27 +1859,14 @@ pub struct EditFields {
 #[derive(Clone, Default, Debug)]
 pub struct EditInfo { pub fields: EditFields, pub platform: String, pub install_path: Option<String>, pub protondb: String, pub hltb: String, pub hltb_id: Option<i64>, pub hltb_name: String, pub art_sources: [String; 4] }
 
-fn ts_to_date(ts: i64) -> String {
-    let z = ts.div_euclid(86400) + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
 fn split_list(s: Option<String>) -> Vec<String> { s.unwrap_or_default().split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect() }
 
 impl HomeData {
     /// `ts_to_date`: a stored timestamp (or an already-formatted date from a plugin) as YYYY-MM-DD.
     fn date_text(v: rusqlite::types::ValueRef) -> String {
         use rusqlite::types::ValueRef as V;
-        match v { V::Integer(i) if i != 0 => ts_to_date(i), V::Real(f) if f != 0.0 => ts_to_date(f as i64),
-            V::Text(t) if t.len() >= 10 && t[4] == b'-' => String::from_utf8_lossy(&t[..10]).into_owned(), _ => String::new() }
+        pd_filter::backup::ts_to_date(&match v { V::Integer(i) => rusqlite::types::Value::Integer(i), V::Real(f) => rusqlite::types::Value::Real(f),
+            V::Text(t) if t.len() >= 10 && t[4] == b'-' => rusqlite::types::Value::Text(String::from_utf8_lossy(&t[..10]).into_owned()), _ => rusqlite::types::Value::Null })
     }
 
     /// The PAGYWOSG filter the Library is showing (directly, or through a pointer to a saved filter), if it is one.
@@ -1937,11 +1924,10 @@ impl HomeData {
         appids.iter().copied().filter(|a| c.query_row("SELECT 1 FROM games WHERE appid = ?", [a], |_| Ok(())).is_ok()).collect()
     }
 
-    /// Last Played is the day where the user is; a whole-day value is a date someone typed (kept as UTC midnight) and is shown as typed.
     pub fn load_edit(&self, appid: i64) -> Option<EditInfo> {
         use rusqlite::types::ValueRef as V;
         let txt = |v: V| -> String { match v { V::Text(t) => String::from_utf8_lossy(t).into_owned(), V::Integer(i) => i.to_string(), V::Real(f) => format!("{}", f), _ => String::new() } };
-        self.conn.query_row("SELECT name, developers, publishers, release_date, review_score, short_description, completion_status, CASE WHEN typeof(last_played) = 'integer' AND last_played % 86400 != 0 THEN date(last_played, 'unixepoch', 'localtime') ELSE last_played END, date_added, is_free, installed, \
+        self.conn.query_row("SELECT name, developers, publishers, release_date, review_score, short_description, completion_status, last_played, date_added, is_free, installed, \
             review_percentage, weighted_percentage, metacritic_score, total_reviews, positive_reviews, playtime_forever, unlocked_achievements, total_achievements, \
             tags, genres, categories, `groups`, platform, install_path, protondb_tier, hltb_main, hltb_extras, hltb_completionist, vertical_art_source, horizontal_art_source, icon_source, platform_executable, launch_args, hltb_id, hltb_matched_name, hero_art_source FROM games WHERE appid = ?", [appid], |r| {
             let g = |i: usize| -> rusqlite::Result<String> { Ok(txt(r.get_ref(i)?)) };

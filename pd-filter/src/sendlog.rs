@@ -31,7 +31,7 @@ fn civil(days: i64) -> (i64, i64, i64) {
     let mp = (5 * doy + 2) / 153; let d = doy - (153 * mp + 2) / 5 + 1; let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
-/// "2026-11-07 18:04:09" (UTC) for a Unix time.
+/// "2026-11-07 18:04:09" for a time already moved to the user's time zone (`dates::local`).
 pub fn stamp(secs: i64) -> String { let (y, m, d) = civil(secs.div_euclid(86400)); let t = secs.rem_euclid(86400); format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60) }
 
 /// Makes the app's log lines (`net::log`) go to `<data folder>/zest.log` as well as stderr: one timestamped, credential-scrubbed line each. The file is kept to about 4 MB:
@@ -48,8 +48,7 @@ pub fn install_file_logger(root: &std::path::Path) {
         }
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            let _ = writeln!(f, "{} {}", stamp(now), line);
+            let _ = writeln!(f, "{} {}", stamp(crate::dates::now()), line);
         }
     });
 }

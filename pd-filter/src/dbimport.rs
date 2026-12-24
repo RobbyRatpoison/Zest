@@ -78,7 +78,7 @@ pub fn normalize_date(value: &str) -> String {
     if v.is_empty() { return value.to_string(); }
     let b = v.as_bytes();
     if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && v.chars().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) { return v.to_string(); }
-    if (9..=11).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_digit()) { if let Ok(ts) = v.parse::<i64>() { let (y, m, d) = civil_from_days(ts.div_euclid(86400)); return format!("{y:04}-{m:02}-{d:02}"); } }
+    if (9..=11).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_digit()) { if let Ok(ts) = v.parse::<i64>() { let (y, m, d) = civil_from_days(crate::dates::stored(ts).div_euclid(86400)); return format!("{y:04}-{m:02}-{d:02}"); } }
     for f in ["%d %b %Y", "%b %d, %Y", "%B %d, %Y", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y", "%Y%m%d"] {
         if let Some((y, m, d)) = parse(f, v) { return format!("{y:04}-{m:02}-{d:02}"); }
     }
