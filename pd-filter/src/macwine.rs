@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// The build offered: Wine Stable for Intel Macs (Apple Silicon runs it through Rosetta).
 pub const WINE_VERSION: &str = "11.0_1";
-pub const WINE_URL: &str = "https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-osx64.tar.xz";
+pub const WINE_URL: &str = "https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-macos-x64.tar.xz";
 pub const WINE_MB: u64 = 185;
 
 /// The folder Zest keeps its own Wine in.
@@ -82,5 +82,5 @@ mod tests {
         assert_eq!(installed_in(&[d.join("nowhere"), d.clone()]).unwrap(), bin.join("wine64"));
         let _ = std::fs::remove_dir_all(&d);
     }
-    #[test] fn the_download_is_one_pinned_build() { assert!(WINE_URL.contains(WINE_VERSION) && WINE_URL.ends_with("osx64.tar.xz") && install_dir().ends_with("wine")); }
+    #[test] fn the_download_is_one_pinned_build() { assert!(WINE_URL.contains(WINE_VERSION) && WINE_URL.ends_with("macos-x64.tar.xz") && install_dir().ends_with("wine")); }
 }

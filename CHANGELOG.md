@@ -14,6 +14,7 @@ Read every version's changes in Zest.
 - Fixed stores set to sync when Zest starts waiting until you moved the mouse.
 - Battle.net account: fixed showing as signed out after half an hour.
 - PlayStation: the sign-in steps now say how to get the full 60 days.
+- Mac: fixed Zest not being able to download Wine.
 
 ### Gamepad
 - Fixed What's New not scrolling with a controller.
