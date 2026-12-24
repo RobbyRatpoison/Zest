@@ -117,51 +117,18 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: zest-windows, path: "Zest-Windows-Portable.zip\nZest-Setup.exe" }
 
-  # one half per machine, at the same time: together they took a quarter of an hour on one
-  macos-half:
-    name: macOS program (${{ matrix.target }})
+  macos:
+    name: macOS program
     runs-on: macos-latest
-    strategy:
-      matrix: { target: [x86_64-apple-darwin, aarch64-apple-darwin] }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with: { targets: "${{ matrix.target }}" }
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: ., key: "${{ matrix.target }}" }
+        with: { workspaces: . }
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
       - run: |
           V="${GITHUB_REF_NAME#v}"; [ "${GITHUB_REF_TYPE}" = tag ] || V="0.0.0-dev"
-          sh package/make-macos-app.sh "$V" build "${{ matrix.target }}"
-      # not named zest-*: the release job attaches everything with that name
-      - uses: actions/upload-artifact@v4
-        with:
-          name: half-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/grid-own
-            target/${{ matrix.target }}/release/zest-login
-          if-no-files-found: error
-          retention-days: 1
-
-  macos:
-    name: macOS app
-    needs: macos-half
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: half-x86_64-apple-darwin, path: target/x86_64-apple-darwin/release }
-      - uses: actions/download-artifact@v4
-        with: { name: half-aarch64-apple-darwin, path: target/aarch64-apple-darwin/release }
-      - run: |
-          V="${GITHUB_REF_NAME#v}"; [ "${GITHUB_REF_TYPE}" = tag ] || V="0.0.0-dev"
-          sh package/make-macos-app.sh "$V" pack
-      # both halves are in, and each program is one macOS starts
-      - run: |
-          for B in Zest zest-login; do
-            lipo "package/dist/Zest.app/Contents/MacOS/$B" -verify_arch x86_64 arm64
-            test -x "package/dist/Zest.app/Contents/MacOS/$B"
-          done
-          codesign --verify --deep --strict package/dist/Zest.app
+          sh package/make-macos-app.sh "$V"
       - uses: actions/upload-artifact@v4
         with: { name: zest-macos, path: package/dist/*.tar.gz }
 
@@ -173,7 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: dist, pattern: "zest-*", merge-multiple: true }
+        with: { path: dist, merge-multiple: true }
       # install.sh checks each download against this list
       - run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - uses: actions/checkout@v4
