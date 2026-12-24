@@ -172,6 +172,20 @@ pub fn prefix_processes_in(proc_root: &Path, prefix: &Path) -> Vec<(u32, String)
 pub fn prefix_processes(prefix: &Path) -> Vec<(u32, String)> { prefix_processes_in(Path::new("/proc"), prefix) }
 pub fn prefix_has_running_process(prefix: &Path) -> bool { !prefix_processes(prefix).is_empty() }
 
+/// Whether a prefix is in use, also on a Mac, which has no `/proc`: there `ps` lists the environment of the person's own processes.
+pub fn prefix_in_use(prefix: &Path) -> bool {
+    if !cfg!(target_os = "macos") { return prefix_has_running_process(prefix); }
+    std::process::Command::new("ps").args(["-axEww", "-o", "command="]).output().is_ok_and(|o| ps_names_prefix(&String::from_utf8_lossy(&o.stdout), prefix))
+}
+/// A line of `ps -E` with this `WINEPREFIX`. The value has no end mark and may hold spaces, so it must be followed by the next variable or the end of the line.
+fn ps_names_prefix(ps: &str, prefix: &Path) -> bool {
+    let want = format!("WINEPREFIX={}", prefix.to_string_lossy().trim_end_matches('/'));
+    ps.lines().any(|l| l.match_indices(&want).any(|(i, _)| {
+        let rest = l[i + want.len()..].trim_start_matches('/');
+        rest.trim().is_empty() || rest.strip_prefix(' ').is_some_and(|r| r.split(' ').next().is_some_and(|w| w.contains('=')))
+    }))
+}
+
 /// One lock per prefix path: the check-then-launch (or kill-then-relaunch) steps must not race, or three quick clicks start three containers on one prefix.
 pub fn prefix_lock(prefix: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     use std::sync::{Arc, Mutex, OnceLock};
@@ -294,6 +308,12 @@ pub fn protocol_action(url: &str, prefix: &Path, restart_if_running: bool, extra
 
 #[cfg(test)]
 mod tests {
+    #[test] fn a_prefix_in_use_is_read_from_ps() {
+        let p = Path::new("/Users/me/EA Games/.prefixes/-5");
+        let is = |l: &str| ps_names_prefix(&format!("login HOME=/Users/me\n{l}\n"), p);
+        assert!(is("Peggle.exe WINEPREFIX=/Users/me/EA Games/.prefixes/-5 WINEDEBUG=-all") && is("x WINEPREFIX=/Users/me/EA Games/.prefixes/-5"));
+        assert!(!is("x WINEPREFIX=/Users/me/EA Games/.prefixes/-51 A=b") && !is("x WINEPREFIX=/Users/me/EA Games/.prefixes/-5 b/other A=b") && !is("ps -axEww"));
+    }
     use super::*;
     fn tmp(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("zest_wine_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
     fn proton(home: &Path, rel: &str, manifest: bool) -> Proton { let d = home.join(rel); std::fs::create_dir_all(&d).unwrap(); std::fs::write(d.join("proton"), "#!/bin/sh\n").unwrap(); if manifest { std::fs::write(d.join("toolmanifest.vdf"), "x").unwrap(); } Proton { name: d.file_name().unwrap().to_string_lossy().to_string(), path: d.join("proton") } }

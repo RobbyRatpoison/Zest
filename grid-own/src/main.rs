@@ -6565,6 +6565,7 @@ fn main() {
             match r { Ok(()) => { println!("{}", if setup { "installer started" } else { "swapped" }); return; } Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
         }
     }
+    if std::env::args().nth(1).as_deref() == Some(pd_filter::sources::ea_play::CPU_ARG) { println!("{}", pd_filter::sources::ea_play::cpu_text().unwrap_or_default()); return; }
     // `zest --ea-play`: starts an EA game Zest downloaded and answers it until it ends (pd_filter::sources::ea_play); what to start is in the environment
     if std::env::args().nth(1).as_deref() == Some("--ea-play") {
         // Zest may close while the game runs, and then nobody reads this: a line that cannot be written is dropped

@@ -2,7 +2,7 @@
 //! the account's owned PC base games from EA's Juno GraphQL service, named with their store slug, content id (a game granted under two offer ids is imported once) and art,
 //! with the date each was granted from the identity gateway. The website's token lasts about four hours and cannot be renewed, so it is traded once for the EA App's own kind of
 //! sign-in (`renewable`): three days, renewed quietly with a token that lasts 60 days and is replaced at every renewal. When EA refuses the trade, the four-hour token is used as before.
-//! Install, launch and uninstall open the EA App, unless Zest downloads EA games itself (Linux, opt-in: `ea_install.rs`, `ea_play.rs`); install detection reads the Wine prefix's registry and
+//! Install, launch and uninstall open the EA App, unless Zest downloads EA games itself (Linux and macOS, opt-in: `ea_install.rs`, `ea_play.rs`); install detection reads the Wine prefix's registry and
 //! `installerdata.xml` files (`ea_manifest.rs`). The install watcher is not built: the scan runs at start and after a sync.
 use super::{Action, AuthBegin, AuthStatus, Caps, DlcOffer, GameRef, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
 use super::ea_install as ei;
@@ -189,6 +189,9 @@ pub fn app_running(procs: &[(u32, String)]) -> bool {
     procs.iter().any(|(_, prog)| { let l = prog.to_lowercase(); l.contains("eadesktop.exe") || l.contains("ealocalhostsvc") || l.contains("eabackgroundservice") })
 }
 
+/// An id that can name a file, a registry key and a part of an address (`1002980`, `71715_pc`).
+fn content_ok(id: &str) -> bool { !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }
+
 pub struct EaSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, /// When a renewal last failed: not asked again for a while (every cover download wants a token).
     renewal_failed: Mutex<i64> }
 
@@ -299,8 +302,10 @@ impl EaSource {
         }
         short.to_string()
     }
-    /// Does Zest download EA games itself? Only when chosen, and only on Linux (on Windows the EA App runs as it should).
-    fn native_on(&self) -> bool { cfg!(target_os = "linux") && crate::installdir::plugin_flag(&self.config_dir, "ea_app", "native_install").unwrap_or(false) }
+    /// Where Zest can download EA games itself: not on Windows, where the EA App runs as it should.
+    const NATIVE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+    /// Does it? Only when chosen.
+    fn native_on(&self) -> bool { Self::NATIVE && crate::installdir::plugin_flag(&self.config_dir, "ea_app", "native_install").unwrap_or(false) }
     fn native_dir(&self) -> PathBuf { crate::installdir::games_dir(&self.config_dir, "ea_app", crate::installdir::default_dir("EA Games", "EA Games")) }
     fn native_prefix(&self, appid: i64) -> PathBuf { self.native_dir().join(".prefixes").join(appid.to_string()) }
     /// The folder of a game Zest downloaded, by what Zest left in it.
@@ -350,11 +355,11 @@ impl EaSource {
         (!failed.is_empty()).then(|| failed.join(". "))
     }
     fn native_install(&self, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
-        let token = self.token().ok_or("Connect your EA account (Plugins) to download EA games")?;
+        let token = self.token().ok_or("Connect your EA account (Game Sources) to download EA games")?;
         let name = g.name.clone();
         let dlc = super::take_dlc_choice(g.appid);
         if let (Some(keys), Some((dir, mut m))) = (&dlc, Self::native_game(g).and_then(|d| ei::read_marker(&d).map(|m| (d, m)))) {
-            if crate::wine::prefix_has_running_process(&self.native_prefix(g.appid)) { return Err(format!("{name} is running. Close it to add DLC.")); }
+            if crate::wine::prefix_in_use(&self.native_prefix(g.appid)) { return Err(format!("{name} is running. Close it to add DLC.")); }
             crate::installdir::check_writable(&dir)?;
             let before = m.dlc.len();
             let problem = self.add_dlc(&token, g, &dir, &mut m, keys, progress, cancel);
@@ -363,12 +368,14 @@ impl EaSource {
             let note = format!("Added {n} DLC to {name}{}", problem.map(|p| format!(", but {p}")).unwrap_or_default());
             return Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(m.exe), note: Some(note) });
         }
+        // a Mac without Wine gets the build Zest offers for launchers too, before anything big is downloaded
+        if cfg!(target_os = "macos") && crate::wine::resolve_system().is_err() { crate::macwine::install(&*self.http, cancel, &mut |_, detail| progress(&format!("{name}: {detail}"), 0, 0))?; }
         progress(&format!("{name}: asking EA for the download"), 0, 0);
         let id = g.platform_id.as_str();
         let d = self.juno(&token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { contentId displayName executePathOverride executeParameters } }", json!({"offerIds": [id]}))?;
         let offer = d["legacyOffers"].get(0).cloned().unwrap_or(Value::Null);
         let content = Some(text(&offer, "contentId")).filter(|c| !c.is_empty()).unwrap_or(&g.appname).to_string();
-        if content.is_empty() || !content.bytes().all(|b| b.is_ascii_alphanumeric()) { return Err(format!("EA does not say enough about {name} to install it here. Install it with the EA App instead.")); }
+        if !content_ok(&content) { return Err(format!("EA does not say enough about {name} to install it here. Install it with the EA App instead.")); }
         // Battlelog's games start from a website, which starts the EA App
         if text(&offer, "executePathOverride").contains("://") { return Err(format!("{name} starts through a website that needs the EA App. Install it with the EA App instead.")); }
         let build = self.build_of(&token, id)?.ok_or_else(|| format!("EA has no download of {name} for this account"))?;
@@ -402,9 +409,9 @@ impl EaSource {
     /// Starts a game Zest downloaded, through a process of Zest's own that answers the game while it runs (`ea_play.rs`).
     fn native_launch(&self, g: &GameRef, dir: &Path) -> Result<Launch, String> {
         let prefix = self.native_prefix(g.appid);
-        if crate::wine::prefix_has_running_process(&prefix) { return Err(format!("{} is already running.", g.name)); }
+        if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
         crate::wine::resolve_system()?;
-        let token = self.token().ok_or("Connect your EA account (Plugins) to play EA games Zest downloaded")?;
+        let token = self.token().ok_or("Connect your EA account (Game Sources) to play EA games Zest downloaded")?;
         let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: self.get("pid").unwrap_or_default(), name: self.get("display_name").unwrap_or_default() };
         let me = std::env::current_exe().map_err(|e| format!("Zest could not find its own program: {e}"))?;
         let env = vec![(super::ea_play::ORDER_VAR.to_string(), Some(order.to_text()))];
@@ -419,7 +426,7 @@ impl EaSource {
             let exe = native_launcher().ok_or("EA App is not installed")?;
             return Ok(Action::Many(vec![Action::Message(say), Action::Spawn { program: exe.to_string_lossy().to_string(), args: vec![], dir: None, env: vec![] }]));
         }
-        if cfg!(target_os = "macos") { return Err("The EA App has no macOS version".into()); }
+        if cfg!(target_os = "macos") { return Err(if self.native_on() { format!("\"{name}\" was not installed by Zest") } else { "There is no EA App for Mac. Turn on \"Download games with Zest\" for the EA App in Game Sources to play EA games here.".into() }); }
         let prefix = self.prefix().ok_or("EA App not configured. Set up its Wine prefix in Game Sources.")?;
         let exe = wine_launcher(&prefix).ok_or("EA App not installed in the Wine prefix")?;
         if app_running(&crate::wine::prefix_processes(&prefix)) { return Ok(Action::Message(format!("EA App is already open: {} \"{name}\" there.", verb.to_lowercase()))); }
@@ -448,12 +455,12 @@ impl LibrarySource for EaSource {
     fn id(&self) -> &str { "ea_app" }
     fn label(&self) -> &str { "EA App" }
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, art: true, store_page: true, purchase_dates: true, launch: true, uninstall: true, installed_scan: true, install: self.native_on(), ..Default::default() } }
-    fn native_install_choice(&self) -> Option<bool> { cfg!(target_os = "linux").then(|| self.native_on()) }
+    fn native_install_choice(&self) -> Option<bool> { Self::NATIVE.then(|| self.native_on()) }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ea_app", "native_install", on) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
     fn has_dlc(&self, g: &GameRef) -> bool { self.native_on() && (!g.installed || Self::native_game(g).is_some()) }
     fn dlc_offers(&self, g: &GameRef) -> Result<Vec<DlcOffer>, String> {
-        let token = self.token().ok_or("Connect your EA account (Plugins) to download EA games")?;
+        let token = self.token().ok_or("Connect your EA account (Game Sources) to download EA games")?;
         let have = Self::native_game(g).and_then(|d| ei::read_marker(&d)).map(|m| m.dlc).unwrap_or_default();
         let owned = self.owned_dlc(&token, &g.platform_id)?;
         // the sizes are asked one by one, several at a time; what EA then has no download for is left out
@@ -612,17 +619,18 @@ mod tests {
     use crate::net::{NetError, Response};
     fn tmpdir(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("zest_ea_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); std::fs::write(d.join("config.json"), "{\"other\": 1}").unwrap(); d }
     fn cx(d: &PathBuf) -> SourceCtx { let h: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new()); SourceCtx { http: h.clone(), steam: Arc::new(crate::steamclient::Steam::new(h, None, 10.0)), root: d.clone(), db: d.join("games.db"), today: "2026-11-04".into(), appinfo: Arc::new(|_| Default::default()), account_id: None } }
+    #[test] fn a_content_id_may_hold_an_underscore_but_no_path() { assert!(content_ok("1002980") && content_ok("71715_pc") && !["", "../x", "a\\b", "a b", "a%b", "a.b"].iter().any(|i| content_ok(i))); }
     #[test] fn zest_downloads_ea_games_only_when_chosen_and_starts_only_its_own() {
         let d = std::env::temp_dir().join(format!("zest_ea_native_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("Games/Mine")).unwrap(); std::fs::create_dir_all(d.join("Theirs")).unwrap();
         let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), d.join("games.db"));
         assert!(!s.caps().install && s.games_dir().is_none(), "off until chosen");
         s.set_native_install(true).unwrap(); crate::installdir::set_games_dir(&d, "ea_app", &d.join("Games").to_string_lossy()).unwrap();
-        assert_eq!((s.caps().install, s.native_install_choice()), if cfg!(target_os = "linux") { (true, Some(true)) } else { (false, None) });
+        assert_eq!((s.caps().install, s.native_install_choice()), if EaSource::NATIVE { (true, Some(true)) } else { (false, None) });
         let g = |p: &str| GameRef { appid: -5, name: "Mine".into(), installed: true, install_path: Some(d.join(p).to_string_lossy().into()), ..Default::default() };
         assert!(EaSource::native_game(&g("Games/Mine")).is_none(), "a folder without Zest's marker is the EA App's");
         ei::finish(&d.join("Games/Mine"), &ei::Marker { content: "1".into(), exe: "a.exe".into(), ..Default::default() }).unwrap();
         assert_eq!(EaSource::native_game(&g("Games/Mine")), Some(d.join("Games/Mine"))); assert!(EaSource::native_game(&g("Theirs")).is_none());
-        #[cfg(target_os = "linux")] assert!(matches!(s.uninstall(&g("Games/Mine")), Ok(Action::RemoveInstall { delete: true, .. })));
+        #[cfg(any(target_os = "linux", target_os = "macos"))] assert!(matches!(s.uninstall(&g("Games/Mine")), Ok(Action::RemoveInstall { delete: true, .. })));
         // still Zest's when the choice is taken back
         s.set_native_install(false).unwrap(); assert!(!s.caps().install && EaSource::native_game(&g("Games/Mine")).is_some());
         let _ = std::fs::remove_dir_all(&d);
@@ -667,6 +675,37 @@ mod tests {
         let mut g = c.query_row("SELECT appid, name, platform_id FROM games WHERE platform='ea_app' AND name LIKE ?1", [v("ZEST_EA_NAME")], |r| Ok(GameRef { appid: r.get(0)?, name: r.get(1)?, platform_id: r.get(2)?, ..Default::default() })).unwrap();
         g.installed = true; g.install_path = Some(games.join(v("ZEST_EA_FOLDER")).to_string_lossy().into());
         play(http, &s, &g);
+    }
+    /// A whole trial on another machine, without its keyring: installs a game and starts it with the real program. `ZEST_EA_TRIAL` = a folder that holds `trial.json` (`token`, `pid`, `name`,
+    /// `expires_at`, `appid`, `game`, `offer`, `content`) and gets the game; `ZEST_EA_PROGRAM` = the built Zest; `ZEST_EA_SECONDS` = how long the game may stay open. The token is only kept in memory.
+    #[test] #[ignore] fn real_ea_trial() {
+        let v = |k: &str| std::env::var(k).expect(k);
+        let dir = PathBuf::from(v("ZEST_EA_TRIAL"));
+        let t: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("trial.json")).unwrap()).unwrap();
+        crate::secrets::install(Arc::new(crate::secrets::MemVault::default()));
+        crate::net::set_logger(|m| println!("{m}"));
+        std::fs::write(dir.join("config.json"), json!({"ea_app": {"expires_at": t["expires_at"], "native_install": true, "games_dir": dir.join("EA Games")}}).to_string()).unwrap();
+        let http: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new());
+        let s = EaSource::new(http, dir.clone(), dir.join("games.db"));
+        for (k, f) in [("access_token", "token"), ("pid", "pid"), ("display_name", "name")] { s.set(k, text(&t, f)).unwrap(); }
+        assert!(s.expires_at() - now() > RENEW_BEFORE, "a pass that needs no renewal");
+        assert!(s.caps().install && s.native_dir() == dir.join("EA Games"));
+        let mut g = GameRef { appid: t["appid"].as_i64().unwrap(), name: text(&t, "game").into(), platform: "ea_app".into(), platform_id: text(&t, "offer").into(), appname: text(&t, "content").into(), ..Default::default() };
+        let mut last = String::new();
+        let i = s.install(&cx(&dir), &g, &mut |m, _, _| { let m = m.split(':').next().unwrap_or(m).to_string(); if last != m { println!("{m}"); last = m; } }, &Cancel::new()).unwrap();
+        println!("installed {} ({:?}), note {:?}", i.install_path, i.executable, i.note);
+        g.installed = true; g.install_path = Some(i.install_path);
+        let Action::Many(l) = s.launch(&g).unwrap().action else { panic!() };
+        let Some(Action::Spawn { args, env, .. }) = l.into_iter().last() else { panic!() };
+        let prefix = s.native_prefix(g.appid);
+        let mut c = std::process::Command::new(v("ZEST_EA_PROGRAM")); c.args(args); for (k, x) in &env { if let Some(x) = x { c.env(k, x); } }
+        let mut c = c.spawn().unwrap();
+        let (secs, start) = (v("ZEST_EA_SECONDS").parse::<u64>().unwrap(), std::time::Instant::now());
+        let mut ended = None;
+        while start.elapsed().as_secs() < secs && ended.is_none() { std::thread::sleep(Duration::from_millis(500)); ended = c.try_wait().unwrap(); }
+        println!("after {} s: ended {ended:?}, prefix in use {}, a second start says {:?}", start.elapsed().as_secs(), crate::wine::prefix_in_use(&prefix), s.launch(&g).err());
+        let _ = std::fs::write(dir.join("running"), "");
+        if ended.is_none() { let hold = std::time::Instant::now(); while hold.elapsed().as_secs() < 600 && !dir.join("stop").exists() && c.try_wait().unwrap().is_none() { std::thread::sleep(Duration::from_millis(500)); } let _ = crate::wine::end_session(&prefix); println!("the program then ended with {:?}", c.wait().unwrap()); }
     }
     fn play(http: Arc<dyn Http>, s: &EaSource, g: &GameRef) {
         let v = |k: &str| std::env::var(k).expect(k);

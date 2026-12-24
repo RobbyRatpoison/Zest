@@ -419,7 +419,7 @@ impl EpicSource {
         let s = |k: &str| marker.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let exe = ei::launch_exe_path(dir, &s("launch_exe")).ok_or_else(|| format!("{} is missing from the game folder; install the game again", s("launch_exe")))?;
         let code = self.exchange_code()?;   // first: it refreshes the sign-in, which also restores a lost account id
-        let (account, display) = self.account().ok_or("Connect your Epic Games account (Plugins) to play games Zest downloaded")?;
+        let (account, display) = self.account().ok_or("Connect your Epic Games account (Game Sources) to play games Zest downloaded")?;
         let ovt = if marker.get("ownership_token").and_then(|v| v.as_bool()) == Some(true) {
             let tok = self.ownership_token(&s("namespace"), &s("catalog_id"))?;
             let file = dir.join(".zest-epic.ovt");

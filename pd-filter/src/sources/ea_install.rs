@@ -1,4 +1,4 @@
-//! Downloads an EA game without the EA App and sets it up in a Wine prefix of its own (Linux; opt-in). EA hands out each build as one zip on its servers, read here with ranged
+//! Downloads an EA game without the EA App and sets it up in a Wine prefix of its own (Linux and macOS; opt-in). EA hands out each build as one zip on its servers, read here with ranged
 //! requests, several files at a time. Then EA's own setup step (`__Installer/Touchup.exe`) runs once: it puts the chosen language's files in place and writes the game's registry
 //! entries. What was installed and how to start it is kept in the game's folder (`MARKER`); `ea_play.rs` starts it. Worked out against real games in December 2026.
 use super::ea_manifest::{case_insensitive_join, manifest_text};
@@ -308,7 +308,7 @@ pub fn run_batch(prefix: &Path, lines: &[String], limit: Duration) -> Result<(),
     let _ = std::fs::remove_file(&bat);
     // the session can outlive its last program for a moment, and the next start in this prefix would be refused
     let t = Instant::now();
-    while crate::wine::prefix_has_running_process(prefix) {
+    while crate::wine::prefix_in_use(prefix) {
         if t.elapsed() > Duration::from_secs(20) { let _ = crate::wine::end_session(prefix); break; }
         std::thread::sleep(Duration::from_millis(100));
     }

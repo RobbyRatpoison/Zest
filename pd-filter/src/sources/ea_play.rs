@@ -97,6 +97,21 @@ pub fn machine_hash(p: &Pc, version: [u16; 3]) -> Option<String> {
 }
 fn latin1(s: &str) -> Vec<u8> { s.chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect() }
 
+/// `zest --ea-cpu`: what an Intel program sees of the processor, for the Apple Silicon half of Zest (below).
+pub const CPU_ARG: &str = "--ea-cpu";
+pub fn cpu_text() -> Option<String> { let mut p = Pc::default(); cpu(&mut p).then(|| serde_json::json!([p.vendor, p.brand, p.eax, p.ecx, p.edx]).to_string()) }
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+fn cpu_from_text(t: &str, p: &mut Pc) -> bool {
+    let Ok((vendor, brand, eax, ecx, edx)) = serde_json::from_str::<(String, String, u32, u32, u32)>(t.trim()) else { return false };
+    (p.vendor, p.brand, p.eax, p.ecx, p.edx) = (vendor, brand, eax, ecx, edx);
+    true
+}
+/// On Apple Silicon the game runs through Rosetta and sees the Intel processor Rosetta shows. The Intel half of Zest's own program, started the same way, sees the same one.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn cpu(p: &mut Pc) -> bool {
+    let Ok(me) = std::env::current_exe() else { return false };
+    std::process::Command::new("arch").arg("-x86_64").arg(me).arg(CPU_ARG).output().is_ok_and(|o| cpu_from_text(&String::from_utf8_lossy(&o.stdout), p))
+}
 #[cfg(target_arch = "x86_64")]
 fn cpu(p: &mut Pc) -> bool {
     use std::arch::x86_64::__cpuid;
@@ -108,7 +123,7 @@ fn cpu(p: &mut Pc) -> bool {
     (p.eax, p.ecx, p.edx) = (b.eax, b.ecx, b.edx);
     true
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 fn cpu(_: &mut Pc) -> bool { false }
 
 /// `wmic ... get X` prints the name of X and then the value, in UTF-16.
@@ -122,7 +137,7 @@ fn volume_serial(t: &str) -> String {
 /// Asks the prefix what the game will see. The answers are files in the prefix for a moment, deleted as soon as they are read.
 fn read_pc(prefix: &Path) -> Result<Pc, String> {
     let mut p = Pc::default();
-    if !cpu(&mut p) { return Err("EA games can only be started on a PC with an Intel or AMD processor".into()); }
+    if !cpu(&mut p) { return Err(if cfg!(target_os = "macos") { "Zest could not read what EA's license needs to know about this Mac" } else { "EA games can only be started on a PC with an Intel or AMD processor" }.into()); }
     let dir = prefix.join("zest"); let q = [("board", "BaseBoard", "Manufacturer"), ("board_serial", "BaseBoard", "SerialNumber"), ("bios", "BIOS", "Manufacturer"), ("bios_serial", "BIOS", "SerialNumber"),
         ("os_date", "OperatingSystem", "InstallDate"), ("os_serial", "OperatingSystem", "SerialNumber"), ("gpu", "VideoController", "PNPDeviceID")];
     let file = |n: &str| dir.join(format!("{n}.txt")); let out = |n: &str| bat_quote(&win_path(&file(n)));
@@ -351,6 +366,22 @@ fn session_id() -> String { let h = random_hex(16); if h.len() < 32 { return h; 
 
 #[cfg(test)]
 mod tests {
+    /// Whether this PC's Wine says everything the license needs, without asking EA (prints only which answers came). `ZEST_EA_PREFIX` = the prefix to make; on a Mac Wine is fetched when missing.
+    #[test] #[ignore] fn real_wine_answers() {
+        let prefix = PathBuf::from(std::env::var("ZEST_EA_PREFIX").expect("ZEST_EA_PREFIX"));
+        if cfg!(target_os = "macos") { crate::macwine::install(&crate::net::UreqHttp::new(), &Default::default(), &mut |_, d| println!("{d}")).unwrap(); }
+        let t = std::time::Instant::now();
+        let used = { let p = prefix.clone(); std::thread::spawn(move || (0..600).any(|_| { std::thread::sleep(Duration::from_millis(100)); crate::wine::prefix_in_use(&p) })) };
+        let p = read_pc(&prefix).unwrap();
+        println!("asked in {} s; in use seen: {}; still in use: {}", t.elapsed().as_secs(), used.join().unwrap(), crate::wine::prefix_in_use(&prefix));
+        for (n, v) in [("board", &p.board), ("board_serial", &p.board_serial), ("bios", &p.bios), ("bios_serial", &p.bios_serial), ("os_date", &p.os_date), ("os_serial", &p.os_serial), ("gpu", &p.gpu), ("volume", &p.volume), ("host", &p.host), ("vendor", &p.vendor), ("brand", &p.brand)] { println!("{n}: {}", if v.is_empty() { "EMPTY" } else if v == "None" { "none" } else { "ok" }); }
+        for v in [[4, 6, 0], [4, 7, 0], [4, 8, 0], [5, 2, 0]] { println!("hash for {v:?}: {}", machine_hash(&p, v).is_some()); }
+    }
+    #[test] fn the_processor_survives_being_passed_as_text() {
+        let mut p = Pc::default();
+        if let Some(t) = cpu_text() { let mut q = Pc::default(); assert!(cpu(&mut q) && cpu_from_text(&t, &mut p)); assert!(p.vendor == q.vendor && p.brand == q.brand && (p.eax, p.edx) == (q.eax, q.edx)); }
+        assert!(!cpu_from_text("", &mut p) && !cpu_from_text("[1]", &mut p));
+    }
     use super::*;
     use crate::net::{NetError, Raw, Response};
 
