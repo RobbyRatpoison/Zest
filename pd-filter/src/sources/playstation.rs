@@ -1,5 +1,6 @@
 //! PlayStation as a library source (port of PlayDate's `playstation` plugin: `psn.py` + `store.py`). Sony has no public library API; this follows what the PlayStation
-//! app does: the user pastes their NPSSO, it is exchanged for a short-lived access token and a long-lived refresh token (only the refresh token is kept), the purchased
+//! app does: the user pastes their NPSSO, it is exchanged for a short-lived access token and a refresh token that ends after 10 days however often it is used (the NPSSO, kept in the
+//! system's keyring and nowhere else, gets the next one: `reconnect`), the purchased
 //! games come from a persisted GraphQL query and playtime from the game list. Store pages give metadata, art and the demo/DLC verdict. The NPSSO, codes and tokens are
 //! never logged. Purchase dates (read by a userscript in the browser) are not part of this port yet.
 use super::{AuthBegin, AuthStatus, Caps, GameRef, LibrarySource, SourceCtx};
@@ -28,6 +29,10 @@ const PROFILE: &str = "https://us-prof.np.community.playstation.net/userProfile/
 const UA: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36";
 const STORE_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const EXPIRED: &str = "Your PlayStation login expired. Disconnect and connect again.";
+/// The keyring entry of the NPSSO. Not a `plugin/` name on purpose: without a working keyring such an entry is refused (never a plain file), and backups only take `plugin/` ones.
+const KEPT: &str = "browser-session/playstation";
+/// A new 10-day sign-in is asked for when less than this is left: should Sony refuse, there is still time to warn the user.
+const RECONNECT_BELOW: i64 = 5 * 86400;
 const GAME_CLASSES: &[&str] = &["FULL_GAME", "PREMIUM_EDITION", "GAME_BUNDLE"];
 const NON_GAME_CLASSES: &[&str] = &["DEMO", "LEVEL", "ITEM", "ADD_ON", "ADDON", "AVATAR", "THEME", "SEASON_PASS", "CONSUMABLE", "VIRTUAL_CURRENCY", "EXPANSION", "BETA"];
 
@@ -218,10 +223,12 @@ pub fn art_urls(rec: Option<&Value>, product_id: Option<&str>) -> Vec<(&'static 
 enum PsnErr { Auth(String), Other(String) }
 impl PsnErr { fn text(self) -> String { match self { PsnErr::Auth(m) | PsnErr::Other(m) => m } } }
 
-pub struct PlaystationSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, token: Mutex<(Option<String>, Option<Instant>)>, store_cache: Mutex<Option<Map<String, Value>>>, library: Mutex<Option<(Instant, Vec<(String, Entry)>)>> }
+pub struct PlaystationSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, token: Mutex<(Option<String>, Option<Instant>)>, store_cache: Mutex<Option<Map<String, Value>>>, library: Mutex<Option<(Instant, Vec<(String, Entry)>)>>,
+    /// Tests: a keyring of their own (None = the one the app installed).
+    vault: Option<Arc<dyn crate::secrets::Vault>> }
 
 impl PlaystationSource {
-    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { PlaystationSource { http, config_dir, db, token: Mutex::new((None, None)), store_cache: Mutex::new(None), library: Mutex::new(None) } }
+    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { PlaystationSource { http, config_dir, db, token: Mutex::new((None, None)), store_cache: Mutex::new(None), library: Mutex::new(None), vault: None } }
     fn secret(&self, k: &str) -> Option<String> { crate::account::plugin_secret_get(&self.config_dir, "playstation", k).filter(|v| !v.is_empty()) }
     fn set(&self, k: &str, v: Option<&str>) { let _ = crate::account::plugin_secret_set(&self.config_dir, "playstation", k, v); }
 
@@ -229,6 +236,7 @@ impl PlaystationSource {
         let b = body.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&");
         let r = self.http.post(&format!("{AUTH_BASE}/token"), &[("Authorization", BASIC), ("Content-Type", "application/x-www-form-urlencoded")], &b, Duration::from_secs(20)).map_err(|e| { log(&format!("PlayStation: {e}")); PsnErr::Other("Could not reach Sony.".into()) })?;
         let j: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        if r.status == 429 || r.status >= 500 { return Err(PsnErr::Other(format!("Sony did not answer properly (HTTP {}). Try again later.", r.status))); }   // trouble at Sony's end says nothing about the sign-in
         if r.status != 200 || sv(&j, "access_token").map_or(true, str::is_empty) { return Err(PsnErr::Auth(format!("Sony did not accept the login (HTTP {}).", r.status))); }
         Ok(j)
     }
@@ -239,7 +247,7 @@ impl PlaystationSource {
             self.set("refresh_token", Some(rt));
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
             let life = body.get("refresh_token_expires_in").and_then(|e| e.as_i64().or_else(|| e.as_str()?.parse().ok())).unwrap_or(0) as f64;
-            // Sony counts the 60 days from the sign-in in the browser: neither a renewal nor a new NPSSO from the same browser sign-in moves the end (seen 2026-11-25: signed in again, same end)
+            // 10 days from connecting; a refresh gives the same end again (seen 2026-12-24)
             let ends = (life > 0.0).then(|| format!("{}", now + life));
             self.set("refresh_expires", ends.as_deref());
         }
@@ -247,9 +255,46 @@ impl PlaystationSource {
     fn access_token(&self) -> Result<String, PsnErr> {
         { let g = self.token.lock().unwrap(); if let (Some(t), Some(until)) = (&g.0, g.1) { if Instant::now() < until { return Ok(t.clone()); } } }
         let refresh = self.secret("refresh_token").ok_or_else(|| PsnErr::Auth("Not connected.".into()))?;
-        let body = self.form(&[("refresh_token", &refresh), ("grant_type", "refresh_token"), ("token_format", "jwt"), ("scope", SCOPE)])?;
+        if self.token_ends().is_some_and(|e| e - crate::signins::now() < RECONNECT_BELOW) { if let Some(t) = self.reconnect() { return Ok(t); } }
+        let body = match self.form(&[("refresh_token", &refresh), ("grant_type", "refresh_token"), ("token_format", "jwt"), ("scope", SCOPE)]) {
+            Err(PsnErr::Auth(m)) => return self.reconnect().ok_or(PsnErr::Auth(m)),
+            r => r?,
+        };
         self.remember(&body);
         Ok(sv(&body, "access_token").unwrap_or("").to_string())
+    }
+    /// When the refresh token ends.
+    fn token_ends(&self) -> Option<i64> { self.secret("refresh_expires")?.parse::<f64>().ok().map(|e| e as i64).filter(|e| *e > 0) }
+
+    // ---- the kept NPSSO
+    fn keyring(&self) -> Option<Arc<dyn crate::secrets::Vault>> { self.vault.clone().or_else(crate::secrets::current) }
+    fn kept(&self) -> Option<String> { self.keyring()?.get(KEPT).filter(|v| !v.is_empty()) }
+    fn keep(&self, npsso: &str) -> bool { self.keyring().is_some_and(|k| k.put(KEPT, npsso)) }
+    fn forget_kept(&self) { if let Some(k) = self.keyring() { k.forget(KEPT); } }
+    /// Trades an NPSSO for a new sign-in, which is saved. Auth = Sony refused the NPSSO; Other = no proper answer. Ok = the NPSSO to keep from now on (Sony may send a newer one).
+    fn connect_with(&self, npsso: &str) -> Result<String, PsnErr> {
+        let url = format!("{AUTH_BASE}/authorize?access_type=offline&client_id={CLIENT_ID}&redirect_uri={}&response_type=code&scope={}", enc(REDIRECT), enc(SCOPE));
+        let r = self.http.get_raw(&url, &[("Cookie", &format!("npsso={npsso}")), ("User-Agent", UA)], Duration::from_secs(20)).map_err(|e| { log(&format!("PlayStation: connect failed: {e}")); PsnErr::Other("Could not reach Sony.".into()) })?;
+        static C: OnceLock<Regex> = OnceLock::new();
+        let loc = r.header_all("location").first().map(|s| s.to_string()).unwrap_or_default();
+        let Some(code) = re(&C, r"[?&]code=([^&]+)").captures(&loc).map(|m| m[1].to_string()) else {
+            return Err(if r.status == 429 || r.status >= 500 { PsnErr::Other(format!("Sony did not answer properly (HTTP {}). Try again later.", r.status)) } else { PsnErr::Auth("Sony did not accept that NPSSO. Sign in again and copy a fresh one.".into()) });
+        };
+        let body = self.form(&[("code", &code), ("redirect_uri", REDIRECT), ("grant_type", "authorization_code"), ("token_format", "jwt")])?;
+        self.remember(&body);
+        let line = format!("npsso={npsso}");
+        Ok(crate::signins::renewed(&line, &r.header_all("set-cookie"), crate::signins::now()).and_then(|l| parse_npsso(&l)).unwrap_or_else(|| npsso.to_string()))
+    }
+    /// A new sign-in with the kept NPSSO: its access token. None = none kept, or it did not work; one Sony refuses is deleted (the user is then told when the current sign-in ends).
+    fn reconnect(&self) -> Option<String> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let npsso = self.kept()?;
+        match self.connect_with(&npsso) {
+            Ok(n) => { if n != npsso { self.keep(&n); } log("PlayStation: signed in again for the next 10 days"); self.token.lock().unwrap().0.clone() }
+            Err(PsnErr::Auth(m)) => { log(&format!("PlayStation: the kept sign-in no longer works ({m})")); self.forget_kept(); None }
+            Err(PsnErr::Other(m)) => { log(&format!("PlayStation: could not sign in again now ({m})")); None }
+        }
     }
     /// `check_connection`: Some(true) the saved login works, Some(false) it does not, None Sony could not be reached.
     pub fn check_connection(&self) -> Option<bool> {
@@ -372,7 +417,8 @@ impl LibrarySource for PlaystationSource {
     fn store_url(&self, g: &GameRef) -> Option<String> { (!g.slug.is_empty()).then(|| format!("https://store.playstation.com/en-us/{}", g.slug)) }
 
     fn keep_signed_in(&self) -> Option<bool> { self.check_connection() }
-    fn sign_in_ends(&self) -> Option<i64> { self.secret("refresh_token")?; self.secret("refresh_expires")?.parse::<f64>().ok().map(|e| e as i64).filter(|e| *e > 0) }
+    /// Not told while Zest can sign in again by itself: how long the NPSSO lasts, Sony does not say. Once it stops working, the current sign-in's end counts, days ahead.
+    fn sign_in_ends(&self) -> Option<i64> { self.secret("refresh_token")?; if self.kept().is_some() { None } else { self.token_ends() } }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         if self.secret("refresh_token").is_none() { return Ok(AuthStatus { connected: false, username: None }); }
         if self.check_connection() == Some(false) { return Ok(AuthStatus { connected: false, username: None }); }
@@ -385,22 +431,20 @@ impl LibrarySource for PlaystationSource {
     // Signing in goes through the browser: SIGN IN WITH BROWSER, or pasting the ssocookie text.
     fn auth_begin(&self) -> Result<AuthBegin, String> {
         Ok(AuthBegin { url: "https://ca.account.sony.com/api/v1/ssocookie".into(), placeholder: "Paste the text of that page here".into(), instructions: vec![
-            "A sign-in lasts up to 60 days, counted from when you signed in to PlayStation in your browser. If you are signed in there already, sign out first to get all of it.".into(),
-            "Sign in to PlayStation in your browser, then open the page that opens now (it shows a short line of text starting with {\"npsso\":).".into(),
-            "Copy all of that text and paste it below. Only the refresh token Sony gives back is kept; the NPSSO itself is not stored.".into()] })
+            "Your browser now shows a page with one short line of text starting with {\"npsso\":. If it shows an error instead, sign in at store.playstation.com in that browser, then reload the page.".into(),
+            "Copy all of that line, paste it below and press CONNECT.".into(),
+            if crate::secrets::no_keyring() { "This lasts 10 days: Sony ends it then, and this computer has no keyring where Zest could keep the text to sign in again by itself." }
+            else { "Sony ends a sign-in after 10 days, so Zest keeps this text in your system's keyring and signs in again by itself. DISCONNECT deletes it. It works like being signed in on PlayStation's website, so never share it." }.into()] })
     }
     fn auth_complete(&self, value: &str) -> Result<AuthStatus, String> {
         let Some(npsso) = parse_npsso(value) else {
             return Err(if looks_like_address(value) { "That is the address of the page, not what it shows. Open the page while signed in and paste the text on it (it starts with {\"npsso\":).".into() } else { "That does not look like an NPSSO. It is a 64 character code.".into() });
         };
-        let url = format!("{AUTH_BASE}/authorize?access_type=offline&client_id={CLIENT_ID}&redirect_uri={}&response_type=code&scope={}", enc(REDIRECT), enc(SCOPE));
-        let r = self.http.get_raw(&url, &[("Cookie", &format!("npsso={npsso}")), ("User-Agent", UA)], Duration::from_secs(20)).map_err(|e| { log(&format!("PlayStation: connect failed: {e}")); "Could not reach Sony.".to_string() })?;
-        static C: OnceLock<Regex> = OnceLock::new();
-        let loc = r.header_all("location").first().map(|s| s.to_string()).unwrap_or_default();
-        let Some(code) = re(&C, r"[?&]code=([^&]+)").captures(&loc).map(|m| m[1].to_string()) else { return Err("Sony did not accept that NPSSO. Sign in again and copy a fresh one.".into()) };
-        let body = self.form(&[("code", &code), ("redirect_uri", REDIRECT), ("grant_type", "authorization_code"), ("token_format", "jwt")]).map_err(PsnErr::text)?;
-        self.remember(&body);
-        // the purchase history is only served to the store website's session: open one now, while the NPSSO is at hand (kept in memory, never saved)
+        let npsso = self.connect_with(&npsso).map_err(PsnErr::text)?;
+        // an older one goes first: it must not outlive this sign-in when the new one cannot be kept
+        self.forget_kept();
+        log(if self.keep(&npsso) { "PlayStation: Zest can sign in again by itself (kept in the keyring)" } else { "PlayStation: no keyring to keep the sign-in in, so it lasts 10 days" });
+        // the purchase history is only served to the store website's session: open one now, while the NPSSO is at hand (its cookies stay in memory)
         match web_session(self.http.as_ref(), &npsso) {
             Ok(c) => { *WEB_SESSION.lock().unwrap() = Some(c); log("PlayStation: store website session open (purchase dates can be read until Zest quits)"); }
             Err(e) => log(&format!("PlayStation: no store website session, so no purchase dates: {e}")),
@@ -411,6 +455,7 @@ impl LibrarySource for PlaystationSource {
         Ok(AuthStatus { connected: true, username: Some(name.unwrap_or_else(|| "PlayStation Account".into())) })
     }
     fn auth_disconnect(&self) -> Result<(), String> {
+        self.forget_kept();
         for k in ["refresh_token", "refresh_expires", "online_id"] { self.set(k, None); }
         *self.token.lock().unwrap() = (None, None); *self.library.lock().unwrap() = None; Ok(())
     }
@@ -586,6 +631,62 @@ mod behaviour {
         s.remember(&json!({"access_token": "AT", "refresh_token": "RT1", "expires_in": 3600}));
         assert_eq!(s.sign_in_ends(), None, "an answer without an end does not mean it ended just now");
         s.auth_disconnect().unwrap(); assert_eq!(s.keep_signed_in(), None); let _ = d;
+    }
+    fn with_keyring(tag: &str, site: Site, kept: Option<&str>) -> (PlaystationSource, Arc<Site>, PathBuf, Arc<dyn crate::secrets::Vault>) {
+        let (mut s, h, d) = setup(tag, site, true);
+        let v: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default());
+        if let Some(k) = kept { v.put(KEPT, k); }
+        s.vault = Some(v.clone()); (s, h, d, v)
+    }
+    fn ends_in(s: &PlaystationSource, days: i64) { s.set("refresh_expires", Some(&format!("{}.5", crate::signins::now() + days * 86400))); }
+    #[test] fn a_kept_npsso_signs_in_again_before_the_ten_days_are_over() {
+        let (s, h, d, _) = with_keyring("again", site(), Some(NPSSO));
+        ends_in(&s, 8); assert_eq!(s.keep_signed_in(), Some(true));
+        assert!(h.token_posts.lock().unwrap().iter().all(|p| p.contains("grant_type=refresh_token")), "enough left: an ordinary refresh");
+        ends_in(&s, 4); *s.token.lock().unwrap() = (None, None); h.token_posts.lock().unwrap().clear();
+        assert_eq!(s.keep_signed_in(), Some(true));
+        assert!(h.token_posts.lock().unwrap()[0].contains("grant_type=authorization_code"));
+        assert!(s.token_ends().unwrap() > crate::signins::now() + 20 * 86400, "Sony's new end is saved");
+        assert_eq!(s.sign_in_ends(), None, "Zest carries on by itself: no end to show");
+        assert!(!config_text(&d).contains(NPSSO), "the NPSSO is never in a file");
+        s.auth_disconnect().unwrap(); assert_eq!(s.kept(), None, "disconnecting deletes it");
+    }
+    #[test] fn a_refused_sign_in_is_replaced_with_the_kept_npsso() {
+        let (s, ..) = with_keyring("rescue", Site { refresh_ok: false, ..site() }, Some(NPSSO));
+        ends_in(&s, 8); assert_eq!(s.keep_signed_in(), Some(true));
+    }
+    #[test] fn an_npsso_sony_refuses_is_deleted_and_the_end_is_shown_again() {
+        let (s, ..) = with_keyring("dead_npsso", Site { good_npsso: false, ..site() }, Some(NPSSO));
+        ends_in(&s, 4); let end = s.token_ends();
+        assert_eq!(s.keep_signed_in(), Some(true), "the current sign-in still works");
+        assert_eq!(s.kept(), None); assert!(s.sign_in_ends().is_some() && end.is_some());
+    }
+    #[test] fn a_new_sign_in_is_kept_only_in_a_keyring() {
+        let (s, _, d, v) = with_keyring("kept", site(), Some("OLD"));
+        s.auth_complete(NPSSO).unwrap(); assert_eq!(v.get(KEPT).as_deref(), Some(NPSSO)); assert!(!config_text(&d).contains(NPSSO));
+        // no working keyring, sign-ins going to a file: the refresh token may, the NPSSO may not
+        let (mut s, _, d) = setup("nokeyring", site(), false);
+        let f = d.join("zest_secrets.json");
+        s.vault = Some(Arc::new(crate::secrets::WithFallback::new(None, f.clone(), crate::secrets::Fallback::File)));
+        assert!(s.auth_complete(NPSSO).unwrap().connected); assert_eq!(s.kept(), None);
+        assert!(!std::fs::read_to_string(&f).unwrap_or_default().contains(NPSSO) && !config_text(&d).contains(NPSSO));
+        assert!(s.sign_in_ends().is_some());
+    }
+    #[test] fn trouble_at_sony_is_not_a_refusal() {
+        struct Down; impl Http for Down {
+            fn get(&self, _u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<crate::net::Response, crate::net::NetError> { Ok(crate::net::Response { status: 503, retry_after: None, body: String::new() }) }
+            fn post(&self, _u: &str, _h: &[(&str, &str)], _b: &str, _t: Duration) -> Result<crate::net::Response, crate::net::NetError> { Ok(crate::net::Response { status: 503, retry_after: None, body: String::new() }) }
+        }
+        let (mut s, _, _, v) = with_keyring("down", site(), Some(NPSSO)); s.http = Arc::new(Down);
+        ends_in(&s, 4); assert_eq!(s.keep_signed_in(), None); assert_eq!(v.get(KEPT).as_deref(), Some(NPSSO), "still kept");
+    }
+    /// With the real account and keyring (`ZEST_REAL_DIR` = a COPY of the data folder; Zest closed): does the kept NPSSO give a new 10 days? Prints only the ends.
+    #[test] #[ignore] fn real_reconnect() {
+        let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));
+        crate::secrets::install(crate::secrets::platform_vault().expect("a keyring"));
+        let s = PlaystationSource::new(Arc::new(crate::net::UreqHttp::new()), dir.clone(), dir.join("games_0.db"));
+        println!("kept: {} ends before: {:?}", s.kept().is_some(), s.token_ends());
+        println!("reconnected: {} ends after: {:?} now {}", s.reconnect().is_some(), s.token_ends(), crate::signins::now());
     }
     #[test] fn a_rejected_login_saves_nothing_and_says_why() {
         let (s, _, d) = setup("reject1", Site { good_npsso: false, ..site() }, false);

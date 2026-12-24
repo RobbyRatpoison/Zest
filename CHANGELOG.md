@@ -13,7 +13,8 @@ Read every version's changes in Zest.
 ### Other stores
 - Fixed stores set to sync when Zest starts waiting until you moved the mouse.
 - Battle.net account: fixed showing as signed out after half an hour.
-- PlayStation: the sign-in steps now say how to get the full 60 days.
+- PlayStation: Zest signs in again by itself instead of needing you every 10 days. For this it keeps your PlayStation sign-in code in your system's keyring; Disconnect deletes it. Sign in once more to switch this on.
+- PlayStation: clearer sign-in steps.
 - Mac: fixed Zest not being able to download Wine.
 
 ### Gamepad

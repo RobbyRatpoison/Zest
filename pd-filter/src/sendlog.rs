@@ -17,8 +17,8 @@ const PLACEHOLDER: &str = "[redacted]";
 /// `redact.redact`: credential values in URL queries, JSON-looking text and Authorization / Cookie headers become `[redacted]`.
 pub fn redact(text: &str) -> String {
     static Q: OnceLock<Regex> = OnceLock::new(); static J: OnceLock<Regex> = OnceLock::new(); static H: OnceLock<Regex> = OnceLock::new();
-    let q = Q.get_or_init(|| Regex::new(r#"(?i)(?P<pre>[?&;\s,(]|^)(?P<name>key|api_key|apikey|access_token|refresh_token|id_token|auth_token|token|password|passwd|secret|client_secret|steamid|sessionid)=(?P<val>[^&\s'"<>)]+)"#).unwrap());
-    let j = J.get_or_init(|| Regex::new(r#"(?i)(?P<pre>"(?:api_key|apikey|access_token|refresh_token|id_token|auth_token|password|secret|client_secret|sessionid)"\s*:\s*")(?P<val>[^"]+)"#).unwrap());
+    let q = Q.get_or_init(|| Regex::new(r#"(?i)(?P<pre>[?&;\s,(]|^)(?P<name>key|api_key|apikey|access_token|refresh_token|id_token|auth_token|token|password|passwd|secret|client_secret|steamid|sessionid|npsso)=(?P<val>[^&\s'"<>)]+)"#).unwrap());
+    let j = J.get_or_init(|| Regex::new(r#"(?i)(?P<pre>"(?:api_key|apikey|access_token|refresh_token|id_token|auth_token|password|secret|client_secret|sessionid|npsso)"\s*:\s*")(?P<val>[^"]+)"#).unwrap());
     let h = H.get_or_init(|| Regex::new(r#"(?i)(?P<pre>(?:authorization|cookie|x-api-key)\s*[:=]\s*(?:bearer\s+|basic\s+)?)(?P<val>[^\s'",;]+)"#).unwrap());
     let t = q.replace_all(text, |c: &Captures| format!("{}{}={PLACEHOLDER}", &c["pre"], &c["name"]));
     let t = j.replace_all(&t, |c: &Captures| format!("{}{PLACEHOLDER}", &c["pre"]));
