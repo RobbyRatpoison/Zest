@@ -56,6 +56,17 @@ pub fn save_login(http: &dyn Http, dir: &Path, raw_json: &str) -> Result<String,
     Ok(tag.unwrap_or_else(|| "Battle.net Account".into()))
 }
 
+/// Is the saved sign-in still good? The website's own session ends after half an hour, and the longer sign-in opens a new one (`warm_up`), so "signed out" only counts after that was
+/// tried. The renewed cookies are saved. `renew` = open a new session even when the old one still works (the daily check). None = nothing saved, or no answer.
+pub fn still_signed_in(http: &dyn Http, dir: &Path, renew: bool) -> Option<bool> {
+    let saved = saved_cookies(dir)?;
+    let mut s = Session::new(http, saved.clone());
+    let mut ok = if renew { Some(false) } else { s.check_connection() };
+    if ok == Some(false) { s.warm_up(); ok = s.check_connection(); }
+    if ok == Some(true) && s.jar != saved && saved_cookies(dir).as_ref() == Some(&saved) { let _ = crate::account::plugin_secret_set(dir, "battle_net", "web_cookies", Some(&serde_json::to_string(&s.jar).unwrap_or_default())); }
+    ok
+}
+
 // ------------------------------------------------------------------ the session
 
 fn is_battle_net(url: &str) -> bool {
@@ -231,6 +242,27 @@ mod tests {
         assert!(s.get(&format!("{BASE}/away"), Duration::from_secs(1)).is_err());
         assert!(f.seen.lock().unwrap().iter().all(|(u, _)| !u.contains("evil.example")), "no request went to the other host");
         assert!(is_battle_net("https://us.account.battle.net/login") && !is_battle_net("https://battle.net.evil.example/") && !is_battle_net("http://account.battle.net/") && !is_battle_net("https://notbattle.net/"));
+    }
+    /// The website's short session has ended; the longer sign-in opens a new one while `long` holds.
+    struct Lapsed { long: bool, down: bool }
+    impl Http for Lapsed {
+        fn get(&self, _u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<Response, NetError> { Err(NetError("not used".into())) }
+        fn get_raw(&self, url: &str, h: &[(&str, &str)], _t: Duration) -> Result<Raw, NetError> {
+            if self.down { return Err(NetError("offline".into())); }
+            if url.ends_with("/account-settings") { return Ok(Raw { status: 200, headers: vec![("Set-Cookie".into(), format!("SESSIONID={}; Max-Age=1800", if self.long { "fresh" } else { "anonymous" }))], body: String::new() }); }
+            let good = h.iter().any(|(k, v)| *k == "Cookie" && v.contains("SESSIONID=fresh"));
+            Ok(Raw { status: if good { 200 } else { 401 }, headers: vec![], body: format!(r#"{{"authenticated":{good}}}"#) })
+        }
+    }
+    #[test] fn an_ended_session_is_renewed_before_it_counts_as_signed_out() {
+        let d = std::env::temp_dir().join(format!("zest_bnet_lapsed_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(still_signed_in(&Lapsed { long: true, down: false }, &d, true), None, "nothing saved");
+        let old = r#"{"BA-tassadar":"long","SESSIONID":"old"}"#;
+        crate::account::plugin_secret_set(&d, "battle_net", "web_cookies", Some(old)).unwrap();
+        let session = || saved_cookies(&d).unwrap()["SESSIONID"].clone();
+        assert_eq!(still_signed_in(&Lapsed { long: true, down: true }, &d, false), None, "offline is not signed out");
+        assert_eq!(still_signed_in(&Lapsed { long: false, down: false }, &d, false), Some(false)); assert_eq!(session(), "old", "a refused renewal is not saved");
+        assert_eq!(still_signed_in(&Lapsed { long: true, down: false }, &d, false), Some(true)); assert_eq!(session(), "fresh");
     }
     #[test] fn a_signed_in_check_tells_signed_out_from_offline() {
         assert_eq!(Session::new(&fake(true), jar()).check_connection(), Some(true));

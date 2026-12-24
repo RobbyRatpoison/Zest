@@ -15,7 +15,8 @@ struct Row { /// The card is expanded (collapsed shows the name and a one-line s
     launcher: Option<(bool, std::time::Instant)>, /// The next UNINSTALL press is the confirming one.
     confirm_un: bool, /// Xbox: the three-choice question after SYNC WITH NEXUS is showing.
     nexus_ask: bool, /// macOS: asked whether to download Wine before this store's launcher is installed.
-    wine_ask: bool, dir_edit: Option<String>, connected: Option<bool>, user: Option<String>, busy: bool, error: Option<String>, pasting: Option<(Vec<String>, String)>, value: String, account: Option<(bool, Option<String>)>, account_busy: bool, account_error: Option<String> }
+    wine_ask: bool, /// ", until January 5" when the sign-in's end is known.
+    until: String, dir_edit: Option<String>, connected: Option<bool>, user: Option<String>, busy: bool, error: Option<String>, pasting: Option<(Vec<String>, String)>, value: String, account: Option<(bool, Option<String>)>, account_busy: bool, account_error: Option<String> }
 
 /// One source in the list: a built-in (no plugin process) or a plugin (its manifest and whether it is running).
 pub struct Entry { pub src: Arc<dyn LibrarySource>, pub plugin: Option<Arc<PluginSource>> }
@@ -76,11 +77,14 @@ impl PluginsDialog {
     }
     fn ask_status(&self, i: usize) { self.spawn(move |p, tx| { let _ = tx.send(Msg::Status(i, p.auth_status().map(|v| (v.connected, v.username)))); }, i); }
     fn ask_account(&self, i: usize) { self.spawn(move |p, tx| { if let Some(a) = p.account_status() { let _ = tx.send(Msg::Account(i, Ok((a.connected, a.username)))); } }, i); }
+    /// The data folder (the plugins folder sits in it).
+    fn root(&self) -> std::path::PathBuf { std::path::Path::new(&self.folder).parent().map(|p| p.to_path_buf()).unwrap_or_default() }
     fn pump(&mut self) {
+        let root = self.root();
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Folder(i, p) => { if let Some(p) = p { self.rows[i].dir_edit = Some(p.to_string_lossy().into_owned()); } }
-                Msg::Status(i, r) | Msg::Done(i, r) => { let row = &mut self.rows[i]; row.busy = false; match r { Ok((c, u)) => { row.connected = Some(c); row.user = u; row.error = None; if c { row.pasting = None; row.value.clear(); } } Err(e) => row.error = Some(e) } }
+                Msg::Status(i, r) | Msg::Done(i, r) => { let row = &mut self.rows[i]; row.busy = false; match r { Ok((c, u)) => { row.connected = Some(c); row.until = if c { pd_filter::signins::until(&root, self.plugins[i].src.as_ref()) } else { String::new() }; row.user = u; row.error = None; if c { row.pasting = None; row.value.clear(); } } Err(e) => row.error = Some(e) } }
                 Msg::Account(i, r) => { let row = &mut self.rows[i]; row.account_busy = false; match r { Ok(v) => { row.account = Some(v); row.account_error = None; } Err(e) => row.account_error = Some(e) } }
                 Msg::Begin(i, r) => { let row = &mut self.rows[i]; row.busy = false; match r { Ok((url, ins, ph)) => { row.pasting = Some((ins, ph)); row.error = None; if !url.is_empty() { self.pending_url = Some(url); } } Err(e) => row.error = Some(e) } }
             }
@@ -89,7 +93,7 @@ impl PluginsDialog {
     pub fn show(&mut self, ctx: &egui::Context, statuses: &std::collections::HashMap<String, pd_filter::status::SyncStatus>, working: Option<(String, usize, usize, Option<String>)>, gen: u64) -> PluginsOut {
         if gen != self.seen_gen { self.seen_gen = gen; for i in 0..self.plugins.len() { if self.plugins[i].src.caps().auth && (self.rows[i].open || self.rows[i].connected.is_some()) { self.rows[i].busy = false; self.ask_status(i); } } }
         self.pump();
-        let root0: std::path::PathBuf = std::path::Path::new(&self.folder).parent().map(|p| p.to_path_buf()).unwrap_or_default();   // the data folder (the plugins folder sits in it)
+        let root0 = self.root();
         // a worker finishing wakes the window from another thread; that wake-up was sometimes lost (the result showed only after the mouse moved), so while anything is working the dialog looks again by itself
         if self.rows.iter().any(|r| r.busy || r.account_busy) { ctx.request_repaint_after(std::time::Duration::from_millis(150)); }
         let _r = ui_kit::rem(ctx);
@@ -173,7 +177,7 @@ impl PluginsDialog {
                         }
                         let row = &mut self.rows[i];
                         if caps.auth {
-                            let status = match (&row.connected, &row.user) { (Some(true), Some(u)) => format!("Signed in as {u}"), (Some(true), None) => "Signed in".into(), (Some(false), _) => "Not signed in".into(), (None, _) => "Checking...".into() };
+                            let status = match (&row.connected, &row.user) { (Some(true), Some(u)) => format!("Signed in as {u}{}", row.until), (Some(true), None) => format!("Signed in{}", row.until), (Some(false), _) => "Not signed in".into(), (None, _) => "Checking...".into() };
                             ui.label(ui_kit::muted(status, 0.8 * r));
                         }
                         if let Some(e) = &row.error { ui.label(egui::RichText::new(e).size(0.8 * r).color(crate::ui_kit::text_danger())); }
@@ -184,8 +188,8 @@ impl PluginsDialog {
                                 ui.add(egui::TextEdit::singleline(&mut row.value).hint_text(ph).desired_width(20.0 * r).font(egui::FontId::proportional(0.9 * r)));
                                 if ui_kit::button(ui, "CONNECT", Kind::Primary, accent, r).clicked() && !row.busy && !row.value.trim().is_empty() {
                                     row.busy = true; let v = row.value.trim().to_string();
-                                    let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
-                                    std::thread::spawn(move || { let r = p2.auth_complete(&v); pd_filter::net::log(&format!("sign-in {} (pasted value): {}", p2.id(), match &r { Ok(a) => format!("connected = {}", a.connected), Err(e) => format!("failed: {e}") })); let _ = tx.send(Msg::Done(i, r.map(|v| (v.connected, v.username)))); ctx2.request_repaint(); });
+                                    let (p2, tx, ctx2, root) = (p.clone(), self.tx.clone(), self.ctx.clone(), root0.clone());
+                                    std::thread::spawn(move || { pd_filter::signins::started(&root, p2.id(), None); let r = p2.auth_complete(&v); pd_filter::net::log(&format!("sign-in {} (pasted value): {}", p2.id(), match &r { Ok(a) => format!("connected = {}", a.connected), Err(e) => format!("failed: {e}") })); let _ = tx.send(Msg::Done(i, r.map(|v| (v.connected, v.username)))); ctx2.request_repaint(); });
                                 }
                             });
                         }
@@ -205,11 +209,12 @@ impl PluginsDialog {
                                     } else if ui_kit::button(ui, "SIGN IN", Kind::Plain, accent, r).clicked() && !row.busy {
                                         row.busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
                                         if let Some(done) = web.clone() {
-                                            let label = p.label().to_string();
+                                            let (label, root) = (p.label().to_string(), root0.clone());
                                             std::thread::spawn(move || {
                                                 let r = p2.auth_begin().and_then(|b| {
                                                     let h = pd_filter::weblogin::helper_path().ok_or("The sign-in window is not installed.".to_string())?;
-                                                    let v = pd_filter::weblogin::run_as(&h, &format!("Sign in to {label}"), p2.web_login_url().unwrap_or_else(|| b.url.clone()).as_str(), &done, 600, p2.web_login_agent())?;
+                                                    let (v, ends) = pd_filter::weblogin::run_ends(&h, &format!("Sign in to {label}"), p2.web_login_url().unwrap_or_else(|| b.url.clone()).as_str(), &done, 600, p2.web_login_agent())?;
+                                                    pd_filter::signins::started(&root, p2.id(), ends);
                                                     p2.auth_complete(&v)
                                                 });
                                                 pd_filter::net::log(&format!("sign-in {}: {}", p2.id(), match &r { Ok(v) => format!("connected = {}", v.connected), Err(e) => format!("failed: {e}") }));
@@ -317,9 +322,9 @@ impl PluginsDialog {
                                         None => row.account_error = Some("This needs the sign-in window, which this build does not include.".into()),
                                         Some(h) => {
                                             row.account_busy = true; row.account_error = None;
-                                            let (p2, tx, ctx2, al2) = (p.clone(), self.tx.clone(), self.ctx.clone(), al.clone());
+                                            let (p2, tx, ctx2, al2, root) = (p.clone(), self.tx.clone(), self.ctx.clone(), al.clone(), root0.clone());
                                             std::thread::spawn(move || {
-                                                let r = pd_filter::weblogin::run(&h, &format!("Sign in to {}", al2.label), &al2.url, &al2.done, 600).and_then(|v| p2.account_complete(&v)).map(|name| (true, name));
+                                                let r = pd_filter::weblogin::run(&h, &format!("Sign in to {}", al2.label), &al2.url, &al2.done, 600).and_then(|v| { pd_filter::signins::started(&root, p2.id(), None); p2.account_complete(&v) }).map(|name| (true, name));
                                                 let _ = tx.send(Msg::Account(i, r)); ctx2.request_repaint();
                                             });
                                         }

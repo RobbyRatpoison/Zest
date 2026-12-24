@@ -120,7 +120,12 @@ impl HumbleSource {
     pub fn check_connection(&self) -> Option<bool> {
         let cookie = self.secret("session_cookie")?;
         // the rebuilt site (Nov 2026): a session is the `ory_session_*` pair and Humble answers for it at /api/auth/session-status; an old `_simpleauth_sess` value no longer works anywhere
-        if cookie.starts_with("ory_session") { return super::humble_site::session_status(self.http.as_ref(), &cookie); }
+        if cookie.starts_with("ory_session") {
+            let (ok, sent) = super::humble_site::session_answer(self.http.as_ref(), &cookie);
+            let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
+            if ok == Some(true) { crate::signins::keep_cookies(&self.config_dir, "humble", "session_cookie", &cookie, None, cookie.split('=').next().unwrap_or(""), &sent); }
+            return ok;
+        }
         if !cookie.is_empty() { return Some(false); }
         let r = self.get(&format!("{API}/user/order"), &cookie, "application/json", 15).ok()?;
         if r.status == 401 || r.status == 403 || (300..400).contains(&r.status) { return Some(false); }
@@ -296,6 +301,7 @@ impl LibrarySource for HumbleSource {
         log(&format!("Humble: downloading {:?} for {:?} ({platform})", filename, g.name));
         self.download_and_unpack(g, &url, &filename, progress, cancel)
     }
+    fn keep_signed_in(&self) -> Option<bool> { self.check_connection() }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         if self.secret("session_cookie").is_none() { return Ok(AuthStatus { connected: false, username: None }); }
         // asked each time the dialog opens, as PlayDate's status route did: a rejected cookie shows as signed out
@@ -593,6 +599,8 @@ mod tests {
             assert!(h.iter().any(|(k, v)| *k == "Cookie" && v.starts_with("ory_session_")), "the session cookie is sent");
             self.asked.lock().unwrap().push(u.to_string());
             let raw = |status, body: String| Ok(Raw { status, headers: vec![], body });
+            // Humble's rebuilt sign-in may send the session again with its new end
+            if u.ends_with("session-status") { return Ok(Raw { status: self.session, headers: vec![("Set-Cookie".into(), "ory_session_site=RENEWED; Path=/; Max-Age=86400".into())], body: if self.session == 200 { r#"{"status":"authenticated"}"#.into() } else { String::new() } }); }
             if u.ends_with("/home/library") { return raw(200, r#"<html><script src="/_next/static/chunks/a1.js"></script></html>"#.into()); }
             match self.bundle_page(u.rsplit('/').next().unwrap()) { Some(p) => raw(200, p), None => raw(404, String::new()) }
         }
@@ -703,7 +711,8 @@ mod tests {
         assert!(s2.sync(&cx(&d2, Arc::new(site_default())), &mut |_| {}, &Cancel::new()).unwrap_err().contains("sign in to Humble again"));
     }
     #[test] fn the_status_check_asks_the_new_status_address_and_reports_rejection() {
-        let (s, _, _) = setup("status", site()); assert_eq!(s.check_connection(), Some(true));
+        let (s, _, d) = setup("status", site()); assert_eq!(s.check_connection(), Some(true));
+        assert!(s.secret("session_cookie").unwrap().ends_with("=RENEWED") && crate::signins::ends(&d, "humble").is_some(), "the session Humble sent again is kept, with its end");
         let mut st = site(); st.session = 403; let (s, _, _) = setup("rejected", st); assert_eq!(s.check_connection(), Some(false));
         let mut st = site(); st.session = 500; let (s, _, _) = setup("unknown", st); assert_eq!(s.check_connection(), None, "a server error is not a verdict");
         let (s, _, d) = setup("oldvalue", site()); crate::account::plugin_secret_set(&d, "humble", "session_cookie", Some("OLDVALUE")).unwrap(); assert_eq!(s.check_connection(), Some(false), "an old-site value is signed out");

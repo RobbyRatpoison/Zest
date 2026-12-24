@@ -988,16 +988,22 @@ impl HomeState {
             let mut enabled = pd_filter::startup_sync::enabled(self.data.state_json());
             // a store sync cut off by the last quit is checked and run the same way (skipped quietly when the store is no longer signed in)
             for e in self.resume_left.iter().flatten() { if let Some(p) = e.platform.as_ref().filter(|_| e.kind == "plugin_sync") { if !enabled.contains(p) { pd_filter::net::log(&format!("resume: {} from the last run joins the start-up syncs", e.label)); enabled.push(p.clone()); } } }
-            if !enabled.is_empty() {
+            {
                 let (sources, ready, ctx) = (self.sources.clone(), self.startup_ready.clone(), self.companion_ctx.clone());
-                pd_filter::net::log(&format!("startup sync: checking {}", enabled.join(", ")));
-                std::thread::spawn(move || for p in enabled {
+                let (root, notices) = (self.data.root_dir(), self.late_notices.clone());
+                if !enabled.is_empty() { pd_filter::net::log(&format!("startup sync: checking {}", enabled.join(", "))); }
+                std::thread::spawn(move || {
+                  // the daily look at every sign-in goes first: it renews what the syncs then use, and two renewals at once would undo each other
+                  let told = pd_filter::signins::daily(&root, sources.all(), pd_filter::signins::now());
+                  if !told.is_empty() { if let Ok(mut q) = notices.lock() { q.extend(told); } if let Some(c) = &ctx { c.request_repaint(); } }
+                  for p in enabled {
                     let Some(src) = sources.get(&p) else { pd_filter::net::log(&format!("startup sync: {p} skipped (no such source)")); continue };
                     let caps = src.caps();
                     let status = src.auth_status();
                     let connected = status.as_ref().map_or(false, |a| a.connected);
                     if caps.sync && caps.auth && connected { pd_filter::net::log(&format!("startup sync: {p} is signed in, queued (window context {})", ctx.is_some())); if let Ok(mut r) = ready.lock() { r.push(p); } if let Some(c) = &ctx { c.request_repaint(); } }
                     else { pd_filter::net::log(&format!("startup sync: {p} skipped (can sync {}, has sign-in {}, signed in {:?})", caps.sync, caps.auth, status.map(|a| a.connected))); }
+                  }
                 });
             }
         }
@@ -6266,6 +6272,11 @@ impl ApplicationHandler for Own {
         let earlier = |a: Option<Instant>, b: Instant| Some(a.map_or(b, |a| a.min(b)));
         if let Some(t) = self.unfocused_since.filter(|_| !self.rested) {
             if t.elapsed() >= REST_AFTER { self.rest(); } else { soonest = earlier(soonest, t + REST_AFTER); }
+        }
+        // the start-up check (sign-ins, stores that sync at start) runs from a frame: an untouched window draws none, so it is woken for that one
+        if let Some(t0) = self.home.as_ref().filter(|h| !h.startup_checked && !no_sync()).and_then(|h| h.startup_at) {
+            let t = t0 + Duration::from_secs(pd_filter::startup_sync::DELAY_SECS);
+            if Instant::now() >= t { if let Some(w) = &self.window { w.request_redraw(); } } else { soonest = earlier(soonest, t); }
         }
         match self.next_wake {
             Some(t) if Instant::now() >= t => { self.next_wake = None; if let Some(w) = &self.window { w.request_redraw(); } }

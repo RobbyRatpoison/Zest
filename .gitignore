@@ -9,6 +9,7 @@
 # personal data: never commit a library, settings or sign-ins
 config.json
 state.json
+sign_ins.json
 theme.json
 games*.db
 games*.db-*

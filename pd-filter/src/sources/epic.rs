@@ -808,6 +808,11 @@ impl LibrarySource for EpicSource {
         crate::store_pages::epic_slug(ns.as_deref().unwrap_or(""), &g.slug).map(|s| format!("https://store.epicgames.com/p/{s}"))
     }
 
+    fn keep_signed_in(&self) -> Option<bool> {
+        let used = self.secret("refresh_token").filter(|_| self.connected())?;
+        // refused while something else renewed it: the token it was refused for is not the saved one any more
+        match self.access_token() { Ok(_) => Some(true), Err(EpicErr::Auth(_)) if self.secret("refresh_token").as_deref() == Some(used.as_str()) => Some(false), Err(_) => None }
+    }
     fn auth_status(&self) -> Result<AuthStatus, String> { Ok(AuthStatus { connected: self.connected(), username: self.connected().then(|| self.secret("display_name")).flatten() }) }
     fn web_login_done(&self) -> Option<serde_json::Value> { Some(serde_json::json!({"kind": "body", "url_contains": "/id/api/redirect", "text_contains": "authorizationCode"})) }
     fn paste_login_kept(&self) -> bool { false }   // the sign-in window works (confirmed live 2026-11-22)

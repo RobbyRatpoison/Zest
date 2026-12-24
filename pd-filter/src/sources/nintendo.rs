@@ -164,7 +164,11 @@ impl NintendoSource {
         // A signed-in session gets the page itself. A signed-out one is redirected to Nintendo's login page, which never answers a
         // script (the request hangs until it times out), so a redirect to it is answered here as "not accepted" without following it.
         match self.http.get_raw(PAGE_URL, &[("Cookie", cookie), ("User-Agent", UA)], Duration::from_secs(20)) {
-            Ok(r) if r.status == 200 => return parse_page(PAGE_URL, 200, &r.body).ok_or_else(|| EXPIRED.to_string()),
+            Ok(r) if r.status == 200 => {
+                let p = parse_page(PAGE_URL, 200, &r.body).ok_or_else(|| EXPIRED.to_string());
+                if p.is_ok() { crate::signins::keep_cookies(&self.config_dir, "nintendo", "cookie", cookie, None, "", &r.header_all("set-cookie")); }
+                return p;
+            }
             Ok(r) if (300..400).contains(&r.status) && r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("location") && v.contains("login")) => return Err(EXPIRED.to_string()),
             _ => {}
         }
@@ -265,6 +269,7 @@ impl LibrarySource for NintendoSource {
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, description: true, store_page_metadata: true, store_page: true, ..Default::default() } }
     fn store_url(&self, g: &GameRef) -> Option<String> { (!g.slug.is_empty()).then(|| format!("https://www.nintendo.com{}", g.slug)) }
 
+    fn keep_signed_in(&self) -> Option<bool> { match self.load_page(&self.cookie()?) { Ok(_) => Some(true), Err(e) if e == EXPIRED => Some(false), Err(_) => None } }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         let c = self.cookie().is_some();
         Ok(AuthStatus { connected: c, username: c.then(|| crate::account::plugin_secret_get(&self.config_dir, "nintendo", "nickname").filter(|n| !n.is_empty()).unwrap_or_else(|| "Nintendo Account".into())) })

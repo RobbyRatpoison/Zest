@@ -321,6 +321,7 @@ impl LibrarySource for XboxSource {
         }
         Err("Xbox / Microsoft Store games can only be uninstalled on Windows and, through Xodus Nexus, on Linux.".into())
     }
+    fn keep_signed_in(&self) -> Option<bool> { self.refresh_session() }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         if self.str_of("xsts_token").is_none() { return Ok(AuthStatus { connected: false, username: None }); }
         // asked each time the dialog opens, as PlayDate's status route did: a refused login shows as signed out

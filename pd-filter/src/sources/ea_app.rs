@@ -487,6 +487,11 @@ impl LibrarySource for EaSource {
         Ok(super::platform_rows(&cx.db, appids).into_iter().map(|(id, pid, _)| (id, dates.get(&pid).copied())).collect())
     }
 
+    fn keep_signed_in(&self) -> Option<bool> {
+        self.get("access_token")?;
+        if self.token().is_some() { return Some(true); }
+        (!self.connected()).then_some(false)   // still holding the means to renew: EA was only out of reach
+    }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         let ok = self.connected();
         Ok(AuthStatus { connected: ok, username: ok.then(|| self.get("display_name").unwrap_or_else(|| "EA Account".into())) })

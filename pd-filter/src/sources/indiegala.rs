@@ -144,7 +144,12 @@ impl IndiegalaSource {
     }
     /// True = the library page loaded for this session; False = it was refused (a login page); None = could not tell.
     fn check(&self, cookie: &str) -> Option<bool> {
-        let (r, url) = self.fetch(LIBRARY_URL, cookie, 15).ok()?;
+        // asked without following redirects first: only that answer shows the cookies the site sends again
+        let raw = self.http.get_raw(LIBRARY_URL, &[("Cookie", &format!("sessionid={cookie}")), ("User-Agent", UA), ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"), ("Accept-Language", "en-US,en;q=0.5")], Duration::from_secs(15)).ok()?;
+        let (r, url) = if raw.status == 200 {
+            if raw.body.contains("profile-private-page-library") { crate::signins::keep_cookies(&self.config_dir, "indiegala", "session_cookie", cookie, Some("sessionid"), "sessionid", &raw.header_all("set-cookie")); }
+            (crate::net::Response { status: 200, retry_after: None, body: raw.body }, LIBRARY_URL.to_string())
+        } else { self.fetch(LIBRARY_URL, cookie, 15).ok()? };
         if r.status != 200 { return None; }
         let ok = !(url.contains("/login") || !r.body.contains("profile-private-page-library"));
         // a connection made before the name was read (it said "Connected") learns it now
@@ -244,6 +249,7 @@ impl LibrarySource for IndiegalaSource {
         Ok(super::platform_rows(&cx.db, appids).into_iter().map(|(id, pid, _)| (id, by_id.get(pid.as_str()).copied())).collect())
     }
 
+    fn keep_signed_in(&self) -> Option<bool> { self.check(&self.cookie()?) }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         let Some(cookie) = self.cookie() else { return Ok(AuthStatus { connected: false, username: None }) };
         // asked each time the dialog opens, as PlayDate's status route did: a refused cookie shows as signed out

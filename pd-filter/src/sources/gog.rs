@@ -421,6 +421,12 @@ impl LibrarySource for GogSource {
         let dir = g.install_path.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| format!("{} is not installed.", g.name))?;
         Ok(Action::RemoveInstall { delete: crate::installdir::is_inside(std::path::Path::new(dir), &self.dir()), dir: dir.to_string() })
     }
+    fn keep_signed_in(&self) -> Option<bool> {
+        if !self.has_tokens() { return None; }
+        let saved = || self.section().get("refresh_token").cloned();
+        let used = saved();
+        match self.access_token() { Ok(_) => Some(true), Err(GogErr::Auth(_)) if saved() == used => Some(false), Err(_) => None }
+    }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         if !self.has_tokens() { return Ok(AuthStatus { connected: false, username: None }); }
         let name = self.section().get("username").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(String::from);

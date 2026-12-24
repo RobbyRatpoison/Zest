@@ -72,10 +72,11 @@ impl LibrarySource for BattleNetSource {
         self.auth_status()
     }
     fn account_login(&self) -> Option<AccountLogin> { Some(AccountLogin { label: "Battle.net account".into(), url: acct::login_url(), done: acct::login_done() }) }
+    fn keep_signed_in(&self) -> Option<bool> { acct::still_signed_in(self.http.as_ref(), &self.config_dir, true) }
     fn account_status(&self) -> Option<AuthStatus> {
-        let Some(jar) = acct::saved_cookies(&self.config_dir) else { return Some(AuthStatus { connected: false, username: None }) };
+        if acct::saved_cookies(&self.config_dir).is_none() { return Some(AuthStatus { connected: false, username: None }); }
         // offline reads as still connected: only a real "signed out" answer disconnects
-        let ok = acct::Session::new(self.http.as_ref(), jar).check_connection().unwrap_or(true);
+        let ok = acct::still_signed_in(self.http.as_ref(), &self.config_dir, false).unwrap_or(true);
         Some(AuthStatus { connected: ok, username: ok.then(|| acct::saved_battletag(&self.config_dir).unwrap_or_else(|| "Battle.net Account".into())) })
     }
     fn account_complete(&self, value: &str) -> Result<Option<String>, String> { acct::save_login(self.http.as_ref(), &self.config_dir, value).map(Some) }

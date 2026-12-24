@@ -161,8 +161,13 @@ pub fn bundle_order(html: &str, bundle_id: &str, bundle_name: &str, content_ids:
 }
 
 /// `GET /api/auth/session-status`: Some(true) signed in, Some(false) signed out, None when Humble did not say.
-pub fn session_status(http: &dyn Http, cookie: &str) -> Option<bool> {
-    let r = http.get("https://www.humblebundle.com/api/auth/session-status", &[("Cookie", cookie), ("User-Agent", UA), ("Accept", "application/json")], Duration::from_secs(20)).ok()?;
+pub fn session_status(http: &dyn Http, cookie: &str) -> Option<bool> { session_answer(http, cookie).0 }
+/// The same, with the cookies Humble sent again.
+pub fn session_answer(http: &dyn Http, cookie: &str) -> (Option<bool>, Vec<String>) {
+    let Ok(r) = http.get_raw("https://www.humblebundle.com/api/auth/session-status", &[("Cookie", cookie), ("User-Agent", UA), ("Accept", "application/json")], Duration::from_secs(20)) else { return (None, vec![]) };
+    (read_session_status(&r), r.header_all("set-cookie").into_iter().map(String::from).collect())
+}
+fn read_session_status(r: &crate::net::Raw) -> Option<bool> {
     if r.status == 401 || r.status == 403 { return Some(false); }
     if r.status != 200 { return None; }
     let v: Value = serde_json::from_str(&r.body).ok()?;
@@ -250,7 +255,7 @@ mod tests {
             if u.ends_with("session-status") { return Ok(Response { status: 200, retry_after: None, body: r#"{"status":"authenticated"}"#.into() }); }
             Ok(Response { status: 200, retry_after: None, body: if u.ends_with("a1.js") { r#"x=createServerReference)("607622c68ed0fa8a71acd7ff343f9f3366703af38e",c,void 0,f,"filterUserLibrary")"#.into() } else { "nothing here".into() } })
         }
-        fn get_raw(&self, _u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<Raw, NetError> { Ok(Raw { status: 200, headers: vec![], body: page() }) }
+        fn get_raw(&self, u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<Raw, NetError> { if u.ends_with("session-status") { return Ok(Raw { status: 200, headers: vec![], body: r#"{"status":"authenticated"}"#.into() }); } Ok(Raw { status: 200, headers: vec![], body: page() }) }
     }
     #[test] fn the_action_is_discovered_and_a_session_is_checked() {
         assert_eq!(discover_action(&Site, "c").unwrap(), "607622c68ed0fa8a71acd7ff343f9f3366703af38e");

@@ -142,6 +142,11 @@ pub trait LibrarySource: Send + Sync {
 
     /// Sign-in (only for a source whose `caps().auth` is true). A built-in source keeps its token where PlayDate's plugin did (`config.json[platform]`).
     fn auth_status(&self) -> Result<AuthStatus, String> { Err(format!("{} has no sign-in", self.label())) }
+    /// The daily check (`signins.rs`): asks the store whether the saved sign-in still works, renewing it where the store does that. Some(false) = the store refused it; None = nothing
+    /// saved, or no answer (offline), which must never read as signed out.
+    fn keep_signed_in(&self) -> Option<bool> { None }
+    /// When the sign-in ends (unix time), for a store that says so itself; a cookie's end is kept by `signins.rs`.
+    fn sign_in_ends(&self) -> Option<i64> { None }
     /// When this store's login page can be shown in `zest-login`'s window: what finishes the sign-in (the helper's `done`). What the window returns is what `auth_complete` takes from the
     /// paste box. None = the paste flow only (the store needs steps a window cannot follow, or its bot check refuses an embedded browser).
     fn web_login_done(&self) -> Option<serde_json::Value> { None }
@@ -441,6 +446,17 @@ mod tests {
         println!("record: {:?}", crate::status::record(&dir, "epic_games", &st));
         let back = crate::status::load(&dir);
         println!("saved at: {:?}  (now {now})", back.get("epic_games").map(|s| s.at));
+    }
+    /// The daily check against real accounts, for the stores named in `ZEST_STORES` (comma separated), on a COPY of the data folder (`ZEST_REAL_DIR`) with the real keyring, where a renewed
+    /// sign-in is saved. Leave out stores whose token changes with every renewal (Epic, GOG, EA, Xbox) while Zest runs: it still holds the old one.
+    #[test] #[ignore] fn real_keep_signed_in() {
+        let dir = std::path::PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));
+        if let Some(v) = crate::secrets::platform_vault() { crate::secrets::install(v); }
+        let reg = Registry::builtin_with(&dir, &dir.join("games_0.db"));
+        for id in std::env::var("ZEST_STORES").expect("ZEST_STORES").split(',') {
+            let s = reg.get(id).expect("a store"); let good = s.keep_signed_in();
+            println!("{id}: good={good:?} ends={:?} status={:?}", s.sign_in_ends().or_else(|| crate::signins::ends(&dir, id)), s.auth_status().map(|a| a.connected));
+        }
     }
     /// What each store says about being signed in, on a COPY of the data folder (`ZEST_REAL_DIR`): the start-up sync only queues a store that says connected.
     #[test] #[ignore] fn real_auth_statuses() {

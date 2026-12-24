@@ -368,6 +368,7 @@ impl LibrarySource for AmazonSource {
         Ok(Action::RemoveInstall { delete: self.games_dir().map_or(false, |d| crate::installdir::is_inside(std::path::Path::new(dir), &d)), dir: dir.to_string() })
     }
 
+    fn keep_signed_in(&self) -> Option<bool> { self.str_of("access_token")?; self.check() }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         let connected = self.str_of("access_token").is_some() || self.nile_file("library.json").is_some();
         // asked each time the dialog opens, as PlayDate's status route did: a refused login shows as signed out

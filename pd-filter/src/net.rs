@@ -178,7 +178,7 @@ pub fn parse_retry_after(val: &str) -> Option<f64> {
     parse_http_date(v).map(|t| ((t - now) as f64).max(0.0))
 }
 
-fn parse_http_date(v: &str) -> Option<i64> {
+pub fn parse_http_date(v: &str) -> Option<i64> {
     // "Sun, 06 Nov 1994 08:49:37 GMT"
     const M: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
     let parts: Vec<&str> = v.split(|c: char| c == ' ' || c == ',').filter(|p| !p.is_empty()).collect();

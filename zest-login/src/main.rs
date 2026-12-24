@@ -79,9 +79,13 @@ fn jars_value(jars: &[Jar], have: &[Vec<(String, String)>], grace_over: bool) ->
 enum Ev { Page { url: String, text: String }, Probe { url: String, text: String }, Url(String), /// The page's Cancel button or the controller's B (Game Mode has no title bar to close with).
     Cancel }
 
-fn out(ok: bool, key: &str, v: &str) -> ! {
+fn out(ok: bool, key: &str, v: &str) -> ! { out_ends(ok, key, v, None) }
+/// `out`, with when the sign-in's cookie runs out (unix time), if that is known.
+fn out_ends(ok: bool, key: &str, v: &str, ends: Option<i64>) -> ! {
     trace(&format!("finished: ok={ok} {key} ({} characters{})", v.chars().count(), if ok { String::new() } else { format!(": {v}") }));   // a failure's reason is a message; a value only has its length
-    println!("{}", serde_json::json!({ "ok": ok, key: v }));
+    let mut line = serde_json::json!({ "ok": ok, key: v });
+    if let Some(e) = ends { line["ends"] = e.into(); }
+    println!("{line}");
     std::process::exit(if ok { 0 } else { 1 });
 }
 
@@ -99,6 +103,12 @@ fn page_done(done: &Done, url: &str, text: &str) -> Option<String> {
         }
         Done::Cookies { .. } | Done::Jars { .. } => None,
     }
+}
+/// When the one cookie asked for (`name` or `prefix*`) runs out; None for several, for the whole jar, or for one without an end.
+fn end_of(names: &[String], ends: &[(String, Option<i64>)]) -> Option<i64> {
+    let [name] = names else { return None };
+    let hit = |n: &str| match name.strip_suffix('*') { Some("") => false, Some(p) => n.starts_with(p), None => n == name };
+    ends.iter().filter(|(n, _)| hit(n)).filter_map(|(_, e)| *e).min()
 }
 /// A Cookie header (`a=b; c=d`) or, for one wanted name without `header`, just that cookie's value; None until every wanted name is present and non-empty.
 /// `names == ["*"]` takes the whole jar instead: a JSON object `{name: value}` of every non-empty cookie, once one of them starts with `need_prefix` (when given).
@@ -250,13 +260,21 @@ fn main() {
             if v.is_some() && matches!(&done_now, Done::Cookies { observe: true, .. }) { if !observed.replace(true) { trace("  satisfied here (observe only: the window stays open)"); } return None; }
             v
         };
+        // the answer, with the end of the one cookie that was asked for; the log gets every cookie's name and how many days it lasts
+        let finish = |done: &Done, v: &str| -> ! {
+            let Done::Cookies { url, names, .. } = done else { out(true, "value", v) };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let ends: Vec<(String, Option<i64>)> = webview.cookies_for_url(url).map(|l| l.into_iter().map(|c| (c.name().to_string(), c.expires_datetime().map(|t| t.unix_timestamp()))).collect()).unwrap_or_default();
+            trace(&format!("  cookies last (days): {:?}", ends.iter().map(|(n, e)| format!("{n} {}", e.map_or("until closed".into(), |e| ((e - now) / 86400).to_string()))).collect::<Vec<_>>()));
+            out_ends(true, "value", v, end_of(names, &ends).filter(|e| *e > now))
+        };
         match event {
             Event::UserEvent(Ev::Url(u)) => out(true, "value", &u),
             Event::UserEvent(Ev::Probe { url, text }) => {
                 if let Done::Cookies { probe_contains: Some(want), .. } = &done_now {
                     authed = text.split_whitespace().collect::<String>().contains(want.as_str());
                     current_url = url.clone();
-                    if authed { if let Some(v) = check_cookies(&current_url, authed) { out(true, "value", &v); } }
+                    if authed { if let Some(v) = check_cookies(&current_url, authed) { finish(&done_now, &v); } }
                 }
             }
             Event::UserEvent(Ev::Page { url, text }) => {
@@ -274,7 +292,7 @@ fn main() {
                     let next = if let Done::Cookies { then: Some(t), .. } = &done_now { Some((t.url.clone(), t.done.clone())) } else { None };
                     match next {
                         Some((u, d)) => { trace(&format!("  signed in; now asking {} for the token", bare(&u))); done_now = d; current_url.clear(); let _ = webview.load_url(&u); }
-                        None => { trace("  done"); out(true, "value", &v); }
+                        None => { trace("  done"); finish(&done_now, &v); }
                     }
                 }
             }
@@ -285,7 +303,7 @@ fn main() {
                     let next = if let Done::Cookies { then: Some(t), .. } = &done_now { Some((t.url.clone(), t.done.clone())) } else { None };
                     match next {
                         Some((u, d)) => { trace(&format!("  signed in; now asking {} for the token", bare(&u))); done_now = d; current_url.clear(); let _ = webview.load_url(&u); }
-                        None => out(true, "value", &v),
+                        None => finish(&done_now, &v),
                     }
                 }
             }
@@ -348,6 +366,11 @@ mod tests {
         assert_eq!(page_done(&d, "https://www.epicgames.com/id/api/redirect?clientId=x", " {\"authorizationCode\":\"zz\"} \n"), Some("{\"authorizationCode\":\"zz\"}".into()));
         assert_eq!(page_done(&d, "https://www.epicgames.com/id/login", "authorizationCode"), None, "the text on the wrong page does not count");
         assert_eq!(page_done(&d, "https://www.epicgames.com/id/api/redirect", "please wait"), None);
+    }
+    #[test] fn the_end_of_the_one_wanted_cookie_is_found() {
+        let e = vec![("sid".to_string(), Some(5)), ("ory_session_x".to_string(), Some(9)), ("bare".to_string(), None)];
+        assert_eq!((end_of(&["sid".into()], &e), end_of(&["ory_session_*".into()], &e), end_of(&["bare".into()], &e)), (Some(5), Some(9), None));
+        assert_eq!((end_of(&["*".into()], &e), end_of(&["sid".into(), "bare".into()], &e)), (None, None), "which one counts is not known");
     }
     #[test] fn a_cookie_address_names_its_site() {
         assert_eq!(site_of("https://accounts.nintendo.com/"), "nintendo.com");

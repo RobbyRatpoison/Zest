@@ -7,6 +7,13 @@ Read every version's changes in Zest.
 
 ### New
 - Changelog in the menu's Help lists what changed in every version.
+- Zest checks your store sign-ins once a day and renews the ones that can be renewed, so they last longer.
+- Zest tells you when a store has signed you out, or is about to. Game Sources shows until when a sign-in lasts, if the store says so.
+
+### Other stores
+- Fixed stores set to sync when Zest starts waiting until you moved the mouse.
+- Battle.net account: fixed showing as signed out after half an hour.
+- PlayStation: the sign-in steps now say how to get the full 60 days.
 
 ### Gamepad
 - Fixed What's New not scrolling with a controller.

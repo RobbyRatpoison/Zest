@@ -16,7 +16,9 @@ pub fn helper_path() -> Option<PathBuf> {
 /// Show `url` in a sign-in window until `done` (see the helper's spec) is met: the value, or why there is none. Blocks until the window finishes; call it off the UI thread.
 pub fn run(helper: &std::path::Path, title: &str, url: &str, done: &serde_json::Value, timeout_secs: u64) -> Result<String, String> { run_as(helper, title, url, done, timeout_secs, None) }
 /// `run`, presenting the window as the given browser (a store whose bot check refuses the embedded browser's own name).
-pub fn run_as(helper: &std::path::Path, title: &str, url: &str, done: &serde_json::Value, timeout_secs: u64, user_agent: Option<&str>) -> Result<String, String> {
+pub fn run_as(helper: &std::path::Path, title: &str, url: &str, done: &serde_json::Value, timeout_secs: u64, user_agent: Option<&str>) -> Result<String, String> { run_ends(helper, title, url, done, timeout_secs, user_agent).map(|(v, _)| v) }
+/// `run_as`, with the moment the sign-in's cookie runs out when the window was asked for one cookie and that cookie has an end.
+pub fn run_ends(helper: &std::path::Path, title: &str, url: &str, done: &serde_json::Value, timeout_secs: u64, user_agent: Option<&str>) -> Result<(String, Option<i64>), String> {
     let mut spec = serde_json::json!({ "title": title, "url": url, "timeout_secs": timeout_secs, "done": done });
     if let Some(ua) = user_agent { spec["user_agent"] = serde_json::json!(ua); }
     let spec = spec.to_string();
@@ -29,8 +31,9 @@ pub fn run_as(helper: &std::path::Path, title: &str, url: &str, done: &serde_jso
     let result = parse_output(&String::from_utf8_lossy(&out.stdout));
     if let Ok(t) = std::fs::read_to_string(&trace_file) { let mut last = ""; for l in t.lines().filter(|l| { let new = *l != last; last = *l; new }).take(80) { crate::net::log(&format!("sign-in window ({title}): {l}")); } let _ = std::fs::remove_file(&trace_file); }
     crate::net::log(&format!("sign-in window ({title}): {}", match &result { Ok(v) => format!("gave an answer of {} characters", v.chars().count()), Err(e) => format!("no answer: {e}") }));
-    result
+    result.map(|v| (v, parse_ends(&String::from_utf8_lossy(&out.stdout))))
 }
+fn parse_ends(stdout: &str) -> Option<i64> { serde_json::from_str::<serde_json::Value>(stdout.lines().rev().find(|l| l.trim_start().starts_with('{'))?).ok()?["ends"].as_i64() }
 /// The helper's one line of JSON: the value, or a message for the player.
 pub fn parse_output(stdout: &str) -> Result<String, String> {
     let line = stdout.lines().rev().find(|l| l.trim_start().starts_with('{')).ok_or("The sign-in window could not open here (it printed nothing). Use Sign in in browser instead.")?;
@@ -54,6 +57,7 @@ mod tests {
         assert!(parse_output("{\"ok\":false,\"error\":\"closed\"}").unwrap_err().contains("closed"));
         assert!(parse_output("{\"ok\":false,\"error\":\"timeout\"}").unwrap_err().contains("too long"));
         assert!(parse_output("{\"ok\":false,\"error\":\"the web view could not start: x\"}").unwrap_err().contains("in browser"));
+        assert_eq!((parse_ends("x\n{\"ok\":true,\"value\":\"v\",\"ends\":1800000000}"), parse_ends("{\"ok\":true,\"value\":\"v\"}")), (Some(1_800_000_000), None));
         assert!(parse_output("").is_err());
         assert!(parse_output("{\"ok\":true,\"value\":\"\"}").is_err(), "an empty value is not a sign-in");
     }

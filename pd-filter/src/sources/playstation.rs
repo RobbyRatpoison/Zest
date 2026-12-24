@@ -239,7 +239,9 @@ impl PlaystationSource {
             self.set("refresh_token", Some(rt));
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
             let life = body.get("refresh_token_expires_in").and_then(|e| e.as_i64().or_else(|| e.as_str()?.parse().ok())).unwrap_or(0) as f64;
-            self.set("refresh_expires", Some(&format!("{}", now + life)));
+            // Sony counts the 60 days from the sign-in in the browser: neither a renewal nor a new NPSSO from the same browser sign-in moves the end (seen 2026-11-25: signed in again, same end)
+            let ends = (life > 0.0).then(|| format!("{}", now + life));
+            self.set("refresh_expires", ends.as_deref());
         }
     }
     fn access_token(&self) -> Result<String, PsnErr> {
@@ -369,6 +371,8 @@ impl LibrarySource for PlaystationSource {
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, description: true, store_page_metadata: true, store_page: true, purchase_dates: true, ..Default::default() } }
     fn store_url(&self, g: &GameRef) -> Option<String> { (!g.slug.is_empty()).then(|| format!("https://store.playstation.com/en-us/{}", g.slug)) }
 
+    fn keep_signed_in(&self) -> Option<bool> { self.check_connection() }
+    fn sign_in_ends(&self) -> Option<i64> { self.secret("refresh_token")?; self.secret("refresh_expires")?.parse::<f64>().ok().map(|e| e as i64).filter(|e| *e > 0) }
     fn auth_status(&self) -> Result<AuthStatus, String> {
         if self.secret("refresh_token").is_none() { return Ok(AuthStatus { connected: false, username: None }); }
         if self.check_connection() == Some(false) { return Ok(AuthStatus { connected: false, username: None }); }
@@ -381,6 +385,7 @@ impl LibrarySource for PlaystationSource {
     // Signing in goes through the browser: SIGN IN WITH BROWSER, or pasting the ssocookie text.
     fn auth_begin(&self) -> Result<AuthBegin, String> {
         Ok(AuthBegin { url: "https://ca.account.sony.com/api/v1/ssocookie".into(), placeholder: "Paste the text of that page here".into(), instructions: vec![
+            "A sign-in lasts up to 60 days, counted from when you signed in to PlayStation in your browser. If you are signed in there already, sign out first to get all of it.".into(),
             "Sign in to PlayStation in your browser, then open the page that opens now (it shows a short line of text starting with {\"npsso\":).".into(),
             "Copy all of that text and paste it below. Only the refresh token Sony gives back is kept; the NPSSO itself is not stored.".into()] })
     }
@@ -572,6 +577,15 @@ mod behaviour {
         s.auth_disconnect().unwrap();
         assert!(!config_text(&d).contains("RT1"));
         assert_eq!(s.auth_status().unwrap(), AuthStatus { connected: false, username: None });
+    }
+    #[test] fn the_end_sony_gives_is_kept_and_none_is_made_up() {
+        let (s, _, d) = setup("ends", site(), true);
+        assert_eq!(s.sign_in_ends(), None);
+        assert_eq!(s.keep_signed_in(), Some(true));
+        let left = s.sign_in_ends().unwrap() - crate::signins::now(); assert!((5_183_900..=5_184_000).contains(&left), "{left}");
+        s.remember(&json!({"access_token": "AT", "refresh_token": "RT1", "expires_in": 3600}));
+        assert_eq!(s.sign_in_ends(), None, "an answer without an end does not mean it ended just now");
+        s.auth_disconnect().unwrap(); assert_eq!(s.keep_signed_in(), None); let _ = d;
     }
     #[test] fn a_rejected_login_saves_nothing_and_says_why() {
         let (s, _, d) = setup("reject1", Site { good_npsso: false, ..site() }, false);
