@@ -264,7 +264,9 @@ fn main() {
         let finish = |done: &Done, v: &str| -> ! {
             let Done::Cookies { url, names, .. } = done else { out(true, "value", v) };
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            let ends: Vec<(String, Option<i64>)> = webview.cookies_for_url(url).map(|l| l.into_iter().map(|c| (c.name().to_string(), c.expires_datetime().map(|t| t.unix_timestamp()))).collect()).unwrap_or_default();
+            // the whole jar was asked for: its cookies can sit on sibling addresses that a lookup for one address leaves out
+            let jar = if names.iter().any(|n| n == "*") { webview.cookies().map(|l| l.into_iter().filter(|c| c.domain().map_or(true, |d| d.contains(site_of(url)))).collect()) } else { webview.cookies_for_url(url) };
+            let ends: Vec<(String, Option<i64>)> = jar.map(|l| l.into_iter().map(|c| (c.name().to_string(), c.expires_datetime().map(|t| t.unix_timestamp()))).collect()).unwrap_or_default();
             trace(&format!("  cookies last (days): {:?}", ends.iter().map(|(n, e)| format!("{n} {}", e.map_or("until closed".into(), |e| ((e - now) / 86400).to_string()))).collect::<Vec<_>>()));
             out_ends(true, "value", v, end_of(names, &ends).filter(|e| *e > now))
         };
