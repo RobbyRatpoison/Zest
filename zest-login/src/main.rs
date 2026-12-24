@@ -27,6 +27,9 @@ fn ten_minutes() -> u64 { 600 }
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Done {
     Url { contains: String },
+    /// What a page keeps in its local storage: the first entry on a page under `origin` that is a JSON object holding every one of `need`, with `also` (names that may sit in other
+    /// entries) added. The answer is a JSON object of just those names.
+    Storage { origin: String, need: Vec<String>, #[serde(default)] also: Vec<String> },
     /// The page's text on a matching address; with `token_len` the answer is the first run of exactly that many letters and digits instead (a page that shows a key), and `text_contains` may be empty.
     Body { url_contains: String, #[serde(default)] text_contains: String, #[serde(default)] token_len: Option<usize>,
         /// On a matching address, click the first link or button with exactly this text (a page that hides the key behind a View button).
@@ -76,7 +79,7 @@ fn jars_value(jars: &[Jar], have: &[Vec<(String, String)>], grace_over: bool) ->
     Some(serde_json::Value::Object(out).to_string())
 }
 
-enum Ev { Page { url: String, text: String }, Probe { url: String, text: String }, Url(String), /// The page's Cancel button or the controller's B (Game Mode has no title bar to close with).
+enum Ev { Page { url: String, text: String }, Probe { url: String, text: String }, Url(String), Storage(String), /// The page's Cancel button or the controller's B (Game Mode has no title bar to close with).
     Cancel }
 
 fn out(ok: bool, key: &str, v: &str) -> ! { out_ends(ok, key, v, None) }
@@ -101,8 +104,18 @@ fn page_done(done: &Done, url: &str, text: &str) -> Option<String> {
             if !(url.contains(url_contains.as_str()) && text.contains(text_contains.as_str())) { return None; }
             match token_len { Some(n) => token_of_len(text, *n), None => Some(text.trim().to_string()) }
         }
-        Done::Cookies { .. } | Done::Jars { .. } => None,
+        Done::Cookies { .. } | Done::Jars { .. } | Done::Storage { .. } => None,
     }
+}
+/// `entries` = a JSON list of a page's storage values (each a string). See `Done::Storage`.
+fn storage_value(entries: &str, need: &[String], also: &[String]) -> Option<String> {
+    let all: Vec<serde_json::Value> = serde_json::from_str::<Vec<String>>(entries).ok()?.iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
+    let has = |o: &serde_json::Value, n: &str| o[n].as_str().is_some_and(|s| !s.is_empty());
+    let main = all.iter().find(|o| need.iter().all(|n| has(o, n)))?;
+    let mut answer = serde_json::Map::new();
+    for n in need { answer.insert(n.clone(), main[n].clone()); }
+    for n in also { if let Some(o) = std::iter::once(main).chain(&all).find(|o| has(o, n)) { answer.insert(n.clone(), o[n].clone()); } }
+    Some(serde_json::Value::Object(answer).to_string())
 }
 /// When the one cookie asked for (`name` or `prefix*`) runs out; None for several, for the whole jar, or for one without an end.
 fn end_of(names: &[String], ends: &[(String, Option<i64>)]) -> Option<i64> {
@@ -141,7 +154,7 @@ fn main() {
     };
     let spec: Spec = serde_json::from_str(&raw).unwrap_or_else(|e| out(false, "error", &format!("bad spec: {e}")));
     trace(&format!("start: {} ({}), looking for {}", spec.title, bare(&spec.url), match &spec.done { Done::Url { contains } => format!("an address with {contains:?}"), Done::Body { url_contains, text_contains, .. } => format!("{text_contains:?} on an address with {url_contains:?}"),
-        Done::Cookies { names, url_contains, url_not_contains, .. } => format!("cookies {names:?} (address must contain {url_contains:?}, not {url_not_contains:?})"), Done::Jars { jars, .. } => format!("cookies at {} addresses", jars.len()) }));
+        Done::Cookies { names, url_contains, url_not_contains, .. } => format!("cookies {names:?} (address must contain {url_contains:?}, not {url_not_contains:?})"), Done::Jars { jars, .. } => format!("cookies at {} addresses", jars.len()), Done::Storage { origin, need, .. } => format!("{need:?} in the page's storage at {origin}") }));
     if !(spec.url.starts_with("https://") || spec.url.starts_with("http://")) { out(false, "error", "the address must be http(s)"); }
     // before GTK and the web view start: the web engine's processes read this when they are launched
     #[cfg(target_os = "linux")]
@@ -198,16 +211,22 @@ fn main() {
             setInterval(function () { try { var ps = navigator.getGamepads ? navigator.getGamepads() : []; var b = false; for (var i = 0; i < ps.length; i++) { if (ps[i] && ps[i].buttons[1] && ps[i].buttons[1].pressed) b = true; }
                 if (b && !held) quit(); held = b; } catch (e) {} }, 100);
         })();"# } else { "" };
+    // only pages of the wanted site have their storage read
+    let storage = if let Done::Storage { origin, .. } = &spec.done { format!(r#"
+        (function () {{ if (location.origin !== {}) return; var last = '';
+            setInterval(function () {{ try {{ var a = []; for (var i = 0; i < localStorage.length; i++) a.push(localStorage.getItem(localStorage.key(i)) || ''); var t = JSON.stringify(a);
+                if (t !== last) {{ last = t; window.ipc.postMessage(JSON.stringify({{ storage: t }})); }} }} catch (e) {{}} }}, 700); }})();"#, serde_json::json!(origin)) } else { String::new() };
     let (p1, p2, done_nav) = (proxy.clone(), proxy.clone(), spec.done.clone());
     let mut builder = WebViewBuilder::new()
         .with_url(&spec.url)
         .with_incognito(true)
-        .with_initialization_script(&format!("{}{report}{cancel}", match &spec.done { Done::Body { click: Some(t), url_contains, .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(url_contains)), Done::Cookies { click: Some(t), click_on: Some(u), .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(u)), _ => String::new() }))
+        .with_initialization_script(&format!("{}{report}{cancel}{storage}", match &spec.done { Done::Body { click: Some(t), url_contains, .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(url_contains)), Done::Cookies { click: Some(t), click_on: Some(u), .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(u)), _ => String::new() }))
         .with_navigation_handler(move |url| { if let Done::Url { .. } = &done_nav { if page_done(&done_nav, &url, "").is_some() { let _ = p1.send_event(Ev::Url(url.clone())); } } true })
         .with_ipc_handler(move |req| {
             let body = req.body();
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
                 if let Some(d) = v["dbg"].as_str() { trace(&format!("  page note: {d}")); return; }
+                if let Some(t) = v["storage"].as_str() { let _ = p2.send_event(Ev::Storage(t.to_string())); return; }
                 if v["cancel"].as_bool() == Some(true) { let _ = p2.send_event(Ev::Cancel); return; }
                 if let Some(t) = v["probe"].as_str() { let _ = p2.send_event(Ev::Probe { url: v["u"].as_str().unwrap_or("").to_string(), text: t.to_string() }); return; }
                 let _ = p2.send_event(Ev::Page { url: v["u"].as_str().unwrap_or("").to_string(), text: v["t"].as_str().unwrap_or("").to_string() }); }
@@ -272,6 +291,7 @@ fn main() {
         };
         match event {
             Event::UserEvent(Ev::Url(u)) => out(true, "value", &u),
+            Event::UserEvent(Ev::Storage(t)) => if let Done::Storage { need, also, .. } = &done_now { if let Some(v) = storage_value(&t, need, also) { trace("  done"); out(true, "value", &v); } },
             Event::UserEvent(Ev::Probe { url, text }) => {
                 if let Done::Cookies { probe_contains: Some(want), .. } = &done_now {
                     authed = text.split_whitespace().collect::<String>().contains(want.as_str());
@@ -348,6 +368,13 @@ fn bare(url: &str) -> String { url.split(['?', '#']).next().unwrap_or(url).to_st
 mod tests {
     use super::*;
 
+    #[test] fn a_pages_storage_gives_only_the_wanted_names() {
+        let n = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let e = serde_json::json!(["plain text", "{\"rememberMeTicket\":\"R\"}", "{\"ticket\":\"T\",\"sessionId\":\"S\",\"email\":\"x@y\"}"]).to_string();
+        let v: serde_json::Value = serde_json::from_str(&storage_value(&e, &n(&["ticket", "sessionId"]), &n(&["rememberMeTicket", "userId"])).unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"ticket": "T", "sessionId": "S", "rememberMeTicket": "R"}));
+        assert!(storage_value("[\"{\\\"ticket\\\":\\\"\\\"}\"]", &n(&["ticket"]), &[]).is_none() && storage_value("junk", &n(&["ticket"]), &[]).is_none());
+    }
     #[test]
     fn the_dmabuf_renderer_is_off_only_for_nvidia_on_x11() {
         let with = |vars: &'static [(&str, &str)]| move |n: &str| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
