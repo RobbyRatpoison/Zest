@@ -2,7 +2,7 @@
 
 ![Zest's Home page: shelves of game covers around a clock](docs/screenshots/home.jpg)
 
-A local game library manager for people who take their backlog seriously. (ZEST = Zest Enhances Spare Time.)
+A local game library manager for people who take their backlog seriously.
 
 **Runs natively on Linux, Windows, macOS and the Steam Deck, with full controller support.**
 
