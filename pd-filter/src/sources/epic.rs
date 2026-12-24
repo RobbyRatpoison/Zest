@@ -1113,7 +1113,8 @@ mod behaviour {
             Ok(c.get(rest).map_or((404, vec![]), |b| (200, b.clone())))
         }
         fn get(&self, u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<Response, NetError> {
-            if u == ASSETS_URL { return r(200, json!([("G", "g"), ("D1", "d1"), ("D2", "d2"), ("D3", "d3"), ("O", "o")].iter().map(|(app, c)| json!({"namespace": "ns", "catalogItemId": c, "appName": app, "buildVersion": self.built(app).map_or("", |b| b.0)})).chain([json!({"namespace": "ns", "catalogItemId": "d1", "appName": "D1Entitlement", "buildVersion": ""})]).collect::<Vec<_>>())); }
+            // the same list for every platform: a Mac asks for its own builds first
+            if u.replace("/Mac?", "/Windows?") == ASSETS_URL { return r(200, json!([("G", "g"), ("D1", "d1"), ("D2", "d2"), ("D3", "d3"), ("O", "o")].iter().map(|(app, c)| json!({"namespace": "ns", "catalogItemId": c, "appName": app, "buildVersion": self.built(app).map_or("", |b| b.0)})).chain([json!({"namespace": "ns", "catalogItemId": "d1", "appName": "D1Entitlement", "buildVersion": ""})]).collect::<Vec<_>>())); }
             if u.contains("/bulk/items") { let m = |t: &str, g: &str| json!({"title": t, "mainGameItem": {"id": g}}); return r(200, json!({"d1": m("Maps", "g"), "d2": {"title": "Hats", "mainGameItemList": [{"id": "g"}]}, "d3": m("Unlock", "g"), "o": m("Other game's", "z")})); }
             if u.starts_with(super::super::epic_install::ASSETS_V2) {
                 let app = u.split("/app/").nth(1).unwrap().split('/').next().unwrap(); let (v, m, _) = self.built(app).unwrap();

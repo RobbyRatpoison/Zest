@@ -462,7 +462,9 @@ mod tests {
         let get = |c: &Cdn, build: &str, cancel: bool| { let n = AtomicU64::new(0); download_dlc(c, &|| Ok("u".into()), &d, &Dlc { offer: "OFB-A:1".into(), name: "X".into(), build: build.into() }, &|| cancel && n.fetch_add(1, Ordering::SeqCst) > 0, &mut |_, _| {}) };
         // cancelled: the game's files stay, the DLC's and the folders it made go
         assert_eq!(get(&cdn(&files), "b1", true).unwrap_err(), "Cancelled");
-        assert!(!d.join("addins").exists() && !d.join("Data").exists() && d.join("data/shared.txt").is_file() && !dlc_state(&d, "OFB-A:1").exists());
+        // by the names in the folder: on Windows and Mac "Data" also finds "data"
+        let named = |n: &str| std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name() == n);
+        assert!(!named("addins") && !named("Data") && d.join("data/shared.txt").is_file() && !dlc_state(&d, "OFB-A:1").exists());
         // the setup program is the DLC's, not the game's that its file seems to name; a folder spelled another way is the same folder
         let step = get(&cdn(&files), "b1", false).unwrap().unwrap();
         assert_eq!(step, (PathBuf::from("addins/x/__Installer/Touchup.exe"), "pdlcinstall -pdlcInstallPath \"{installLocation}\"".to_string()));
