@@ -228,7 +228,7 @@ pub fn show(ui: &mut Ui, ps: &mut PickState, data: &mut HomeData, t: &Theme, hov
         ui.set_width(col_w - 3.0 * rem - 2.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("PICK 6").size((w * 0.025).clamp(1.4 * rem, 2.0 * rem)).strong().color(crate::ui_kit::heading()));
-            ui.label(RichText::new("Let Zest choose your next six games.").size(0.9 * rem).color(MUTED()));
+            ui.label(RichText::new("Let Zest help you choose your next game.").size(0.9 * rem).color(MUTED()));
         });
         ui.add_space(0.4 * rem);
         ui.separator();
