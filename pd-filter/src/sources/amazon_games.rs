@@ -38,7 +38,7 @@ pub(super) fn b64url(b: &[u8]) -> String {
     o
 }
 fn sha256(b: &[u8]) -> Vec<u8> { ring::digest::digest(&ring::digest::SHA256, b).as_ref().to_vec() }
-pub(super) fn random(n: usize) -> Result<Vec<u8>, String> { use ring::rand::SecureRandom; let mut v = vec![0u8; n]; ring::rand::SystemRandom::new().fill(&mut v).map_err(|_| "No source of randomness".to_string())?; Ok(v) }
+pub(crate) fn random(n: usize) -> Result<Vec<u8>, String> { use ring::rand::SecureRandom; let mut v = vec![0u8; n]; ring::rand::SystemRandom::new().fill(&mut v).map_err(|_| "No source of randomness".to_string())?; Ok(v) }
 fn to_i64(v: &Value) -> Option<i64> { match v { Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)), Value::String(s) => s.trim().parse().ok(), _ => None } }
 
 // ---------------------------------------------------------------- pure helpers (checked against the Python)

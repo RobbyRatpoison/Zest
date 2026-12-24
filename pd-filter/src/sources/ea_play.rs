@@ -352,7 +352,7 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<(), String> {
     Ok(())
 }
 /// The same start through a shell that takes `env` from a file only this user can read, and deletes it.
-fn with_env_file(a: crate::sources::Action, file: &Path, env: &[(String, String)]) -> Result<crate::sources::Action, String> {
+pub(crate) fn with_env_file(a: crate::sources::Action, file: &Path, env: &[(String, String)]) -> Result<crate::sources::Action, String> {
     let crate::sources::Action::Spawn { program, args, dir, env: own } = a else { return Err("nothing to start".into()) };
     let text: String = env.iter().map(|(k, v)| format!("export {k}='{}'\n", v.replace('\'', "'\\''"))).collect();
     let _ = std::fs::remove_file(file);

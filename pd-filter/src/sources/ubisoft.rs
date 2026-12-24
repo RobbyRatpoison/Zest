@@ -2,22 +2,26 @@
 //! descriptor of every game on the signed-in account in one binary file (`AppData/Local/Ubisoft Game Launcher/cache/configuration/configurations`): a flat protobuf byte stream
 //! of records (install id, launch id, YAML text). The "sign-in" is the Wine prefix the client is installed in (on Linux); Windows reads `%LOCALAPPDATA%`. Install state comes
 //! from each game's registry install-dir key in the prefix's `.reg` files; launch, install and uninstall are `uplay://` links, which need the numeric launch id (a GUID is ignored).
-//! Not built: the account API sync (its login is blocked by the vendor's bot detection) and with it name repair through the products API and richer metadata.
+//! The other way, without the launcher: the user signs in on Ubisoft's page in Zest's window (`ubisoft_account.rs`), which lists what the account owns; Zest then downloads games
+//! itself (`ubisoft_install.rs`, when chosen in Game Sources) and starts them (`ubisoft_play.rs`).
 use super::rockstar::{parse_prefix_input, prefix_setting, wine_user_dir};
-use super::{Action, AuthBegin, AuthStatus, Caps, GameRef, InstalledRow, Launch, LibrarySource, SourceCtx};
+use super::{AccountLogin, Action, AuthBegin, AuthStatus, Caps, GameRef, GameUpdate, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
 use crate::importer::GameRecord;
-use crate::net::Cancel;
+use crate::net::{log, Cancel, Http};
+use crate::ubisoft_account::{self as account, Owned, Session, UbiErr};
+use crate::ubisoft_install as install;
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 const THUMB_CDN: &str = "https://static3.cdn.ubi.com/orbit/uplay_launcher_3_0/assets/";
 const CONFIG_SUBPATH: &str = "AppData/Local/Ubisoft Game Launcher/cache/configuration/configurations";
 /// Every game Ubisoft Connect installs lives under its own `games` folder: a process running from there is a game, not the launcher.
 const GAME_PATH_MARKER: &str = "/ubisoft game launcher/games/";
 
-pub struct UbisoftSource { config_dir: PathBuf, db: PathBuf }
+pub struct UbisoftSource { http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf, renewing: Mutex<()> }
 
 /// One game's descriptor from the cache.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -231,7 +235,77 @@ pub fn open_envelope(env: &Envelope<'_>, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl UbisoftSource {
-    pub fn new(config_dir: PathBuf, db: PathBuf) -> Self { UbisoftSource { config_dir, db } }
+    pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { UbisoftSource { http, config_dir, db, renewing: Mutex::new(()) } }
+    // ---- the account, and games Zest downloads itself
+    /// Starting a game needs its messages passed out of Wine; on Windows the launcher itself is there, and a Mac has not been tried.
+    const NATIVE: bool = cfg!(target_os = "linux");
+    fn saved_session(&self) -> Option<Session> { Session::from_json(&serde_json::from_str(&crate::account::plugin_secret_get(&self.config_dir, "ubisoft", "account_session")?).ok()?) }
+    fn save_session(&self, s: Option<&Session>) -> Result<(), String> { crate::account::plugin_secret_set(&self.config_dir, "ubisoft", "account_session", s.map(|s| s.to_json().to_string()).as_deref()).map_err(|_| "Could not save the sign-in".to_string()) }
+    /// A session good for at least half an hour, renewed first when needed (asks Ubisoft).
+    fn session(&self) -> Result<Session, UbiErr> {
+        let _one = self.renewing.lock().unwrap_or_else(|p| p.into_inner());   // each renewal replaces what the next one needs
+        let s = self.saved_session().ok_or(UbiErr::Auth("Sign in to your Ubisoft account in Game Sources first.".into()))?;
+        let now = crate::signins::now(); if s.ends > now + 1800 { return Ok(s); }
+        let n = account::renew(&*self.http, &s, now)?; self.save_session(Some(&n)).map_err(UbiErr::Other)?; Ok(n)
+    }
+    fn native_on(&self) -> bool { Self::NATIVE && crate::installdir::plugin_flag(&self.config_dir, "ubisoft", "native_install").unwrap_or(false) }
+    fn native_dir(&self) -> PathBuf { crate::installdir::games_dir(&self.config_dir, "ubisoft", crate::installdir::default_dir("Ubisoft Games", "Ubisoft Games")) }
+    fn native_prefix(&self, appid: i64) -> PathBuf { self.native_dir().join(".prefixes").join(appid.to_string()) }
+    fn native_game(g: &GameRef) -> Option<(PathBuf, install::Marker)> { let d = PathBuf::from(g.install_path.as_deref().filter(|p| !p.is_empty())?); install::read_marker(&d).map(|m| (d, m)) }
+    /// What the store has for a game now: the account's entry, its build's list of files, the addresses, and which parts belong to this account.
+    #[allow(clippy::type_complexity)]
+    fn build_of(&self, g: &GameRef) -> Result<(Owned, Vec<u8>, install::Manifest, install::Addresses, Vec<u64>), String> {
+        let s = self.session().map_err(UbiErr::text)?; let (d, own, all) = account::open_owned(&s).map_err(UbiErr::text)?;
+        let o = all.iter().filter(|o| o.is_game()).find(|o| parse_entry(o.product, o.uplay, o.config.as_bytes()).is_some_and(|e| Self::key(&e) == g.platform_id)).cloned().ok_or_else(|| format!("Ubisoft has no download of {} for this account", g.name))?;
+        if !o.manifest.bytes().all(|b| b.is_ascii_alphanumeric()) { return Err("Ubisoft's name for the build was not readable.".into()); }
+        let a = install::Addresses::over(s, o.product, d, own).map_err(UbiErr::text)?;
+        let u = a.of(&[format!("manifests/{}.manifest", o.manifest)])?.into_iter().next().flatten().ok_or("Ubisoft gave no list of the game's files")?;
+        let b = match self.http.get_bytes(&u, &[], Duration::from_secs(60)) { Ok((200, b)) => b, Ok((c, _)) => return Err(format!("Ubisoft's download server answered {c}")), Err(_) => return Err("Ubisoft's download server did not answer".into()) };
+        let m = install::read_manifest(&b)?;
+        Ok((o, b, m, a, all.iter().map(|o| o.product).collect()))
+    }
+    fn native_install(&self, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
+        let name = &g.name; let prefix = self.native_prefix(g.appid);
+        if crate::wine::prefix_in_use(&prefix) { return Err(format!("{name} is running. Close it first.")); }
+        crate::wine::resolve_system()?;
+        progress(&format!("{name}: asking Ubisoft for the download"), 0, 0);
+        let (o, bytes, m, addresses, owned) = self.build_of(g)?;
+        if let Some(why) = install::unsupported(&m) { return Err(why.into()); }
+        let dir = Self::native_game(g).map(|x| x.0).unwrap_or_else(|| super::folder::install_folder(&self.db, &self.native_dir(), g.appid, &g.name, &g.appname));
+        crate::installdir::check_writable(&dir)?;
+        let before = install::read_marker(&dir).and_then(|_| install::kept_manifest(&dir)); let fresh = before.is_none();
+        log(&format!("Ubisoft install: {name:?} into {}", dir.display())); let t = std::time::Instant::now();
+        // the files games need first: without them the big download would be for nothing
+        install_files(&*self.http, &self.native_dir(), &prefix, cancel, progress)?;
+        let files = install::wanted(&m, &owned, install::LANGUAGE);
+        match install::download(&*self.http, &|p| addresses.of(p), &dir, &o.manifest, &files, before.as_ref(), &|| cancel.is_set(), &mut |a, b| progress(&format!("Downloading {name}: {}", super::folder::progress_of(a, b)), a, b)) {
+            Ok(()) => log(&format!("Ubisoft install: {name:?} downloaded in {} s", t.elapsed().as_secs())),
+            // a cancel removes what was downloaded (never an installed game); any other stop keeps it, so installing again continues
+            Err(e) if e == "Cancelled" => { if fresh { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
+            Err(e) => return Err(format!("{e}. Install again to continue where it stopped.")),
+        }
+        progress(&format!("{name}: running the game's own setup (this can take a few minutes)"), 0, 0);
+        let plan = install::plan(&o.config, &m);
+        let (asked, note) = match crate::ubisoft_play::set_up(&prefix, &dir, o.product, &m, &plan) { Ok(a) => (a, None), Err(e) => { log(&format!("Ubisoft install: {name:?}: {e}")); (None, Some(format!("Installed {name}, but {e}. It may not start."))) } };
+        let (exe, args) = match (asked, &plan.exe) { (Some(a), _) => a, (None, Some(e)) => (e.clone(), plan.args.clone()),
+            // nothing says it: the best guess, which the person can change (Set executable)
+            _ => (super::folder::executable_in(&dir, g.executable.as_deref()).ok_or_else(|| format!("{name} was downloaded, but Zest found no program to start"))?, plan.args.clone()) };
+        log(&format!("Ubisoft install: {name:?} starts with {exe:?}"));
+        install::finish(&dir, &install::Marker { product: o.product, uplay: o.uplay, build: o.manifest.clone(), exe: exe.clone(), args, folder: plan.folder, chunks: install::wanted_chunks(&m, &owned, install::LANGUAGE) }, &bytes)?;
+        Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(exe), note })
+    }
+    /// Starts a game Zest downloaded, through a process of Zest's own that answers the game while it runs (`ubisoft_play.rs`).
+    fn native_launch(&self, g: &GameRef, dir: &Path) -> Result<Launch, String> {
+        let prefix = self.native_prefix(g.appid);
+        if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
+        crate::wine::resolve_system()?;
+        let session = self.session().map_err(UbiErr::text)?;
+        let order = crate::ubisoft_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), session };
+        let me = std::env::current_exe().map_err(|e| format!("Zest could not find its own program: {e}"))?;
+        let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ubi-play".into()], dir: None, env: vec![(crate::ubisoft_play::ORDER_VAR.to_string(), Some(order.to_text()))] };
+        Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {}...", g.name)), spawn]), record: true })
+    }
+
     fn prefix(&self) -> Option<PathBuf> { prefix_setting(&self.config_dir, "ubisoft") }
     /// The cache file: `%LOCALAPPDATA%` on Windows, else inside the prefix's user folder.
     fn config_path(&self) -> Option<PathBuf> {
@@ -269,24 +343,52 @@ impl UbisoftSource {
     fn launch_id(&self, platform_id: &str) -> String { self.entries().into_iter().find(|e| e.space_id == platform_id).map(|e| e.launch_id).filter(|l| !l.is_empty() && l != "0").unwrap_or_else(|| platform_id.to_string()) }
     fn send(&self, url: String) -> Result<Action, String> {
         if !cfg!(unix) || cfg!(target_os = "macos") { return Ok(Action::OpenUrl(url)); }
-        let prefix = self.prefix().ok_or("Ubisoft Connect not set up. Give its Wine prefix in Game Sources.")?;
+        let prefix = self.prefix().ok_or("Ubisoft Connect is not set up. In Game Sources, install it or turn on \"Download games with Zest\".")?;
         // Ubisoft Connect's window will not take a link while it runs under Wine: end the session and start fresh (it re-forwards the link on startup), unless a game is running
         crate::wine::protocol_action(&url, &prefix, true, &[], &|procs| procs.iter().any(|(_, a)| a.replace('\\', "/").to_lowercase().contains(GAME_PATH_MARKER))
             .then(|| "A Ubisoft game is currently running. Close it before launching, installing or uninstalling a different game.".to_string()))
     }
 }
 
+/// Ubisoft's own files, kept beside the games for every game's prefix.
+fn install_files(http: &dyn Http, games: &Path, prefix: &Path, cancel: &Cancel, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), String> { crate::ubisoft_play::place_runtime(http, &games.join(".prefixes/ubisoft-files"), prefix, cancel, progress) }
+
 impl LibrarySource for UbisoftSource {
     fn id(&self) -> &str { "ubisoft" }
     fn label(&self) -> &str { "Ubisoft Connect" }
-    fn caps(&self) -> Caps { Caps { auth: true, sync: true, launch: true, uninstall: true, installed_scan: true, art: true, ..Default::default() } }
+    fn caps(&self) -> Caps { Caps { auth: true, sync: true, launch: true, uninstall: true, installed_scan: true, art: true, install: self.native_on(), ..Default::default() } }
 
     fn auth_status(&self) -> Result<AuthStatus, String> {
         // signed in = Ubisoft Connect has saved a game list (it does so only once an account is signed in there)
-        let ok = self.has_cache();
-        Ok(AuthStatus { connected: ok, username: None })
+        let account = self.saved_session();
+        Ok(AuthStatus { connected: self.has_cache() || account.is_some(), username: account.map(|s| s.name).filter(|n| !n.is_empty()) })
     }
-    fn sign_in_hint(&self) -> Option<&'static str> { Some("Ubisoft's website login cannot be used from an app: sign in inside Ubisoft Connect, then SYNC LIBRARY will find your games.") }
+    fn sign_in_hint(&self) -> Option<&'static str> { Some("Use SIGN IN TO ACCOUNT below, or sign in inside Ubisoft Connect. SYNC LIBRARY then finds your games.") }
+    fn account_login(&self) -> Option<AccountLogin> { Some(AccountLogin { label: "Ubisoft account".into(), url: account::LOGIN_URL.into(), done: account::login_done() }) }
+    fn account_status(&self) -> Option<AuthStatus> { let s = self.saved_session(); Some(AuthStatus { connected: s.is_some(), username: s.map(|s| s.name).filter(|n| !n.is_empty()) }) }
+    fn account_complete(&self, value: &str) -> Result<Option<String>, String> {
+        let s = account::sign_in(&*self.http, value, crate::signins::now()).map_err(UbiErr::text)?; self.save_session(Some(&s))?; Ok(Some(s.name).filter(|n| !n.is_empty()))
+    }
+    fn account_disconnect(&self) -> Result<(), String> { self.save_session(None) }
+    fn keep_signed_in(&self) -> Option<bool> {
+        self.saved_session()?;
+        match self.session() { Ok(_) => Some(true), Err(UbiErr::Auth(_)) => Some(false), Err(_) => None }
+    }
+    fn native_install_choice(&self) -> Option<bool> { Self::NATIVE.then(|| self.native_on()) }
+    fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ubisoft", "native_install", on) }
+    fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
+    fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> { self.native_install(g, progress, cancel) }
+    fn updates_itself(&self, g: &GameRef) -> bool { g.installed && self.native_on() && Self::native_game(g).is_some() }
+    /// A newer build, or a part of the same build the account did not own before (DLC bought since).
+    fn update_available(&self, g: &GameRef) -> Result<Option<GameUpdate>, String> {
+        let Some((dir, k)) = Self::native_game(g) else { return Ok(None) };
+        let (o, _, m, _, owned) = self.build_of(g)?; let chunks = install::wanted_chunks(&m, &owned, install::LANGUAGE);
+        if o.manifest == k.build && chunks == k.chunks { return Ok(None); }
+        let was = install::kept_manifest(&dir); let old: HashMap<&str, &Vec<install::Slice>> = was.iter().flat_map(|w| w.chunks.iter().filter(|c| k.chunks.contains(&c.id))).flat_map(|c| &c.files).map(|f| (f.path.as_str(), &f.slices)).collect();
+        let bytes = install::wanted(&m, &owned, install::LANGUAGE).iter().filter(|f| old.get(f.path.as_str()) != Some(&&f.slices)).map(|f| f.size).sum();
+        let v = |m: &install::Manifest| m.game_version.clone();
+        Ok(Some(GameUpdate { from: was.as_ref().map(v).unwrap_or_default(), to: v(&m), bytes }))
+    }
     fn auth_begin(&self) -> Result<AuthBegin, String> {
         Ok(AuthBegin { url: String::new(), placeholder: "Full path of the Wine prefix Ubisoft Connect is installed in".into(), instructions: vec![
             "Zest reads Ubisoft Connect's own game list from its cache: it needs the folder (the Wine prefix) the client is installed in.".into(),
@@ -309,28 +411,33 @@ impl LibrarySource for UbisoftSource {
 
     fn sync(&self, _cx: &SourceCtx, sink: &mut dyn FnMut(Vec<GameRecord>), cancel: &Cancel) -> Result<usize, String> {
         if cancel.is_set() { return Ok(0); }
-        if !self.has_cache() { return Err("Ubisoft Connect launcher not installed, or never signed in".into()); }
-        let all = parse_configurations(&self.cache_bytes().ok_or("Could not read Ubisoft Connect's game list (its newer encrypted cache could not be opened)")?);
+        // what the account owns, and what the launcher's own list has (either may be missing)
+        let from_account = match self.saved_session() { None => None, Some(_) => Some(self.session().and_then(|s| account::open_owned(&s)).map(|(_, _, l)| l.into_iter().filter(|o| o.is_game()).filter_map(|o| parse_entry(o.product, o.uplay, o.config.as_bytes())).collect::<Vec<_>>())) };
+        let mut all = match from_account {
+            Some(Err(e)) if !self.has_cache() => return Err(e.text()), Some(Err(e)) => { log(&format!("Ubisoft sync: the account's list is missing: {}", e.text())); vec![] } Some(Ok(l)) => l,
+            None if !self.has_cache() => return Err("Sign in to your Ubisoft account, or sign in inside Ubisoft Connect".into()), None => vec![] };
+        if self.has_cache() { match self.cache_bytes() { Some(b) => { let have: std::collections::HashSet<String> = all.iter().map(|e| Self::key(e).to_string()).collect(); all.extend(parse_configurations(&b).into_iter().filter(|e| !have.contains(Self::key(e)))); }
+            None if all.is_empty() => return Err("Could not read Ubisoft Connect's game list (its newer encrypted cache could not be opened)".into()), None => {} } }
         // a game cross-linked from another store (Steam) cannot be installed or launched by Ubisoft Connect and duplicates a game owned there
         let recs: Vec<GameRecord> = all.iter().filter(|e| !e.name.is_empty() && !(e.space_id.is_empty() && e.launch_id.is_empty()) && e.third_party_platform.is_none()).map(|e| GameRecord {
             platform_id: Self::key(e).to_string(), name: e.name.clone(), slug: Some(slugify(&e.name)).filter(|s| !s.is_empty()), ..Default::default() }).collect();
         let n = recs.len();
-        crate::net::log(&format!("Ubisoft sync: {n} games from the client's cache"));
+        crate::net::log(&format!("Ubisoft sync: {n} games"));
         sink(recs);
         Ok(n)
     }
 
     fn installed_scan(&self) -> Option<Vec<InstalledRow>> {
         let c = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        let mut st = c.prepare("SELECT platform_id FROM games WHERE platform = 'ubisoft' AND platform_id IS NOT NULL").ok()?;
-        let ids: Vec<String> = st.query_map([], |r| r.get::<_, String>(0)).ok()?.flatten().collect();
+        let mut st = c.prepare("SELECT platform_id, COALESCE(install_path,'') FROM games WHERE platform = 'ubisoft' AND platform_id IS NOT NULL").ok()?;
+        let ids: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
         // no prefix or no cache: nothing can be installed, so stale flags are cleared (as PlayDate)
         let mut dirs: HashMap<String, PathBuf> = HashMap::new();
         if let (Some(prefix), true) = (self.prefix(), self.has_cache()) {
             let reg = load_registry(&prefix);
             for e in self.entries() { if let Some(d) = e.registry_key.as_deref().and_then(|k| resolve_install_dir(&prefix, &reg, k)) { dirs.insert(Self::key(&e).to_string(), d); } }
         }
-        Some(ids.into_iter().map(|id| match dirs.get(&id) { Some(d) => InstalledRow { installed: true, install_path: Some(d.to_string_lossy().to_string()), platform_id: id }, None => InstalledRow { installed: false, install_path: Some(String::new()), platform_id: id } }).collect())
+        Some(ids.into_iter().map(|(id, path)| if !path.is_empty() && install::read_marker(Path::new(&path)).is_some() { InstalledRow { installed: true, install_path: None, platform_id: id } } else { match dirs.get(&id) { Some(d) => InstalledRow { installed: true, install_path: Some(d.to_string_lossy().to_string()), platform_id: id }, None => InstalledRow { installed: false, install_path: Some(String::new()), platform_id: id } } }).collect())
     }
 
     fn art_urls(&self, g: &GameRef) -> Vec<(String, String)> {
@@ -341,6 +448,7 @@ impl LibrarySource for UbisoftSource {
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         let pid = g.platform_id.trim();
         if pid.is_empty() { return Err("Game has no space ID: try syncing again".into()); }
+        if let Some((dir, _)) = Self::native_game(g).filter(|_| g.installed) { return self.native_launch(g, &dir); }
         let id = self.launch_id(pid);
         let url = if g.installed { format!("uplay://launch/{id}/0") } else { format!("uplay://install/{id}") };
         Ok(Launch { action: self.send(url)?, record: g.installed })
@@ -348,6 +456,7 @@ impl LibrarySource for UbisoftSource {
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
         let pid = g.platform_id.trim();
         if pid.is_empty() { return Err("Game has no space ID: try syncing again".into()); }
+        if let Some((dir, _)) = Self::native_game(g) { return Ok(Action::RemoveInstall { delete: crate::installdir::is_inside(&dir, &self.native_dir()), dir: dir.to_string_lossy().to_string() }); }
         self.send(format!("uplay://uninstall/{}", self.launch_id(pid)))
     }
 }
@@ -366,7 +475,7 @@ mod tests {
     #[test] #[ignore] fn real_ubisoft_cache_opens() {
         let d = tmpdir("real"); let pfx = crate::installdir::home().join(".local/share/PlayDate/ubisoft");
         std::fs::write(d.join("config.json"), serde_json::json!({"launchers": {"ubisoft": {"prefix": pfx.to_string_lossy()}}}).to_string()).unwrap();
-        let s = UbisoftSource::new(d.clone(), d.join("games_1.db"));
+        let s = UbisoftSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), d.join("games_1.db"));
         let e = s.entries();
         let named: Vec<&Entry> = e.iter().filter(|x| !x.name.is_empty() && x.third_party_platform.is_none()).collect();
         println!("entries {} named-and-not-cross-linked {}; first: {:?}", e.len(), named.len(), named.iter().take(6).map(|x| x.name.as_str()).collect::<Vec<_>>());
@@ -392,7 +501,7 @@ mod tests {
         std::fs::write(user.join("cache/configuration/configurations.vdat"), &vdat).unwrap();
         std::fs::write(user.join(format!("store/{key_id}.bin")), crate::wine_dpapi::tests::hex(crate::wine_dpapi::tests::BLOB)).unwrap();
         std::fs::write(d.join("config.json"), serde_json::json!({"launchers": {"ubisoft": {"prefix": pfx.to_string_lossy()}}}).to_string()).unwrap();
-        let s = UbisoftSource::new(d.clone(), d.join("games_1.db"));
+        let s = UbisoftSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), d.join("games_1.db"));
         assert!(s.has_cache() && s.auth_status().unwrap().connected, "an encrypted cache counts as signed in");
         let got = s.entries(); let want = parse_configurations(&plain);
         assert!(!want.is_empty() && got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| a.name == b.name && a.space_id == b.space_id));
@@ -421,6 +530,32 @@ mod tests {
             assert_eq!(dir, w["dir"].as_str().unwrap(), "{k:?}");
         }
     }
+    /// The whole way through the source with the real account (`real_ubisoft_library` signed in before): ZEST_UBI_ID (platform id), ZEST_UBI_GAMES (games folder), and to start it ZEST_UBI_ME (a built zest program).
+    #[test] #[ignore] fn real_ubisoft_native() {
+        let games = PathBuf::from(std::env::var("ZEST_UBI_GAMES").unwrap()); let id = std::env::var("ZEST_UBI_ID").unwrap(); let d = tmpdir("live"); crate::net::set_logger(|m| println!("{m}"));
+        std::fs::write(d.join("config.json"), "{}").unwrap(); let s = UbisoftSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), d.join("games_1.db"));
+        s.save_session(Some(&account::tests::real_session())).unwrap(); s.set_native_install(true).unwrap(); crate::installdir::set_games_dir(&d, "ubisoft", &games.to_string_lossy()).unwrap();
+        let mut l = vec![]; println!("sync: {:?}", s.sync(&cx(&d), &mut |r| l.extend(r), &Cancel::new())); let r = l.iter().find(|r| r.platform_id == id).unwrap();
+        let mut g = GameRef { appid: 1000 + id.bytes().map(i64::from).sum::<i64>(), name: r.name.clone(), platform: "ubisoft".into(), platform_id: id, slug: String::new(), appname: String::new(), installed: false, install_path: None, executable: None };
+        let t = std::time::Instant::now(); let mut last = 0;
+        let i = s.install(&cx(&d), &g, &mut |m, _, _| if t.elapsed().as_secs() / 5 > last { last = t.elapsed().as_secs() / 5; println!("  {m}") }, &Cancel::new()); println!("install ({} s): {i:?}", t.elapsed().as_secs());
+        if let Ok(i) = &i { g.installed = true; g.install_path = Some(i.install_path.clone()); println!("update: {:?}", s.update_available(&g));
+            if let (Ok(me), Ok(Launch { action: Action::Many(a), .. })) = (std::env::var("ZEST_UBI_ME"), s.launch(&g)) { if let Some(Action::Spawn { args, env, .. }) = a.last() { let mut c = std::process::Command::new(me); c.args(args); for (k, v) in env { c.env(k, v.as_deref().unwrap_or("")); } println!("play: {:?}", c.status()); } } }
+        std::fs::remove_dir_all(&d).unwrap(); assert!(i.is_ok());
+    }
+    #[test] fn a_game_zest_downloaded_is_zests_own_business() {
+        let d = tmpdir("native"); let s = UbisoftSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), d.join("games_1.db"));
+        assert!(!s.caps().install && s.games_dir().is_none(), "off until chosen"); s.set_native_install(true).unwrap(); assert_eq!(s.caps().install, UbisoftSource::NATIVE);
+        crate::installdir::set_plugin_flag(&d, "ubisoft", "native_install", true).unwrap();
+        let dir = d.join("Game"); std::fs::create_dir_all(&dir).unwrap(); std::fs::write(dir.join(install::MARKER), r#"{"product": 5, "uplay": 5, "build": "B", "exe": "g.exe", "args": "", "chunks": [0]}"#).unwrap();
+        let c = rusqlite::Connection::open(d.join("games_1.db")).unwrap(); c.execute_batch("CREATE TABLE games (platform TEXT, platform_id TEXT, install_path TEXT)").unwrap();
+        c.execute("INSERT INTO games VALUES ('ubisoft', '5', ?1), ('ubisoft', '6', '/gone')", [dir.to_string_lossy()]).unwrap();
+        assert_eq!(s.installed_scan().unwrap(), [InstalledRow { platform_id: "5".into(), installed: true, install_path: None }, InstalledRow { platform_id: "6".into(), installed: false, install_path: Some(String::new()) }]);
+        let g = GameRef { appid: 1, name: "G".into(), platform: "ubisoft".into(), platform_id: "5".into(), slug: String::new(), appname: String::new(), installed: true, install_path: Some(dir.to_string_lossy().into()), executable: None };
+        // a folder outside the games folder is only forgotten, never deleted
+        assert_eq!(s.uninstall(&g).unwrap(), Action::RemoveInstall { dir: dir.to_string_lossy().into(), delete: false });
+        std::fs::remove_dir_all(&d).unwrap();
+    }
     #[test] fn a_broken_record_is_skipped_and_the_scan_resyncs() {
         let good = raw_entries(&std::fs::read(here().join("data/ubisoft_configurations")).unwrap());
         let mut data = vec![0xFFu8, 0xFF, 0x08, 0x01];   // junk before the first record
@@ -438,8 +573,8 @@ mod tests {
         std::fs::copy(here().join("data/ubisoft_configurations"), &cache).unwrap();
         let want = golden()["entries"].as_array().unwrap().clone();
         let db = d.join("games_1.db");
-        let s = UbisoftSource::new(d.clone(), db.clone());
-        assert!(!s.auth_status().unwrap().connected && s.sync(&cx(&d), &mut |_| {}, &Cancel::new()).unwrap_err().contains("never signed in"));
+        let s = UbisoftSource::new(Arc::new(crate::net::UreqHttp::new()), d.clone(), db.clone());
+        assert!(!s.auth_status().unwrap().connected && s.sync(&cx(&d), &mut |_| {}, &Cancel::new()).unwrap_err().contains("Sign in to your Ubisoft account"));
         std::fs::create_dir_all(d.join("empty/drive_c")).unwrap();
         assert!(s.auth_complete(&d.join("empty").to_string_lossy()).unwrap_err().contains("No Ubisoft Connect") && s.auth_complete("x").is_err());
         assert!(s.auth_complete(&pfx.to_string_lossy()).unwrap().connected);
@@ -454,7 +589,7 @@ mod tests {
         let sect = key.rsplit_once('\\').unwrap().0.replace('\\', "\\\\"); let sect = sect.trim_start_matches("HKEY_LOCAL_MACHINE\\\\");
         std::fs::write(pfx.join("system.reg"), format!("WINE REGISTRY Version 2\n\n[{sect}] 1700000000\n\"InstallDir\"=\"C:\\\\Games\\\\Conv\"\n")).unwrap();
         std::fs::create_dir_all(pfx.join("drive_c/Games/Conv")).unwrap();
-        rusqlite::Connection::open(&db).unwrap().execute_batch(&format!("CREATE TABLE games (platform TEXT, platform_id TEXT); INSERT INTO games VALUES ('ubisoft','{cid}'),('ubisoft','nope');")).unwrap();
+        rusqlite::Connection::open(&db).unwrap().execute_batch(&format!("CREATE TABLE games (platform TEXT, platform_id TEXT, install_path TEXT); INSERT INTO games VALUES ('ubisoft','{cid}',NULL),('ubisoft','nope',NULL);")).unwrap();
         let rows = s.installed_scan().unwrap();
         assert_eq!(rows.iter().map(|r| (r.platform_id.as_str(), r.installed)).collect::<Vec<_>>(), vec![(cid.as_str(), true), ("nope", false)]);
         assert_eq!(rows[0].install_path.as_deref(), Some(&*pfx.join("drive_c/Games/Conv").to_string_lossy()));

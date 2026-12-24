@@ -48,7 +48,7 @@ pub struct UreqHttp { agent: ureq::Agent, agent_nr: ureq::Agent, agent_dl: ureq:
 impl UreqHttp {
     pub fn new() -> Self {
         let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-        UreqHttp { agent: ureq::AgentBuilder::new().user_agent(ua).build(), agent_nr: ureq::AgentBuilder::new().user_agent(ua).redirects(0).build(),
+        UreqHttp { agent: ureq::AgentBuilder::new().user_agent(ua).max_idle_connections_per_host(8).build(), agent_nr: ureq::AgentBuilder::new().user_agent(ua).redirects(0).build(),
             agent_dl: ureq::AgentBuilder::new().user_agent(ua).timeout_connect(Duration::from_secs(30)).timeout_read(Duration::from_secs(60)).build() }
     }
 }

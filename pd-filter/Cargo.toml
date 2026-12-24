@@ -18,6 +18,9 @@ cbc = "0.1"
 flate2 = "1"
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 serde_yaml = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+zstd = { version = "0.13", default-features = false }
 lzma-rs = "0.3.0"
 roxmltree = "0.20"
 

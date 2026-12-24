@@ -20,7 +20,7 @@ fn main() {
     std::fs::write(base.join(format!("store/{key_id}.bin")), &blob).unwrap();
     std::env::set_var("LOCALAPPDATA", &root);
     let cfg = root.join("cfg"); std::fs::create_dir_all(&cfg).unwrap();
-    let s = pd_filter::sources::ubisoft::UbisoftSource::new(cfg.clone(), cfg.join("games_1.db"));
+    let s = pd_filter::sources::ubisoft::UbisoftSource::new(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), cfg.clone(), cfg.join("games_1.db"));
     let got = s.cache_bytes();
     let want = pd_filter::sources::ubisoft::parse_configurations(&plain);
     let have = got.as_ref().map(|g| pd_filter::sources::ubisoft::parse_configurations(g)).unwrap_or_default();

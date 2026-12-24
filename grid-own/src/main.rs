@@ -1238,7 +1238,7 @@ impl HomeState {
             A::OpenUrl(u) => open_url(&u),
             A::Spawn { program, args, dir, env } => {
                 // Zest's own helper lives in the sandbox (and starts the game on the host itself)
-                let own = args.first().is_some_and(|a| a == "--ea-play");
+                let own = args.first().is_some_and(|a| a == "--ea-play" || a == "--ubi-play");
                 let sandboxed = pd_filter::sandbox::in_flatpak() && !own;
                 let (prog_run, args_run) = pd_filter::sandbox::wrap(&program, &args, dir.as_deref(), &env, sandboxed);
                 let mut cmd = std::process::Command::new(&prog_run);
@@ -1254,7 +1254,7 @@ impl HomeState {
                         if own { std::thread::spawn(move || {
                             if let Some(e) = child.stderr.take() { use std::io::BufRead; for l in std::io::BufReader::new(e).split(b'\n').map_while(Result::ok) {
                                 let l = String::from_utf8_lossy(&l).to_string();
-                                match l.strip_prefix(EA_PLAY_FAILED) { Some(why) => { pd_filter::net::log(&format!("EA play: {why}")); if let Ok(mut v) = q.lock() { v.push(why.to_string()); } if let Some(c) = &wake { c.request_repaint(); } } None => pd_filter::net::log(&l) }
+                                match l.strip_prefix(EA_PLAY_FAILED) { Some(why) => { pd_filter::net::log(&format!("the game did not start: {why}")); if let Ok(mut v) = q.lock() { v.push(why.to_string()); } if let Some(c) = &wake { c.request_repaint(); } } None => pd_filter::net::log(&l) }
                             } }
                             let _ = child.wait(); }); return; }
                         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1000));
@@ -6591,7 +6591,7 @@ impl ApplicationHandler for Shell {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) { if let Some(o) = self.own.as_mut() { o.about_to_wait(el) } else if let Some(s) = self.setup.as_mut() { s.about_to_wait(el) } }
 }
 
-/// How the `--ea-play` process says why a game did not start.
+/// How the `--ea-play` and `--ubi-play` processes say why a game did not start.
 const EA_PLAY_FAILED: &str = "zest-error: ";
 fn main() {
     // `zest --version`: the self-updater asks a downloaded program this before it swaps anything
@@ -6619,6 +6619,14 @@ fn main() {
         std::env::remove_var(pd_filter::sources::ea_play::ORDER_VAR);
         let r = match order { Some(o) => pd_filter::sources::ea_play::run(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), o), None => Err("nothing to start".into()) };
         if let Err(e) = r { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
+        return;
+    }
+    // `zest --ubi-play`: the same for a Ubisoft game (pd_filter::ubisoft_play)
+    if std::env::args().nth(1).as_deref() == Some("--ubi-play") {
+        pd_filter::net::set_logger(|m| { use std::io::Write; let _ = writeln!(std::io::stderr(), "{m}"); });
+        let order = std::env::var(pd_filter::ubisoft_play::ORDER_VAR).ok().and_then(|o| pd_filter::ubisoft_play::Order::from_text(&o));
+        std::env::remove_var(pd_filter::ubisoft_play::ORDER_VAR);
+        if let Err(e) = order.map_or(Err("nothing to start".to_string()), pd_filter::ubisoft_play::play) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
         return;
     }
     // `zest --zest-watch <exe> <old copy> <data folder> <old pid> <version>`: the update supervisor (pd_filter::selfupdate), started by the old program
