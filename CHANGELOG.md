@@ -3,37 +3,38 @@
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
 ## v2026.12.7
-Sharper covers, and Windows links that open the right page.
+Pick the DLC to install, Epic games without the launcher, and more reliable filters.
+
+### New
+- Linux and Mac: Epic games install without the Epic launcher by default.
+- Linux and Mac: EA games can install and run without the EA App. Turn it on for the EA App in Game Sources. Games that need EA's anti-cheat won't work this way, and newer games with demanding graphics may not run on a Mac.
+- Pick which of your DLC to install with Epic and EA games, or add more later from the game's menu. Works for games installed without the Epic launcher or EA App.
+- Installs cut off by closing Zest continue where they stopped when you open it again.
+- Choose which details List view shows, and in what order, under Settings > Appearance > List View Details. Tags and ProtonDB are new there.
 
 ### Game Cards
 - Covers are sharper on Home, Library and Pick 6.
 
 ### Library
-- List view: wide art for the games on screen is fetched ahead, so it shows right away as you browse.
-- List view: choose which details are shown and in what order (Settings > Appearance > List View Details). Tags and ProtonDB can be added.
-- List view shows a new completion status right after a launch.
-- Last Played shows your local date.
+- List view gets wide art ready for the games on screen, so it shows sooner as you browse.
+- Fixed List view not showing a new completion status when it changes.
+- Fixed dates that could be a day off: they now follow your time zone everywhere, including filters, grouping by year, Playnite imports, CSV exports and the log.
 
 ### Filters
-- A filter with several Game Title rows uses all of them, also when combined with OR or saved.
-- "Is not", "excludes" and "does not contain" keep games that have no value, like games without tags.
-- Playtime under a number includes games with no recorded playtime. Last Played before a date leaves out never-played games.
-- ProtonDB Confidence and the art sources list every value.
-- A tag you typed without pressing Enter counts when you apply or save.
-- Pick 6: custom filters that divide numbers match the Library.
+- Filters with more than one Game Title row now use every row.
+- Fixed filters set to "is not", "excludes" or "does not contain" hiding games that have nothing in that field.
+- Fixed Playtime filters missing games with no recorded playtime, and Last Played filters counting never-played games as played before any date.
+- ProtonDB Confidence and art source filters list all their values.
+- A tag you typed counts even if you didn't press Enter.
+- Pick 6 and the Library now agree on custom SQL filters that divide numbers.
 
-### Other stores
-- Linux and Mac: Epic games install without the Epic launcher by default.
-- Linux: EA games can install without the EA App (experimental, off by default).
-- Linux and Mac: Epic games can include the DLC you own. Pick it when installing, or later with Add DLC in the game's menu.
-- Linux: EA games installed without the EA App can include your DLC the same way.
-- Downloads of 1 GB or more show their progress in GB.
-- An install cut off by closing Zest continues at the next start, where it stopped.
-- EA App: signing in works again, and stays signed in for weeks.
-- EA App: store links work again after EA moved pages.
+### EA App
+- Fixed sign-in and store links, which broke when EA changed its website.
+- Signing in now lasts 60 days instead of 4 hours, and renews itself as you use Zest.
 
 ### Other
-- Windows: Sync SteamGifts Wins opens SteamGifts again, not Documents.
+- Downloads of 1 GB or more show their progress in GB.
+- Windows: links that opened Documents open in your browser again. This fixes Sync SteamGifts Wins.
 
 ## v2026.12.6
 A details page for List view, with wide art and full store descriptions.
