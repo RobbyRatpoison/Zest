@@ -376,6 +376,13 @@ pub fn update_plan(old: &Manifest, new: &Manifest) -> (Vec<String>, u64) {
     (removed, bytes)
 }
 
+/// `update_plan`'s removals without the files another part of the install (the game, a DLC) has too.
+pub fn not_in(files: Vec<String>, others: &[&Manifest]) -> Vec<String> {
+    let key = |s: &str| s.replace('\\', "/").to_lowercase();
+    let kept: std::collections::HashSet<String> = others.iter().flat_map(|m| m.files.iter()).map(|f| key(&f.filename)).collect();
+    files.into_iter().filter(|f| !kept.contains(&key(f))).collect()
+}
+
 /// Deletes the listed files from `root` (only plain files inside it), then any folder they leave empty. Returns how many files went.
 pub fn remove_files(root: &Path, files: &[String]) -> usize {
     let mut n = 0;

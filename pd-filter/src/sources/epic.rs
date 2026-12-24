@@ -2,7 +2,7 @@
 //! credentials, the same ones Legendary uses); the library is the launcher's assets list, each item enriched from the catalog and the store's GraphQL API. Tokens live in
 //! `config.json["epic_games"]` exactly as PlayDate keeps them, so an existing login carries over. Tokens and codes are never logged. Not ported: Wine/launcher setup (a
 //! native Linux launcher exists now), install watching, uninstall, the one-time listing repair of PlayDate's own database, art download (core's job).
-use super::{Action, AuthBegin, AuthStatus, Caps, GameRef, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
+use super::{Action, AuthBegin, AuthStatus, Caps, DlcOffer, GameRef, Installed, InstalledRow, Launch, LibrarySource, SourceCtx};
 use crate::importer::GameRecord;
 use crate::jobs::Update;
 use crate::net::{enc, log, Cancel, Http};
@@ -29,6 +29,29 @@ const EXPIRED: &str = "Epic Games session expired, please connect again.";
 pub const NATIVE_MARKER: &str = ".zest-epic.json";
 /// The installed build's manifest, kept beside the game so an update knows which files the new build dropped.
 pub const NATIVE_MANIFEST: &str = ".zest-epic.manifest";
+/// The manifest of an installed DLC, kept for the same reason.
+fn dlc_manifest(dir: &std::path::Path, app: &str) -> PathBuf { dir.join(format!(".zest-epic-dlc-{}.manifest", app.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>())) }
+/// A DLC the account owns, and how it is asked for. In a game's marker: what is installed.
+#[derive(Clone, Debug, PartialEq, Default)]
+struct Dlc { cid: String, app: String, name: String, version: String }
+impl Dlc {
+    fn read(marker: &Value) -> Vec<Dlc> { marker["dlc"].as_array().into_iter().flatten().map(|d| { let t = |k: &str| sv(d, k).unwrap_or("").to_string(); Dlc { cid: t("catalog_id"), app: t("app_name"), name: t("name"), version: t("build_version") } }).filter(|d| !d.app.is_empty()).collect() }
+    fn write(l: &[Dlc]) -> Value { l.iter().map(|d| json!({"catalog_id": d.cid, "app_name": d.app, "name": d.name, "build_version": d.version})).collect() }
+}
+/// The catalog items of `catalog` that name `game` as their main game, as DLC; `assets` says what each is called and which build is out.
+fn dlc_of(game: &str, assets: &[&Value], catalog: &Value) -> Vec<Dlc> {
+    let mut out: Vec<Dlc> = vec![];
+    for a in assets {
+        let (Some(cid), Some(app)) = (sv(a, "catalogItemId"), sv(a, "appName").filter(|n| !n.is_empty())) else { continue };
+        let Some(e) = catalog.get(cid) else { continue };
+        let main = |m: &Value| sv(m, "id") == Some(game);
+        if cid == game || !(main(&e["mainGameItem"]) || e["mainGameItemList"].as_array().is_some_and(|l| l.iter().any(main))) { continue; }
+        let d = Dlc { cid: cid.into(), app: app.into(), name: sv(e, "title").filter(|t| !t.is_empty()).unwrap_or(app).trim().to_string(), version: sv(a, "buildVersion").unwrap_or("").into() };
+        // an item can have a second asset that is only an entitlement: the one with a build is the download
+        match out.iter_mut().find(|o| o.cid == d.cid) { Some(o) => if o.version.is_empty() { *o = d }, None => out.push(d) }
+    }
+    out
+}
 const EXCHANGE_URL: &str = "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/exchange";
 const OWNERSHIP_URL: &str = "https://ecommerceintegration-public-service-ecomprod02.ol.epicgames.com/ecommerceintegration/api/public/platforms/EPIC/identities";
 
@@ -314,6 +337,83 @@ impl EpicSource {
     }
     /// Starts a game Zest downloaded: the manifest's program with what Epic's launcher would pass (a fresh login code, the ownership token file when the game needs one),
     /// in the game's own Wine prefix (Proton through umu-run when it is there) outside Windows.
+    /// Everything the account owns for one platform, as the launcher lists it.
+    fn assets(&self, platform: &str) -> Result<Vec<Value>, String> {
+        let r = self.api_get(&ASSETS_URL.replace("/Windows?", &format!("/{platform}?")), 20).map_err(|e| e.text())?;
+        serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.as_array().cloned()).filter(|_| r.status == 200).ok_or_else(|| format!("Epic did not list your library (HTTP {})", r.status))
+    }
+    /// The DLC the account owns for a game, for the platform the game is (or would be) installed as.
+    fn owned_dlc(&self, ns: &str, cid: &str, platform: Option<&str>) -> Result<(&'static str, Vec<Dlc>), String> {
+        let order: Vec<&'static str> = match platform { Some(p) => vec![if p == "Mac" { "Mac" } else { "Windows" }], None => super::epic_install::native_platforms(cfg!(target_os = "macos")) };
+        for (i, p) in order.iter().enumerate() {
+            let all = self.assets(p)?;
+            if i + 1 < order.len() && !all.iter().any(|a| sv(a, "catalogItemId") == Some(cid)) { continue; }
+            let mine: Vec<&Value> = all.iter().filter(|a| sv(a, "namespace") == Some(ns) && sv(a, "catalogItemId") != Some(cid)).collect();
+            let mut ids: Vec<&str> = mine.iter().filter_map(|a| sv(a, "catalogItemId")).collect(); ids.sort(); ids.dedup();
+            let mut out = vec![];
+            for chunk in ids.chunks(50) {
+                let r = self.api_get(&Self::catalog_url(ns, chunk, true), 20).map_err(|e| e.text())?;
+                if r.status != 200 { return Err(format!("Epic did not describe the DLC (HTTP {})", r.status)); }
+                out.extend(dlc_of(cid, &mine.iter().copied().filter(|a| sv(a, "catalogItemId").is_some_and(|c| chunk.contains(&c))).collect::<Vec<_>>(), &serde_json::from_str(&r.body).unwrap_or(Value::Null)));
+            }
+            return Ok((p, out));
+        }
+        Ok(("Windows", vec![]))
+    }
+    /// A file from Epic's servers (manifests and chunks).
+    fn cdn_get(&self, u: &str) -> Result<Vec<u8>, String> {
+        let (st, b) = self.http.get_bytes(u, &[("User-Agent", "EpicGamesLauncher/16.0.0")], Duration::from_secs(60)).map_err(|e| e.to_string())?;
+        if st != 200 { return Err(format!("HTTP {st}")); }
+        Ok(b)
+    }
+    /// Brings DLC of an installed game up to date: `wanted` holds new ones and installed ones alike, each checked file by file. `marker` lists what is installed afterwards.
+    /// Returns what went wrong, for the person.
+    fn put_dlc(&self, ns: &str, platform: &str, dir: &std::path::Path, marker: &mut Value, wanted: &[Dlc], progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Option<String> {
+        use super::epic_install as ei;
+        let kept = |p: PathBuf| std::fs::read(p).ok().and_then(|b| ei::parse_manifest(&b).ok());
+        let game = kept(dir.join(NATIVE_MANIFEST));
+        let mut failed: Vec<String> = vec![];
+        for (n, d) in wanted.iter().enumerate() {
+            let of = if wanted.len() > 1 { format!(" (DLC {} of {})", n + 1, wanted.len()) } else { String::new() };
+            let have = Dlc::read(marker);
+            let old = have.iter().any(|h| h.app == d.app).then(|| kept(dlc_manifest(dir, &d.app))).flatten();
+            let others: Vec<ei::Manifest> = have.iter().filter(|h| h.app != d.app).filter_map(|h| kept(dlc_manifest(dir, &h.app))).collect();
+            let rest: Vec<&ei::Manifest> = game.iter().chain(&others).collect();
+            let name = &d.name;
+            progress(&format!("{name}{of}: reading the file list"), 0, 0);
+            let fetch = |u: &str| self.cdn_get(u);
+            let r = self.native_build(platform, ns, &d.cid, &d.app).and_then(|b| ei::fetch_manifest(&b, &fetch).map(|m| (b, m))).and_then(|(b, (m, base, raw))| {
+                let there: u64 = m.files.iter().filter_map(|f| std::fs::metadata(dir.join(f.filename.replace('\\', "/"))).ok().filter(|md| md.len() == f.size())).map(|md| md.len()).sum();
+                crate::installdir::check_disk_space(dir, m.install_size().saturating_sub(there))?;
+                match ei::download(dir, &m, &base, &fetch, &|| cancel.is_set(), &mut |a, t| progress(&format!("Downloading {name}{of}: {}", super::folder::progress_of(a, t)), a, t)) {
+                    Ok(_) => {}
+                    // a cancelled new DLC leaves nothing behind; one that was installed stays as far as it got, and the next update goes on
+                    Err(e) => { if e == "Cancelled" && old.is_none() { ei::remove_files(dir, &ei::not_in(m.files.iter().flat_map(|f| [f.filename.clone(), format!("{}.zest-part", f.filename)]).collect(), &rest)); } return Err(e); }
+                }
+                if let Some(o) = &old { ei::remove_files(dir, &ei::not_in(ei::update_plan(o, &m).0, &rest)); }
+                std::fs::write(dlc_manifest(dir, &d.app), &raw).map_err(|e| format!("Could not finish the install: {e}"))?;
+                Ok(b.build_version)
+            });
+            match r {
+                Ok(version) => {
+                    let mut l = have; l.retain(|h| h.app != d.app); l.push(Dlc { version, ..d.clone() });
+                    marker["dlc"] = Dlc::write(&l);
+                    if let Err(e) = std::fs::write(dir.join(NATIVE_MARKER), serde_json::to_string_pretty(marker).unwrap_or_default()) { failed.push(format!("{name}: {e}")); }
+                    log(&format!("Epic install: DLC {name:?} done"));
+                }
+                Err(e) if e == "Cancelled" => { failed.push(format!("{name} was cancelled")); break; }
+                Err(e) => { log(&format!("Epic install: DLC {name:?}: {e}")); failed.push(format!("{name}: {e}")); }
+            }
+        }
+        (!failed.is_empty()).then(|| failed.join(". "))
+    }
+    /// The installed DLC of a game that has a newer build out.
+    fn stale_dlc(&self, marker: &Value) -> Vec<Dlc> {
+        let have = Dlc::read(marker);
+        if have.is_empty() { return vec![]; }
+        let all = self.assets(if sv(marker, "platform") == Some("Mac") { "Mac" } else { "Windows" }).unwrap_or_default();
+        have.into_iter().filter(|h| all.iter().any(|a| sv(a, "appName") == Some(&h.app) && sv(a, "buildVersion").is_some_and(|v| !v.is_empty() && v != h.version))).collect()
+    }
     fn native_launch(&self, g: &GameRef, dir: &std::path::Path, marker: &Value) -> Result<Launch, String> {
         use super::epic_install as ei;
         let s = |k: &str| marker.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -567,22 +667,80 @@ impl LibrarySource for EpicSource {
         let s = |k: &str| marker.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let platform = if s("platform") == "Mac" { "Mac" } else { "Windows" };
         let build = self.native_build(platform, &s("namespace"), &s("catalog_id"), &s("app_name"))?;
-        if build.build_version.is_empty() || build.build_version == s("build_version") { return Ok(None); }
-        let fetch = |u: &str| -> Result<Vec<u8>, String> {
-            let (st, b) = self.http.get_bytes(u, &[("User-Agent", "EpicGamesLauncher/16.0.0")], Duration::from_secs(60)).map_err(|e| e.to_string())?;
-            if st != 200 { return Err(format!("HTTP {st}")); }
-            Ok(b)
-        };
+        if build.build_version.is_empty() || build.build_version == s("build_version") {
+            // the game is current: is its DLC?
+            let stale = self.stale_dlc(&marker);
+            let Some(first) = stale.first() else { return Ok(None) };
+            let (mut to, mut bytes) = (String::new(), 0);
+            for d in &stale {
+                let b = self.native_build(platform, &s("namespace"), &d.cid, &d.app)?;
+                let (new, _, _) = ei::fetch_manifest(&b, &|u: &str| self.cdn_get(u))?;
+                bytes += match std::fs::read(dlc_manifest(&dir, &d.app)).ok().and_then(|b| ei::parse_manifest(&b).ok()) { Some(old) => ei::update_plan(&old, &new).1, None => new.download_size() };
+                if to.is_empty() { to = b.build_version; }
+            }
+            let more = if stale.len() > 1 { format!(" and {} more DLC", stale.len() - 1) } else { String::new() };
+            return Ok(Some(super::GameUpdate { from: first.version.clone(), to: format!("{to} of {}{more}", first.name), bytes }));
+        }
+        let fetch = |u: &str| self.cdn_get(u);
         let (new, _, _) = ei::fetch_manifest(&build, &fetch)?;
         let bytes = match std::fs::read(dir.join(NATIVE_MANIFEST)).ok().and_then(|b| ei::parse_manifest(&b).ok()) { Some(old) => ei::update_plan(&old, &new).1, None => new.download_size() };
         Ok(Some(super::GameUpdate { from: s("build_version"), to: build.build_version, bytes }))
     }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "epic_games", "native_install", on) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
+    fn has_dlc(&self, g: &GameRef) -> bool { if g.installed { Self::native_marker(g).is_some() } else { self.native_on() } }
+    fn dlc_offers(&self, g: &GameRef) -> Result<Vec<DlcOffer>, String> {
+        use super::epic_install as ei;
+        let (ns, cid, _) = self.ids_of(g)?;
+        let marker = Self::native_marker(g).map(|(_, m)| m);
+        let have = marker.as_ref().map(Dlc::read).unwrap_or_default();
+        let (platform, owned) = self.owned_dlc(&ns, &cid, marker.as_ref().and_then(|m| sv(m, "platform")))?;
+        // each file list is read for its size, several at a time; a DLC without files only unlocks what the game has already
+        let next = std::sync::atomic::AtomicUsize::new(0); let out = Mutex::new(vec![]);
+        std::thread::scope(|s| for _ in 0..6 { s.spawn(|| while let Some(d) = owned.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            match self.native_build(platform, &ns, &d.cid, &d.app).and_then(|b| ei::fetch_manifest(&b, &|u: &str| self.cdn_get(u))) {
+                Ok((m, _, _)) if m.install_size() > 0 => out.lock().unwrap().push(DlcOffer { key: d.cid.clone(), name: d.name.clone(), bytes: m.download_size(), installed: have.iter().any(|h| h.app == d.app), sign_in: false }),
+                Ok(_) => {}
+                Err(e) => log(&format!("Epic: DLC {:?} has no download: {e}", d.name)),
+            }
+        }); });
+        let mut l = out.into_inner().unwrap(); l.sort_by_key(|d| d.name.to_lowercase());
+        Ok(l)
+    }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
         use super::epic_install as ei;
         let (ns, cid, app) = self.ids_of(g)?;
+        let picked = super::take_dlc_choice(g.appid);
         progress(&format!("{}: asking Epic for the download", g.name), 0, 0);
+        let mut unlisted = None;
+        // what was picked, as Epic lists it
+        let mut new_dlc = match &picked {
+            Some(keys) if !keys.is_empty() => match self.owned_dlc(&ns, &cid, Self::native_marker(g).as_ref().and_then(|(_, m)| sv(m, "platform"))) {
+                Ok((_, l)) => l.into_iter().filter(|d| keys.contains(&d.cid)).collect(),
+                Err(e) => { unlisted = Some(format!("its DLC could not be downloaded: {e}")); vec![] }
+            },
+            _ => vec![],
+        };
+        // only DLC for a game that is in place: picked from its menu, or an update that is the DLC's alone
+        if let Some((dir, mut marker)) = Self::native_marker(g).filter(|_| g.installed) {
+            let text = |k: &str| sv(&marker, k).unwrap_or("").to_string();
+            let (platform, version) = (text("platform"), text("build_version"));
+            let current = || self.native_build(&platform, &ns, &cid, &app).is_ok_and(|b| b.build_version == version);
+            let (adding, n0) = (picked.is_some(), Dlc::read(&marker).len());
+            if !adding && n0 > 0 && current() { new_dlc = self.stale_dlc(&marker); }
+            if adding || !new_dlc.is_empty() {
+                crate::installdir::check_writable(&dir)?;
+                let problem = unlisted.or(self.put_dlc(&ns, &platform, &dir, &mut marker, &new_dlc, progress, cancel));
+                let n = Dlc::read(&marker).len() - n0;
+                let note = match (adding, problem) {
+                    (true, p) if n == 0 => return Err(p.unwrap_or_else(|| "Nothing to add".into())),
+                    (false, Some(p)) => return Err(p),
+                    (true, p) => format!("Added {n} DLC to {}{}", g.name, p.map(|p| format!(", but {p}")).unwrap_or_default()),
+                    (false, None) => format!("Updated the DLC of {}. Launch it again to play.", g.name),
+                };
+                return Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: g.executable.clone(), note: Some(note) });
+            }
+        }
         // a Mac takes the game's own Mac build when Epic has one (Wine on macOS cannot draw most DirectX 11 games); everything else takes the Windows build.
         // An installed game keeps the build it has.
         let installed_platform = Self::native_marker(g).and_then(|(_, m)| m.get("platform").and_then(|p| p.as_str()).map(String::from));
@@ -591,11 +749,7 @@ impl LibrarySource for EpicSource {
         let mut found = None;
         for p in &order { match self.native_build(p, &ns, &cid, &app) { Ok(b) => { found = Some((*p, b)); break; } Err(e) => last_err = e } }
         let (platform, build) = found.ok_or(last_err)?;
-        let fetch = |u: &str| -> Result<Vec<u8>, String> {
-            let (st, b) = self.http.get_bytes(u, &[("User-Agent", "EpicGamesLauncher/16.0.0")], Duration::from_secs(60)).map_err(|e| e.to_string())?;
-            if st != 200 { return Err(format!("HTTP {st}")); }
-            Ok(b)
-        };
+        let fetch = |u: &str| self.cdn_get(u);
         progress(&format!("{}: reading the file list", g.name), 0, 0);
         let (m, base, raw) = ei::fetch_manifest(&build, &fetch)?;
         // an installed game is updated where it is; a new one goes in the games folder
@@ -615,20 +769,25 @@ impl LibrarySource for EpicSource {
             Err(e) if e == "Cancelled" => { if old.is_none() { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
             Err(e) => return Err(format!("{e}. Install again to continue where it stopped.")),
         }
+        let have = Self::native_marker(g).map(|(_, m)| Dlc::read(&m)).unwrap_or_default();
         if let Some(old) = &old {
-            let (removed, _) = ei::update_plan(old, &m);
-            let n = ei::remove_files(&dir, &removed);
+            let theirs: Vec<ei::Manifest> = have.iter().filter_map(|d| ei::parse_manifest(&std::fs::read(dlc_manifest(&dir, &d.app)).ok()?).ok()).collect();
+            let n = ei::remove_files(&dir, &ei::not_in(ei::update_plan(old, &m).0, &theirs.iter().collect::<Vec<_>>()));
             log(&format!("Epic update: {:?} {} -> {}, {n} files the new build no longer has removed", g.name, old.build_version, m.build_version));
         }
         let _ = std::fs::write(dir.join(NATIVE_MANIFEST), &raw);
         let prereq_note = if platform == "Windows" && cfg!(windows) { self.windows_prerequisites(&dir, &m, Self::native_marker(g).map(|(_, mk)| mk), &g.name, progress) } else { None };
         let ownership = self.catalog_item(&ns, &cid).map_or(false, |e| ei::needs_ownership_token(&e));
         let prereqs_ran = !m.prereq_path.is_empty() && prereq_note.is_none();
-        let marker = json!({"app_name": app, "namespace": ns, "catalog_id": cid, "platform": platform, "prereqs": if prereqs_ran { json!(m.prereq_ids.join(",")) } else { Value::Null }, "build_version": build.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
+        let mut marker = json!({"dlc": Dlc::write(&have), "app_name": app, "namespace": ns, "catalog_id": cid, "platform": platform, "prereqs": if prereqs_ran { json!(m.prereq_ids.join(",")) } else { Value::Null }, "build_version": build.build_version, "launch_exe": m.launch_exe, "launch_command": m.launch_command, "ownership_token": ownership});
         std::fs::write(dir.join(NATIVE_MARKER), serde_json::to_string_pretty(&marker).unwrap_or_default()).map_err(|e| format!("Could not finish the install: {e}"))?;
         let note = if m.launch_exe.to_lowercase().contains("uplaylaunch") { Some(format!("Installed {}. It starts through Ubisoft Connect, which needs to be installed too.", g.name)) }
             else if old.is_some() { Some(format!("Updated {} to {}. Launch it again to play.", g.name, build.build_version)) } else { None };
         let note = match (note, prereq_note) { (n, None) => n, (Some(n), Some(p)) => Some(format!("{n} {p}")), (None, Some(p)) => Some(format!("Installed {}. {p}", g.name)) };
+        // the DLC goes over the game: what was picked, and after an update what was there (the new build may have put its own files back)
+        let all: Vec<Dlc> = have.into_iter().filter(|h| !new_dlc.iter().any(|d| d.app == h.app)).chain(new_dlc.iter().cloned()).collect();
+        let problem = unlisted.or(self.put_dlc(&ns, platform, &dir, &mut marker, &all, progress, cancel)).map(|p| format!("{} {}, but {p}", if old.is_some() { "Updated" } else { "Installed" }, g.name));
+        let note = match (note, problem) { (Some(a), Some(b)) => Some(format!("{a} {b}")), (a, b) => a.or(b) };
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(m.launch_exe.replace('\\', "/")), note })
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
@@ -939,6 +1098,96 @@ mod behaviour {
     fn cx(d: &PathBuf, s: Arc<Site>) -> SourceCtx { let h: Arc<dyn Http> = s; SourceCtx { http: h.clone(), steam: Arc::new(crate::steamclient::Steam::new(h, None, 10.0)), root: d.clone(), db: d.join("games_1.db"), today: "2026-11-01".into(), appinfo: Arc::new(|_| Default::default()), account_id: None } }
     fn config_text(d: &PathBuf) -> String { std::fs::read_to_string(d.join("config.json")).unwrap() }
 
+    /// Epic with one game and its DLC; each app's build is what `builds` holds now: (app, version, files).
+    struct Shop { builds: Mutex<Vec<(&'static str, &'static str, Vec<(&'static str, &'static [u8], u8)>)>>, stop_at: Mutex<Option<(&'static str, Cancel)>> }
+    impl Shop {
+        fn set(&self, app: &'static str, v: &'static str, files: &[(&'static str, &'static [u8])]) { let mut b = self.builds.lock().unwrap(); b.retain(|x| x.0 != app); b.push((app, v, files.iter().map(|(n, d)| (*n, *d, 0)).collect())); }
+        fn built(&self, app: &str) -> Option<(&'static str, Vec<u8>, HashMap<String, Vec<u8>>)> { self.builds.lock().unwrap().iter().find(|b| b.0 == app).map(|b| { let (m, c) = super::super::epic_install::tests::build(&b.2, 1024, true, &[]); (b.1, m, c) }) }
+    }
+    impl Http for Shop {
+        fn post(&self, _u: &str, _h: &[(&str, &str)], _b: &str, _t: Duration) -> Result<Response, NetError> { r(200, json!({"access_token": "AT2", "refresh_token": "RT2", "expires_in": 7200})) }
+        fn get_bytes(&self, u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<(u16, Vec<u8>), NetError> {
+            let (app, rest) = u.trim_start_matches("https://cdn.test/").split_once('/').unwrap(); let (_, m, c) = self.built(app).unwrap();
+            if rest == "m.manifest" { return Ok((200, m)); }
+            if let Some((a, cancel)) = &*self.stop_at.lock().unwrap() { if *a == app { cancel.cancel(); } }
+            Ok(c.get(rest).map_or((404, vec![]), |b| (200, b.clone())))
+        }
+        fn get(&self, u: &str, _h: &[(&str, &str)], _t: Duration) -> Result<Response, NetError> {
+            if u == ASSETS_URL { return r(200, json!([("G", "g"), ("D1", "d1"), ("D2", "d2"), ("D3", "d3"), ("O", "o")].iter().map(|(app, c)| json!({"namespace": "ns", "catalogItemId": c, "appName": app, "buildVersion": self.built(app).map_or("", |b| b.0)})).chain([json!({"namespace": "ns", "catalogItemId": "d1", "appName": "D1Entitlement", "buildVersion": ""})]).collect::<Vec<_>>())); }
+            if u.contains("/bulk/items") { let m = |t: &str, g: &str| json!({"title": t, "mainGameItem": {"id": g}}); return r(200, json!({"d1": m("Maps", "g"), "d2": {"title": "Hats", "mainGameItemList": [{"id": "g"}]}, "d3": m("Unlock", "g"), "o": m("Other game's", "z")})); }
+            if u.starts_with(super::super::epic_install::ASSETS_V2) {
+                let app = u.split("/app/").nth(1).unwrap().split('/').next().unwrap(); let (v, m, _) = self.built(app).unwrap();
+                return r(200, json!({"elements": [{"buildVersion": v, "hash": super::super::epic_install::hex(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &m).as_ref()), "manifests": [{"uri": format!("https://cdn.test/{app}/m.manifest")}]}]}));
+            }
+            r(404, json!({}))
+        }
+    }
+    #[test] fn dlc_is_installed_with_the_game_added_later_and_survives_updates() {
+        let (_, site, d) = setup("dlc", site(), true);
+        let shop = Arc::new(Shop { builds: Default::default(), stop_at: Default::default() });
+        shop.set("G", "1", &[("game.exe", b"MZ"), ("Data/common.txt", b"game's"), ("Data/gone.txt", b"x")]); shop.set("D1", "1", &[("Data/map.txt", b"map"), ("Data/common.txt", b"maps'")]); shop.set("D2", "1", &[("Hats/hat.txt", b"hat"), ("Hats/old.txt", b"old")]); shop.set("D3", "1", &[]); shop.set("O", "1", &[("o", b"o")]);
+        let s = EpicSource::new(shop.clone(), d.clone(), d.join("games_1.db")); let cx = cx(&d, site);
+        crate::installdir::set_plugin_flag(&d, "epic_games", "native_install", true).unwrap(); crate::installdir::set_games_dir(&d, "epic_games", &d.join("Games").to_string_lossy()).unwrap();
+        rusqlite::Connection::open(d.join("games_1.db")).unwrap().execute("INSERT INTO games (appid, name, platform, platform_id, platform_ns, platform_appname) VALUES (-77, 'Game', 'epic_games', 'g', 'ns', 'G')", []).unwrap();
+        let mut g = GameRef { appid: -77, name: "Game".into(), platform_id: "g".into(), ..Default::default() };
+        let offers = |g: &GameRef| s.dlc_offers(g).unwrap().into_iter().map(|o| (o.name, o.installed)).collect::<Vec<_>>();
+        assert!(s.has_dlc(&g)); assert_eq!(offers(&g), [("Hats".to_string(), false), ("Maps".to_string(), false)], "no unlock without files, no other game's");
+        let run = |g: &GameRef, c: &Cancel| s.install(&cx, g, &mut |_, _, _| {}, c);
+        crate::sources::set_dlc_choice(-77, vec!["d1".into()]);
+        let i = run(&g, &Cancel::new()).unwrap(); let dir = PathBuf::from(&i.install_path); let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        assert_eq!((i.note, read("Data/map.txt").as_str(), read("Data/common.txt").as_str()), (None, "map", "maps'"), "the DLC goes over the game");
+        g.installed = true; g.install_path = Some(i.install_path);
+        // cancelled while adding: nothing of it stays, the rest does
+        let c = Cancel::new(); *shop.stop_at.lock().unwrap() = Some(("D2", c.clone())); crate::sources::set_dlc_choice(-77, vec!["d2".into()]);
+        assert!(run(&g, &c).unwrap_err().contains("cancelled")); assert!(!dir.join("Hats").exists() && read("Data/map.txt") == "map");
+        *shop.stop_at.lock().unwrap() = None; crate::sources::set_dlc_choice(-77, vec!["d2".into()]);
+        assert_eq!(run(&g, &Cancel::new()).unwrap().note.as_deref(), Some("Added 1 DLC to Game")); assert_eq!(offers(&g), [("Hats".to_string(), true), ("Maps".to_string(), true)]);
+        assert_eq!(s.update_available(&g).unwrap(), None);
+        // a newer DLC alone is an update too, and takes along what the DLC dropped
+        shop.set("D2", "2", &[("Hats/hat.txt", b"new hat")]);
+        let u = s.update_available(&g).unwrap().unwrap(); assert_eq!((u.from.as_str(), u.to.as_str()), ("1", "2 of Hats"));
+        assert!(run(&g, &Cancel::new()).unwrap().note.unwrap().contains("Updated the DLC")); assert!(read("Hats/hat.txt") == "new hat" && !dir.join("Hats/old.txt").exists());
+        assert_eq!(s.update_available(&g).unwrap(), None);
+        // the game drops a file the DLC has: it stays, and the DLC's version of a shared file is back on top
+        shop.set("G", "2", &[("game.exe", b"MZ2")]); assert!(s.update_available(&g).unwrap().is_some()); run(&g, &Cancel::new()).unwrap();
+        assert_eq!((read("game.exe").as_str(), read("Data/common.txt").as_str(), read("Data/map.txt").as_str(), read("Hats/hat.txt").as_str(), dir.join("Data/gone.txt").exists()), ("MZ2", "maps'", "map", "new hat", false));
+        shop.set("G", "3", &[("game.exe", b"MZ3"), ("Data/common.txt", b"newer")]); run(&g, &Cancel::new()).unwrap(); assert_eq!(read("Data/common.txt"), "maps'");
+        assert_eq!(Dlc::read(&EpicSource::native_marker(&g).unwrap().1).len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// Against a real account, with the sign-in as it is (never renewed: that would sign the real app out). `ZEST_REAL_DIR` = a copy of the data folder in the temp folder. Lists the DLC of every game
+    /// that has some and says which files it shares with the game. `ZEST_EPIC_NAME` + `ZEST_EPIC_DLC` (words split by |) + `ZEST_EPIC_GAMES` = also installs that game with that DLC there.
+    #[test] #[ignore] fn real_epic_dlc() {
+        use super::super::epic_install as ei;
+        let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR")); assert!(dir.starts_with(std::env::temp_dir()), "only on a copy in the temp folder");
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/epic_games")).expect("an Epic sign-in in the keyring");
+        let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/epic_games", &real); crate::secrets::install(mem);
+        crate::net::set_logger(|m| println!("{m}"));
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let http: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new());
+        let s = EpicSource::new(http.clone(), dir.clone(), db.clone());
+        *s.token.lock().unwrap() = Some((s.secret("access_token").unwrap(), Instant::now() + Duration::from_secs(3600)));
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let mut q = c.prepare("SELECT appid, name, platform_id FROM games WHERE platform='epic_games'").unwrap();
+        let games: Vec<GameRef> = q.query_map([], |r| Ok(GameRef { appid: r.get(0)?, name: r.get(1)?, platform_id: r.get(2)?, ..Default::default() })).unwrap().flatten().collect();
+        if let Ok(name) = std::env::var("ZEST_EPIC_NAME") {
+            let g = games.iter().find(|g| g.name.contains(&name)).unwrap(); let into = PathBuf::from(std::env::var("ZEST_EPIC_GAMES").unwrap()); std::fs::create_dir_all(&into).unwrap();
+            crate::installdir::set_plugin_flag(&dir, "epic_games", "native_install", true).unwrap(); crate::installdir::set_games_dir(&dir, "epic_games", &into.to_string_lossy()).unwrap();
+            let t = Instant::now(); let l = s.dlc_offers(g).unwrap(); println!("{l:?} in {} ms", t.elapsed().as_millis());
+            let want = std::env::var("ZEST_EPIC_DLC").unwrap(); crate::sources::set_dlc_choice(g.appid, l.iter().filter(|d| want.split('|').any(|w| d.name.contains(w))).map(|d| d.key.clone()).collect());
+            let i = s.install(&SourceCtx { http: http.clone(), steam: Arc::new(crate::steamclient::Steam::new(http, None, 10.0)), root: dir.clone(), db: db.clone(), today: String::new(), appinfo: Arc::new(|_| Default::default()), account_id: None }, g, &mut |_, _, _| {}, &Cancel::new()).unwrap();
+            println!("{i:?} in {} s", t.elapsed().as_secs()); return;
+        }
+        let assets = s.assets("Windows").unwrap(); let many = |ns: &str| assets.iter().filter(|a| sv(a, "namespace") == Some(ns)).count() > 1;
+        for g in &games {
+            let Ok((ns, cid, app)) = s.ids_of(g) else { continue }; if !many(&ns) { continue; }
+            let (p, l) = s.owned_dlc(&ns, &cid, None).unwrap(); if l.is_empty() { continue; }
+            let get = |cid: &str, app: &str| s.native_build(p, &ns, cid, app).and_then(|b| ei::fetch_manifest(&b, &|u: &str| s.cdn_get(u))).map(|x| x.0);
+            let Ok(gm) = get(&cid, &app) else { println!("{}: no build", g.name); continue };
+            println!("{} ({:.1} GB)", g.name, gm.download_size() as f64 / 1e9);
+            for d in &l { match get(&d.cid, &d.app) { Ok(m) => { let names: Vec<String> = m.files.iter().map(|f| f.filename.clone()).collect(); let own = ei::not_in(names.clone(), &[&gm]).len(); println!("   {} | {:.1} MB | {} files, {} shared with the game | e.g. {:?}", d.name, m.download_size() as f64 / 1e6, names.len(), names.len() - own, names.first()) } Err(e) => println!("   {} | {e}", d.name) } }
+        }
+    }
     #[test] fn signing_in_exchanges_the_pasted_code_and_never_stores_it() {
         let (s, site, d) = setup("signin", site(), false);
         assert_eq!(s.auth_status().unwrap(), AuthStatus { connected: false, username: None });

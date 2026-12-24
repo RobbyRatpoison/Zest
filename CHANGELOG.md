@@ -16,7 +16,8 @@ Sharper covers, and Windows links that open the right page.
 ### Other stores
 - Linux and Mac: Epic games install without the Epic launcher by default.
 - Linux: EA games can install without the EA App (experimental, off by default).
-- Linux: EA games installed that way can include the DLC you own. Pick it when installing, or later with Add DLC in the game's menu.
+- Linux and Mac: Epic games can include the DLC you own. Pick it when installing, or later with Add DLC in the game's menu.
+- Linux: EA games installed without the EA App can include your DLC the same way.
 - Downloads of 1 GB or more show their progress in GB.
 - EA App: signing in works again, and stays signed in for weeks.
 - EA App: store links work again after EA moved pages.
