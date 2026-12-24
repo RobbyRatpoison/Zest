@@ -1,10 +1,18 @@
 # Zest
 
+![Zest's Home page: shelves of game covers around a clock](docs/screenshots/home.jpg)
+
 A local game library manager for people who take their backlog seriously. (ZEST = Zest Enhances Spare Time.)
+
+**Runs natively on Linux, Windows, macOS and the Steam Deck, with full controller support.**
 
 Zest pulls in your Steam library and the other stores you connect, fills in metadata, cover art and HowLongToBeat times, and gives you one place to browse, filter, track what you have finished and pick what to play next. It is a native desktop app and runs entirely on your computer.
 
 Zest is the successor to [PlayDate](https://github.com/RobbyRatpoison/PlayDate-Library-Manager), rewritten from scratch in Rust. It starts faster and uses much less memory.
+
+![The Library in List view, with a game's details page: wide art, playtime, HowLongToBeat times and the store description](docs/screenshots/library.jpg)
+
+![Pick 6 in Smart mode: six suggested games, each with the reason it was picked](docs/screenshots/pick6.jpg)
 
 ---
 
