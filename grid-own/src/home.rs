@@ -1856,7 +1856,7 @@ pub struct EditFields {
 }
 
 /// A game as the dialog needs it: the editable fields plus facts it only displays.
-#[derive(Clone, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct EditInfo { pub fields: EditFields, pub platform: String, pub install_path: Option<String>, pub protondb: String, pub hltb: String, pub hltb_id: Option<i64>, pub hltb_name: String, pub art_sources: [String; 4] }
 
 fn ts_to_date(ts: i64) -> String {

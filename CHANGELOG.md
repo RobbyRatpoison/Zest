@@ -9,7 +9,8 @@ Sharper covers, and Windows links that open the right page.
 - Covers are sharper on Home, Library and Pick 6.
 
 ### Library
-- List view: saved wide art shows right away as you browse.
+- List view: wide art for the games on screen is fetched ahead, so it shows right away as you browse.
+- List view: choose which details are shown and in what order (Settings > Appearance > List View Details). Tags and ProtonDB can be added.
 - List view shows a new completion status right after a launch.
 - Last Played shows your local date.
 

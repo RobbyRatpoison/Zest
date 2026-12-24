@@ -20,6 +20,9 @@ const KEEP: usize = 6;
 /// Pictures of one description (a page with more is cut off), and the widest they are kept.
 const MAX_IMAGES: usize = 40;
 const IMAGE_W: u32 = 900;
+/// How many games' wide art is downloaded at a time for the rows on screen, and how much smaller than the page their prepared pictures are (about 1.5 MB each instead of 14).
+const FETCHES: usize = 3;
+const SMALL: u32 = 3;
 const INK: Color32 = Color32::from_rgb(0xe8, 0xea, 0xed);
 const DIM: Color32 = Color32::from_rgb(0xa9, 0xb1, 0xba);
 
@@ -27,11 +30,13 @@ pub enum PageOut { None, Play(i64), /// The card menu, at this place.
     More(i64, Pos2), Edit(i64), Open(String) }
 
 enum Msg { /// The look for wide art is over (found or not).
-    Hero(i64), Text(i64, Option<String>), Backdrop(Want, Option<ColorImage>), Image(i64, String, Option<ColorImage>), /// A clip's file.
+    Hero(i64), Text(i64, Option<String>), Backdrop(Want, Option<ColorImage>), /// A row's small backdrop.
+    Small(Want, Option<ColorImage>), Image(i64, String, Option<ColorImage>), /// A clip's file.
     Clip(i64, String, Option<PathBuf>) }
 /// What a backdrop is made from. Another one is made when any of it changes.
 #[derive(Clone, PartialEq, Debug)]
 struct Want { appid: i64, size: (u32, u32), split: u32, art: Option<(PathBuf, SystemTime, bool)> }
+type Stores = Arc<std::sync::Mutex<Option<(PathBuf, Arc<pd_filter::sources::Registry>)>>>;
 enum Picture { Loading, Ready(TextureHandle), Failed }
 
 pub struct DetailsPage {
@@ -40,8 +45,16 @@ pub struct DetailsPage {
     /// Asked the stores for this selection already.
     asked: bool,
     /// Games whose wide art was looked for since the start: a game without any is not asked about at every click.
-    looked: HashSet<i64>, hero_busy: Option<i64>,
+    looked: HashSet<i64>, hero_busy: HashSet<i64>,
+    /// The games of the list's rows on screen, top to bottom, and since when they are the same ones.
+    rows: Vec<i64>, rows_since: Instant,
+    /// A small backdrop for each of them: shown at once when its game is chosen, until the full one is there.
+    small: HashMap<i64, (Want, TextureHandle)>, small_failed: Vec<Want>, small_busy: bool,
+    /// The stores the wide art lookups share. Held while one is asked: a sign-in that renews itself (Epic's changes with every renewal) must not be renewed twice at once.
+    stores: Stores,
     blocks: Vec<Block>, text_busy: bool,
+    /// The facts to show, in order (Settings > Appearance > List View Details).
+    shown: Vec<&'static str>,
     pictures: HashMap<String, Picture>,
     cover: Option<((PathBuf, SystemTime), TextureHandle)>,
     /// What lies behind the page, when it came, and what the same game had there before (another window size, other art): the new one fades in over it.
@@ -62,7 +75,7 @@ fn now() -> i64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_o
 impl DetailsPage {
     pub fn new(root: &Path) -> DetailsPage {
         let (tx, rx) = mpsc::channel();
-        DetailsPage { root: root.to_path_buf(), appid: None, since: Instant::now(), info: None, asked: false, looked: HashSet::new(), hero_busy: None, blocks: vec![], text_busy: false, pictures: HashMap::new(),
+        DetailsPage { root: root.to_path_buf(), appid: None, since: Instant::now(), info: None, asked: false, looked: HashSet::new(), hero_busy: HashSet::new(), rows: vec![], rows_since: Instant::now(), small: HashMap::new(), small_failed: vec![], small_busy: false, stores: Default::default(), blocks: vec![], text_busy: false, shown: vec![], pictures: HashMap::new(),
             cover: None, backdrop: None, came: Instant::now(), under: None, making: vec![], ready: vec![], waited: false, clips: crate::clips::Clips::new(root), turn: Default::default(), tx, rx }
     }
 
@@ -81,7 +94,9 @@ impl DetailsPage {
             }
         }
         self.info = appid.and_then(|id| data.load_edit(id));
+        self.shown = read_facts(data.state_json().get(FACTS_KEY)).into_iter().filter(|f| f.1).map(|f| f.0).collect();
         while let Ok(m) = self.rx.try_recv() { self.take(ctx, m); }
+        self.fetch_rows(ctx, &db);
         let (Some(id), Some(info)) = (appid, &self.info) else { return };
         if self.asked { return; }
         let left = SETTLE.saturating_sub(self.since.elapsed());
@@ -90,27 +105,51 @@ impl DetailsPage {
         let game = data.game_ref(id);
         let (platform, platform_id) = game.map(|g| (g.platform, g.platform_id)).unwrap_or_else(|| (info.platform.clone(), String::new()));
         if !artstore::library_file(&self.root, Kind::Hero, id).is_file() && info.art_sources[3] != "none" && self.looked.insert(id) {
-            self.hero_busy = Some(id);
-            let (root, db, name, tx, ctx) = (self.root.clone(), db.clone(), info.fields.name.clone(), self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || { fetch_hero(&root, &db, id, &name); let _ = tx.send(Msg::Hero(id)); ctx.request_repaint(); });
+            self.fetch(ctx, &db, id);
         }
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || { let html = fetch_text(&db, id, platform, platform_id); let _ = tx.send(Msg::Text(id, html)); ctx.request_repaint(); });
+    }
+
+    /// The games of the rows on screen (called while the list is drawn).
+    pub fn set_rows(&mut self, ctx: &egui::Context, rows: Vec<i64>) {
+        if rows != self.rows { self.rows = rows; self.rows_since = Instant::now(); ctx.request_repaint_after(SETTLE); }
+    }
+    /// Once the list has stopped moving: looks for the wide art of the games on screen, the ones nearest the selected game first, a few at a time.
+    fn fetch_rows(&mut self, ctx: &egui::Context, db: &Path) {
+        if self.hero_busy.len() >= FETCHES || self.rows_since.elapsed() < SETTLE { return; }
+        let at = self.rows.iter().position(|r| Some(*r) == self.appid).unwrap_or(0);
+        let mut next: Vec<(usize, i64)> = self.rows.iter().enumerate().filter(|(_, r)| !self.looked.contains(r)).map(|(i, r)| (i.abs_diff(at), *r)).collect();
+        next.sort();
+        for (_, id) in next {
+            if self.hero_busy.len() >= FETCHES { return; }
+            self.looked.insert(id);
+            if !artstore::library_file(&self.root, Kind::Hero, id).is_file() { self.fetch(ctx, db, id); }
+        }
+    }
+    fn fetch(&mut self, ctx: &egui::Context, db: &Path, id: i64) {
+        self.hero_busy.insert(id);
+        let (root, db, stores, tx, ctx) = (self.root.clone(), db.to_path_buf(), self.stores.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || { fetch_hero(&root, &db, id, &stores); let _ = tx.send(Msg::Hero(id)); ctx.request_repaint(); });
     }
 
     /// Zest is closing (no destructor runs then): the clips' files go.
     pub fn close(&mut self) { self.clips.clear(); }
 
     /// Nothing is loading any more (screenshots wait for this).
-    pub fn settled(&self) -> bool { self.appid.is_none() || (self.asked && !self.text_busy && self.hero_busy.is_none() && self.making.is_empty() && !self.pictures.values().any(|p| matches!(p, Picture::Loading))) }
+    pub fn settled(&self) -> bool { self.appid.is_none() || (self.asked && !self.text_busy && self.hero_busy.is_empty() && !self.small_busy && self.making.is_empty() && !self.pictures.values().any(|p| matches!(p, Picture::Loading))) }
 
     fn take(&mut self, ctx: &egui::Context, m: Msg) {
         match m {
-            Msg::Hero(id) => if self.hero_busy == Some(id) { self.hero_busy = None; },
+            Msg::Hero(id) => { self.hero_busy.remove(&id); }
             Msg::Text(id, html) if self.appid == Some(id) => { self.text_busy = false; if let Some(h) = html { self.set_text(ctx, &h); } }
             Msg::Backdrop(want, img) => {
                 self.making.retain(|w| *w != want);
                 self.ready.insert(0, (want, img.map(|i| ctx.load_texture("details_backdrop", i, TextureOptions::LINEAR)))); self.ready.truncate(KEEP);
+            }
+            Msg::Small(want, img) => {
+                self.small_busy = false;
+                match img { Some(i) => { let t = ctx.load_texture("details_small", i, TextureOptions::LINEAR); self.small.insert(want.appid, (want, t)); } None => self.small_failed.push(want) }
             }
             Msg::Image(id, url, img) if self.appid == Some(id) => { let p = img.map_or(Picture::Failed, |i| Picture::Ready(ctx.load_texture("details_picture", i, TextureOptions::LINEAR))); self.pictures.insert(url, p); }
             Msg::Clip(id, url, file) => if self.appid == Some(id) { self.clips.arrived(url, file); } else if let Some(f) = file { let _ = std::fs::remove_file(f); },
@@ -145,7 +184,7 @@ impl DetailsPage {
     }
 
     /// Wide art is being looked for, or will be once the game has stayed selected.
-    fn hero_to_come(&self, id: i64) -> bool { self.hero_busy == Some(id) || (!self.looked.contains(&id) && self.info.as_ref().is_some_and(|i| i.art_sources[3] != "none")) }
+    fn hero_to_come(&self, id: i64) -> bool { self.hero_busy.contains(&id) || (!self.looked.contains(&id) && self.info.as_ref().is_some_and(|i| i.art_sources[3] != "none")) }
 
     fn want(&self, id: i64, size: (u32, u32), split: u32) -> Want {
         let art = [(Kind::Hero, true), (Kind::Horizontal, false), (Kind::Vertical, false)].into_iter().find_map(|(k, sharp)| { let p = artstore::library_file(&self.root, k, id); stamp(&p).map(|t| (p, t, sharp)) });
@@ -156,8 +195,23 @@ impl DetailsPage {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || { let img = want.art.as_ref().and_then(|(p, _, sharp)| compose(p, want.size, want.split, *sharp)); let _ = tx.send(Msg::Backdrop(want, img)); ctx.request_repaint(); });
     }
+    /// Prepares the small backdrop of the next row that has none, one at a time, and lets go of those of rows no longer on screen.
+    fn make_small(&mut self, ctx: &egui::Context, size: (u32, u32), split: u32) {
+        if self.small_busy { return; }
+        let (size, split) = ((size.0.div_ceil(SMALL), size.1.div_ceil(SMALL)), split / SMALL);
+        let rows = &self.rows; self.small.retain(|id, _| rows.contains(id)); self.small_failed.retain(|w| rows.contains(&w.appid));
+        for &id in &self.rows {
+            let w = self.want(id, size, split);
+            // wide art only: a blurred cover is for a game known to have none
+            if !w.art.as_ref().is_some_and(|a| a.2 || (self.looked.contains(&id) && !self.hero_busy.contains(&id))) || self.small.get(&id).is_some_and(|(k, _)| *k == w) || self.small_failed.contains(&w) { continue; }
+            self.small_busy = true;
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || { let img = w.art.as_ref().and_then(|(p, _, sharp)| compose(p, w.size, w.split, *sharp)); let _ = tx.send(Msg::Small(w, img)); ctx.request_repaint(); });
+            return;
+        }
+    }
     /// The list is not on screen: the kept backdrops give their memory back.
-    pub fn rest(&mut self) { if !self.ready.is_empty() || self.backdrop.is_some() { self.ready.clear(); self.backdrop = None; self.under = None; self.waited = false; } }
+    pub fn rest(&mut self) { if !self.ready.is_empty() || self.backdrop.is_some() || !self.small.is_empty() { self.ready.clear(); self.small.clear(); self.backdrop = None; self.under = None; self.waited = false; } }
 
     /// The picture behind the whole view. `split`: where the details start (the list's side shows only the blur). `near`: the games next to the selected one, made ready ahead of time.
     pub fn paint_backdrop(&mut self, ui: &Ui, area: Rect, split: f32, near: &[i64]) {
@@ -171,11 +225,12 @@ impl DetailsPage {
         if !wait && !shown {
             if let Some(i) = self.ready.iter().position(|(w, _)| *w == want) {
                 let b = self.ready.remove(i); self.ready.insert(0, b.clone());
-                self.under = self.backdrop.take().and_then(|b| b.1); self.backdrop = Some(b);
+                if let Some(old) = self.backdrop.take().and_then(|b| b.1) { self.under = Some(old); } self.backdrop = Some(b);
                 self.came = Instant::now(); if !self.waited { self.came = self.came.checked_sub(FADE).unwrap_or(self.came); }
                 self.waited = false;
             } else {
                 self.waited = true;
+                if self.under.is_none() && self.backdrop.is_none() { self.under = self.small.get(&id).filter(|(w, _)| w.art == want.art).map(|(_, t)| t.clone()); }
                 self.ready.retain(|(w, _)| w.size == size && w.split == split);
                 // a few at once: the selected game does not wait for one that was passed by, but a held key does not start one per game
                 if !self.making.contains(&want) && self.making.len() < 3 { self.make(ui.ctx(), want); }
@@ -186,6 +241,8 @@ impl DetailsPage {
                 if (w.art.as_ref().is_some_and(|a| a.2) || self.looked.contains(&n)) && !self.ready.iter().any(|(k, _)| *k == w) { self.make(ui.ctx(), w); }
             }
         }
+        // after the selected game and its neighbours
+        if self.making.is_empty() { self.make_small(ui.ctx(), size, split); }
         let t = (self.came.elapsed().as_secs_f32() / FADE.as_secs_f32()).min(1.0);
         let new = self.backdrop.as_ref().and_then(|b| b.1.as_ref());
         let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -262,7 +319,7 @@ impl DetailsPage {
         }
         ui.spacing_mut().item_spacing.y = 0.45 * r;
         let label_w = 0.42 * w;
-        for (k, v, ink) in fact_rows(info) {
+        for (k, v, ink) in fact_rows(info, &self.shown) {
             let value = ui.painter().layout(v, FontId::proportional(0.88 * r), ink, w - label_w - 0.6 * r);
             let label = ui.painter().layout_no_wrap(k.to_string(), FontId::proportional(0.88 * r), DIM);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, value.size().y.max(label.size().y)), Sense::hover());
@@ -366,33 +423,77 @@ fn button(ui: &mut Ui, text: &str, w: f32, r: f32, main: Option<Color32>) -> egu
 }
 
 /// What is shown beside the cover, in order; a fact that is not known is left out.
-fn fact_rows(info: &EditInfo) -> Vec<(&'static str, String, Color32)> {
+/// The facts beside the description: key, name, shown unless the user says otherwise; in the order they start out in.
+pub const FACTS: &[(&str, &str, bool)] = &[
+    ("playtime", "Time played", true), ("last_played", "Last played", true), ("status", "Status", true), ("date_added", "Date added", true), ("release_date", "Released", true), ("library", "Library", true),
+    ("community_score", "Community score", true), ("critic_score", "Critic score", true), ("achievements", "Achievements", true), ("hltb", "HowLongToBeat", true),
+    ("developer", "Developer", true), ("publisher", "Publisher", true), ("genres", "Genres", true), ("tags", "Tags", false), ("protondb", "ProtonDB", false),
+];
+/// The setting in `state.json`: every fact in the user's order, `[{"key", "on"}]`.
+pub const FACTS_KEY: &str = "list_details_facts";
+pub fn fact_name(key: &str) -> &'static str { FACTS.iter().find(|f| f.0 == key).map_or("", |f| f.1) }
+/// The saved setting made whole: unknown and repeated keys are left out, facts it does not know yet come last as they start out.
+pub fn read_facts(v: Option<&serde_json::Value>) -> Vec<(&'static str, bool)> {
+    let mut out: Vec<(&'static str, bool)> = vec![];
+    for e in v.and_then(|v| v.as_array()).into_iter().flatten() {
+        let Some(f) = FACTS.iter().find(|f| Some(f.0) == e.get("key").and_then(|k| k.as_str())) else { continue };
+        if !out.iter().any(|o| o.0 == f.0) { out.push((f.0, e.get("on").and_then(|b| b.as_bool()).unwrap_or(f.2))); }
+    }
+    for f in FACTS { if !out.iter().any(|o| o.0 == f.0) { out.push((f.0, f.2)); } }
+    out
+}
+pub fn facts_json(facts: &[(&'static str, bool)]) -> serde_json::Value { facts.iter().map(|(k, on)| serde_json::json!({ "key": k, "on": on })).collect() }
+
+/// The chosen facts, in order; one the game does not have is left out.
+fn fact_rows(info: &EditInfo, shown: &[&'static str]) -> Vec<(&'static str, String, Color32)> {
     let f = &info.fields;
-    let mut rows: Vec<(&'static str, String, Color32)> = vec![];
     let commas = |s: &str| s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
     let score = |s: &str| s.parse::<f64>().ok().map(|v| (format!("{}", v.round()), if v >= 75.0 { Color32::from_rgb(0x7c, 0xe0, 0x8a) } else if v >= 50.0 { Color32::from_rgb(0xf0, 0xe0, 0x82) } else { Color32::from_rgb(0xf0, 0x8a, 0x7a) }));
-    let mins: f64 = f.playtime_mins.parse().unwrap_or(0.0);
-    rows.push(("Time played", if mins > 0.0 { home::fmt_hours(mins) } else { "Not played".into() }, INK));
-    rows.push(("Last played", home::tip_date(&f.last_played).unwrap_or_else(|| "Never".into()), INK));
-    rows.push(("Status", f.completion_status.clone(), INK));
-    if let Some(d) = home::tip_date(&f.date_added) { rows.push(("Date added", d, INK)); }
-    if let Some(d) = home::tip_date(&f.release_date) { rows.push(("Released", d, INK)); }
-    rows.push(("Library", home::platform_label(&info.platform), INK));
-    if let Some((s, c)) = score(&f.review_percentage) { rows.push(("Community score", s, c)); }
-    if let Some((s, c)) = score(&f.metacritic_score) { rows.push(("Critic score", s, c)); }
-    if let (Ok(n), Ok(all)) = (f.unlocked.parse::<i64>(), f.total_ach.parse::<i64>()) { if all > 0 { rows.push(("Achievements", format!("{n} of {all}"), INK)); } }
-    if !info.hltb.is_empty() { rows.push(("HowLongToBeat", info.hltb.replace(" \u{b7} ", "\n"), INK)); }
-    for (k, v) in [("Developer", commas(&f.developers)), ("Publisher", commas(&f.publishers)), ("Genres", f.genres.join(", "))] { if !v.is_empty() { rows.push((k, v, INK)); } }
-    rows
+    let ink = |s: String| (s, INK);
+    shown.iter().filter_map(|k| {
+        let (text, color) = match *k {
+            "playtime" => { let mins: f64 = f.playtime_mins.parse().unwrap_or(0.0); ink(if mins > 0.0 { home::fmt_hours(mins) } else { "Not played".into() }) }
+            "last_played" => ink(home::tip_date(&f.last_played).unwrap_or_else(|| "Never".into())),
+            "status" => ink(f.completion_status.clone()),
+            "date_added" => ink(home::tip_date(&f.date_added)?),
+            "release_date" => ink(home::tip_date(&f.release_date)?),
+            "library" => ink(home::platform_label(&info.platform)),
+            "community_score" => score(&f.review_percentage)?,
+            "critic_score" => score(&f.metacritic_score)?,
+            "achievements" => { let (n, all) = (f.unlocked.parse::<i64>().ok()?, f.total_ach.parse::<i64>().ok()?); if all <= 0 { return None; } ink(format!("{n} of {all}")) }
+            "hltb" => ink(info.hltb.replace(" \u{b7} ", "\n")),
+            "developer" => ink(commas(&f.developers)),
+            "publisher" => ink(commas(&f.publishers)),
+            "genres" => ink(f.genres.join(", ")),
+            "tags" => ink(f.tags.join(", ")),
+            "protondb" => { let mut c = info.protondb.chars(); ink(c.next().map(|a| a.to_uppercase().chain(c).collect()).unwrap_or_default()) }
+            _ => return None,
+        };
+        (!text.is_empty() || *k == "status").then(|| (fact_name(k), text, color))
+    }).collect()
 }
 
-/// Looks for the game's wide art and keeps it. A cover's rules (shape, order setting) do not apply to it.
-fn fetch_hero(root: &Path, db: &Path, appid: i64, name: &str) {
-    let sources = Arc::new(pd_filter::sources::Registry::builtin_with(root, db));
-    let store = Arc::new(artstore::FsStore { root: root.to_path_buf(), db: db.to_path_buf(), stage: false });
-    let art = pd_filter::artclient::Art::new(Arc::new(pd_filter::net::UreqHttp::new()), store, Arc::new(artstore::DbHooks::new(db.to_path_buf(), Some(sources))), pd_filter::account::sgdb_key(root));
-    let sgdb = if appid < 0 && !name.is_empty() { art.sgdb_search_game_id(name) } else { None };
-    let tag = art.download_art(Kind::Hero, appid, None, "auto", Some(&crate::sync::hero_order()), false, sgdb, None, "");
+/// Looks for the game's wide art and keeps it. A cover's rules (shape, order setting) do not apply to it. Not for a game whose wide art the player cleared.
+fn fetch_hero(root: &Path, db: &Path, appid: i64, stores: &Stores) {
+    let row = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|c| c.query_row("SELECT COALESCE(name,''), COALESCE(hero_art_source,'') FROM games WHERE appid = ?", [appid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))));
+    let Ok((name, source)) = row else { return };
+    if source == "none" { return; }
+    let art = |sources| pd_filter::artclient::Art::new(Arc::new(pd_filter::net::UreqHttp::new()), Arc::new(artstore::FsStore { root: root.to_path_buf(), db: db.to_path_buf(), stage: false }), Arc::new(artstore::DbHooks::new(db.to_path_buf(), sources)), pd_filter::account::sgdb_key(root));
+    let mut tag = "missing".to_string();
+    for from in crate::sync::hero_order() {
+        let one = std::slice::from_ref(&from);
+        tag = if from == "store" {
+            if appid > 0 { continue; }
+            let mut held = stores.lock().unwrap_or_else(|e| e.into_inner());
+            if held.as_ref().is_none_or(|(d, _)| d != db) { *held = Some((db.to_path_buf(), Arc::new(pd_filter::sources::Registry::builtin_with(root, db)))); }
+            art(held.as_ref().map(|h| h.1.clone())).download_art(Kind::Hero, appid, None, "auto", Some(one), false, None, None, "")
+        } else {
+            let a = art(None);
+            let sgdb = if from == "sgdb" && appid < 0 && !name.is_empty() { a.sgdb_search_game_id(&name) } else { None };
+            a.download_art(Kind::Hero, appid, None, "auto", Some(one), false, sgdb, None, "")
+        };
+        if tag != "missing" { break; }
+    }
     pd_filter::net::log(&format!("wide art for {appid}: {tag}"));
     if tag == "missing" { return; }
     if let Ok(c) = rusqlite::Connection::open(db) {
@@ -491,6 +592,37 @@ mod tests {
         for id in 3..=9 { pick(&mut d, id); until(&mut d, &mut |d| frame(d, &[]), &|d| d.backdrop.is_some()); }
         assert_eq!(d.ready.len(), KEEP); d.rest(); assert!(d.ready.is_empty() && d.backdrop.is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test] fn a_row_on_screen_has_a_small_picture_ready_and_it_gives_way_to_the_full_one() {
+        let root = std::env::temp_dir().join(format!("zest_details_rows_{}", std::process::id()));
+        for id in 1..=9 { let p = artstore::library_file(&root, Kind::Hero, id); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); image::RgbImage::from_pixel(192, 62, image::Rgb([200, 200, 200])).save(&p).unwrap(); }
+        let ctx = egui::Context::default(); let mut d = DetailsPage::new(&root);
+        let frame = |d: &mut DetailsPage| { while let Ok(m) = d.rx.try_recv() { d.take(&ctx, m); }
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| d.paint_backdrop(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0)), 80.0, &[])); };
+        d.appid = Some(1); d.set_rows(&ctx, (1..=8).collect());
+        for _ in 0..500 { frame(&mut d); if d.small.len() == 8 { break; } std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(d.small.len(), 8); assert!(d.small.values().all(|s| s.0.size == (100, 67)));
+        // chosen with a click, far from the last one: its small picture is there in the first frame
+        d.appid = Some(7); d.backdrop = None; d.under = None; frame(&mut d);
+        assert!(d.backdrop.is_none() && d.under.as_ref().is_some_and(|t| t.id() == d.small[&7].1.id()));
+        // the full one fades in over it
+        for _ in 0..500 { frame(&mut d); if d.backdrop.is_some() { break; } std::thread::sleep(Duration::from_millis(5)); }
+        assert!(d.backdrop.as_ref().is_some_and(|b| b.0.appid == 7) && d.under.is_some());
+        // rows scrolled away give theirs back
+        d.set_rows(&ctx, vec![7, 9]);
+        for _ in 0..500 { frame(&mut d); if d.small.len() == 2 && d.small.contains_key(&9) { break; } std::thread::sleep(Duration::from_millis(10)); }
+        assert!(d.small.len() == 2 && d.small.contains_key(&9));
+        d.rest(); assert!(d.small.is_empty()); let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test] fn the_facts_come_in_the_chosen_order_and_new_ones_are_added_to_an_old_setting() {
+        let start = read_facts(None);
+        assert_eq!(start.iter().filter(|f| f.1).count(), 13); assert_eq!(start[0].0, "playtime"); assert_eq!(read_facts(Some(&facts_json(&start))), start);
+        let saved = serde_json::json!([{ "key": "genres", "on": true }, { "key": "gone", "on": true }, { "key": "playtime", "on": false }, { "key": "genres", "on": false }]);
+        let got = read_facts(Some(&saved));
+        assert_eq!(got.len(), FACTS.len()); assert_eq!(got[..3], [("genres", true), ("playtime", false), ("last_played", true)]);
+        let mut info = EditInfo { platform: "steam".into(), protondb: "gold".into(), ..Default::default() }; info.fields.genres = vec!["RPG".into(), "Action".into()];
+        let rows: Vec<(&str, String)> = fact_rows(&info, &["protondb", "genres", "developer", "library"]).into_iter().map(|r| (r.0, r.1)).collect();
+        assert_eq!(rows, [("ProtonDB", "Gold".to_string()), ("Genres", "RPG, Action".to_string()), ("Library", "Steam".to_string())]);
     }
     /// How long real wide art takes: `ZEST_HEROES` = a folder of them. Run with an optimised profile.
     #[test] #[ignore] fn time_real_wide_art() {

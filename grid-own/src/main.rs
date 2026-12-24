@@ -2362,7 +2362,9 @@ impl Own {
                 self.list_center = true;
             }
         }
+        let mut on_screen: Vec<i64> = vec![];
         if !LIST_EDIT_FORM {
+            on_screen.extend(rows[range.clone()].iter().filter(|(h, _)| h.is_none()).map(|(_, i)| self.core.games[*i].appid));
             let near: Vec<i64> = self.list_sel.and_then(|a| self.core.games.iter().position(|g| g.appid == a)).map(|i| [Some(i + 1), i.checked_sub(1)].into_iter().flatten().filter_map(|j| self.core.games.get(j)).map(|g| g.appid).collect()).unwrap_or_default();
             self.details.paint_backdrop(ui, avail, avail.min.x + pane_w + 22.0, &near);
         }
@@ -2414,6 +2416,7 @@ impl Own {
                 // the icon's room is kept when a game has none (or it is still loading), so every title starts at the same place
                 let side = row_h - 6.0;
                 let own = self.list_icons.get(&appid_row).cloned().flatten();
+        if !LIST_EDIT_FORM { self.details.set_rows(ui.ctx(), on_screen); }
                 // a game without its own icon shows its store's: the one chosen in Settings > Game Cards, else the bundled logo the card badge uses
                 let shown = own.or_else(|| self.store_icon(ui.ctx(), appid_row));
                 if let Some(t) = shown {
