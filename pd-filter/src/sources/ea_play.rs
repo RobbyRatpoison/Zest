@@ -25,13 +25,15 @@ const LSX_PORT: u16 = 3216;
 
 /// What the process is told, in the environment (not its arguments, which others can read).
 #[derive(Clone, Default)]
-pub struct Order { pub dir: String, pub prefix: String, pub token: String, pub pid: String, pub name: String }
+pub struct Order { pub dir: String, pub prefix: String, pub token: String, pub pid: String, pub name: String, /// Zest's data folder and database, to renew the sign-in after a long session.
+    pub config: String, pub db: String, /// The game's cloud saves, if it has them.
+    pub saves: Option<crate::ea_cloud::Spec> }
 pub const ORDER_VAR: &str = "ZEST_EA_PLAY";
 impl Order {
-    pub fn to_text(&self) -> String { serde_json::json!({"dir": self.dir, "prefix": self.prefix, "token": self.token, "pid": self.pid, "name": self.name}).to_string() }
+    pub fn to_text(&self) -> String { serde_json::json!({"dir": self.dir, "prefix": self.prefix, "token": self.token, "pid": self.pid, "name": self.name, "config": self.config, "db": self.db, "saves": self.saves.as_ref().map(|s| s.to_json())}).to_string() }
     pub fn from_text(t: &str) -> Option<Order> {
         let v: serde_json::Value = serde_json::from_str(t).ok()?; let s = |k: &str| v[k].as_str().map(String::from);
-        Some(Order { dir: s("dir")?, prefix: s("prefix")?, token: s("token")?, pid: s("pid")?, name: s("name")? })
+        Some(Order { dir: s("dir")?, prefix: s("prefix")?, token: s("token")?, pid: s("pid")?, name: s("name")?, config: s("config")?, db: s("db")?, saves: crate::ea_cloud::Spec::from_json(&v["saves"]) })
     }
 }
 
@@ -260,7 +262,12 @@ impl Desk {
             "GetBlockList" => ok(tag("GetBlockListResponse", Some(""), &[("Return", "Success")])),
             "QueryImage" => ok(tag("QueryImageResponse", Some(""), &[("Result", "0")])),
             "GetVoipStatus" => ok(tag("GetVoipStatusResponse", None, &[("Available", "false"), ("Active", "false")])),
-            _ => ok(tag("ErrorSuccess", None, &[("Code", "0"), ("Description", "")])),
+            _ => {
+                // once per kind; whole only for achievements, which hold nothing private
+                static SEEN: Mutex<Vec<String>> = Mutex::new(vec![]); let whole = n.to_lowercase().contains("achievement"); let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if whole || !seen.iter().any(|s| s == n) { seen.push(n.to_string()); log(&format!("EA play: the game sent {}", if whole { m.document().input_text()[m.range()].chars().take(2000).collect::<String>() } else { format!("{n:?}, which Zest does not know") })); }
+                ok(tag("ErrorSuccess", None, &[("Code", "0"), ("Description", "")]))
+            }
         }
     }
     /// Denuvo's ticket goes to EA with the licence request and a game token comes back. Asked once per start: Denuvo counts activations.
@@ -300,12 +307,19 @@ impl Desk {
 
 // ---------------------------------------------------------------- one start, from beginning to end
 
-/// `zest --ea-play`: gets everything ready, starts the game and answers it until it ends. Err = why the game did not start, for the person.
-pub fn run(http: Arc<dyn Http>, o: Order) -> Result<(), String> {
+/// `zest --ea-play`: gets everything ready, brings newer cloud saves, starts the game, answers it until it ends and sends changed saves. Err = why the game did not start, for the person.
+/// Some = it did not start because the person has to choose first: the saves here and those in EA's cloud both changed.
+pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Differ>, String> {
     let (dir, prefix) = (PathBuf::from(&o.dir), PathBuf::from(&o.prefix));
     let m = read_marker(&dir).ok_or("This game's folder is missing what Zest wrote when it installed it. Install the game again.")?;
     let exe = case_insensitive_join(&dir, &m.exe);
     if !exe.is_file() { return Err(format!("{} is missing from the game folder. Install the game again.", m.exe)); }
+    let saves = o.saves.clone().map(|spec| crate::ea_cloud::Saves { spec, prefix: prefix.clone(), install: dir.clone(), user: o.pid.clone() });
+    if let Some(s) = &saves {
+        let file = crate::ubisoft_play::choice_file(&prefix); let choice = std::fs::read_to_string(&file).ok().map(|t| t == "here"); let _ = std::fs::remove_file(&file);
+        // what goes wrong with saves never keeps a game from starting
+        match s.rules().before(&mut s.online(&*http, &o.token), choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => log(&format!("EA saves: {e}")) }
+    }
     place_stub(&prefix)?;
     super::ea_install::physx(&*http, &prefix, &exe)?;
     let act = activation(&dir, &exe);
@@ -330,7 +344,7 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<(), String> {
     // the EA App's usual port, or any free one when something (the EA App) has it: games are told which
     let l = std::net::TcpListener::bind(("127.0.0.1", LSX_PORT)).or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0))).map_err(|e| format!("Could not open the local service the game needs: {e}"))?;
     let port = l.local_addr().map(|a| a.port()).unwrap_or(LSX_PORT);
-    let desk = Arc::new(Desk { http, token: o.token.clone(), launch_token: launch_token.clone(), pid: o.pid.clone(), name: o.name.clone(), game: m.clone(), hash: Box::new(move || known.clone()), game_token: Mutex::new(None) });
+    let desk = Arc::new(Desk { http: http.clone(), token: o.token.clone(), launch_token: launch_token.clone(), pid: o.pid.clone(), name: o.name.clone(), game: m.clone(), hash: Box::new(move || known.clone()), game_token: Mutex::new(None) });
     std::thread::spawn(move || for c in l.incoming().flatten() { let d = desk.clone(); std::thread::spawn(move || d.serve(c)); });
     let (y, mo, d) = today();
     let env: Vec<(String, String)> = [("EAAuthCode", code), ("EAEgsProxyIpcPort", "0".into()), ("EAEntitlementSource", "EA".into()), ("EAExternalSource", "EA".into()), ("EAFreeTrialGame", "false".into()), ("EAGameLocale", "en_US".into()),
@@ -348,8 +362,13 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<(), String> {
     log(&format!("EA play: starting {:?}", m.title));
     let st = command(&a)?.spawn().and_then(|mut c| c.wait()).map_err(|e| format!("Could not start Wine: {e}"))?;
     log(&format!("EA play: {:?} ended ({:?})", m.title, st.code()));
+    if let Some(s) = &saves {
+        // a game can go on after the program that started it
+        while crate::wine::prefix_in_use(&prefix) { std::thread::sleep(Duration::from_secs(2)); }
+        if let Err(e) = super::ea_app::play_token(http.clone(), &o).and_then(|t| s.rules().after(&mut s.online(&*http, &t))) { log(&format!("EA saves: not sent: {e}")); }
+    }
     if act.is_some() && !licence_dir(&prefix).join(format!("{}.dlf", m.content)).is_file() { return Err(format!("{} did not accept its license. Start it again to get a new one.", m.title)); }
-    Ok(())
+    Ok(None)
 }
 /// The same start through a shell that takes `env` from a file only this user can read, and deletes it.
 pub(crate) fn with_env_file(a: crate::sources::Action, file: &Path, env: &[(String, String)]) -> Result<crate::sources::Action, String> {

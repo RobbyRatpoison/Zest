@@ -224,7 +224,11 @@ impl EaSource {
                     Some(n)
                 }
                 // refused (not merely unreachable): this renewal token is no good any more, so EA shows as signed out once the current token ends
-                Err(Some(status)) if matches!(status, 400 | 401 | 403) => { log(&format!("EA: the sign-in could not be renewed (HTTP {status})")); let _ = self.set("refresh_token", ""); None }
+                Err(Some(status)) if matches!(status, 400 | 401 | 403) => {
+                    // another process of Zest (a game's end) was first: its new token stays
+                    if self.get("refresh_token").as_deref() != Some(refresh.as_str()) { return self.saved_token(); }
+                    log(&format!("EA: the sign-in could not be renewed (HTTP {status})")); let _ = self.set("refresh_token", ""); None
+                }
                 Err(e) => { log(&format!("EA: the sign-in was not renewed now ({})", e.map_or("no answer".into(), |s| format!("HTTP {s}")))); None }
             },
             // a sign-in from before Zest could renew them, still good: traded without asking for a new sign-in
@@ -406,13 +410,21 @@ impl EaSource {
         log(&format!("EA install: {name:?} done ({} s in all)", t.elapsed().as_secs()));
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(s.exe), note })
     }
+    /// Which files of a game EA keeps in its cloud; None = none.
+    fn saves_of(&self, token: &str, offer: &str) -> Result<Option<crate::ea_cloud::Spec>, String> {
+        let d = self.juno(token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id primaryMasterTitleId multiplayerId cloudSaveConfigurationOverride } }", json!({"offerIds": [offer]}))?;
+        Ok(d["legacyOffers"].as_array().and_then(|l| l.first()).and_then(crate::ea_cloud::Spec::of))
+    }
     /// Starts a game Zest downloaded, through a process of Zest's own that answers the game while it runs (`ea_play.rs`).
     fn native_launch(&self, g: &GameRef, dir: &Path) -> Result<Launch, String> {
         let prefix = self.native_prefix(g.appid);
         if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
         crate::wine::resolve_system()?;
         let token = self.token().ok_or("Connect your EA account (Game Sources) to play EA games Zest downloaded")?;
-        let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: self.get("pid").unwrap_or_default(), name: self.get("display_name").unwrap_or_default() };
+        let user = self.get("pid").unwrap_or_default();
+        // offline or no answer: what was noted last time
+        let saves = match ei::read_marker(dir).ok_or(()).and_then(|m| self.saves_of(&token, &m.offer).map_err(|e| log(&format!("EA saves: {e}")))) { Ok(s) => s, Err(()) => crate::ea_cloud::Saves::noted(&prefix, dir, &user).map(|s| s.spec) };
+        let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: user, name: self.get("display_name").unwrap_or_default(), config: self.config_dir.to_string_lossy().into(), db: self.db.to_string_lossy().into(), saves };
         let me = super::own_program()?;
         let env = vec![(super::ea_play::ORDER_VAR.to_string(), Some(order.to_text()))];
         let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ea-play".into()], dir: None, env };
@@ -608,15 +620,31 @@ impl LibrarySource for EaSource {
     fn watch_paths(&self) -> Vec<(PathBuf, bool)> { if cfg!(windows) { vec![] } else { self.prefix().map(|p| vec![(p.join("drive_c/Program Files/EA Games"), true)]).unwrap_or_default() } }
 
     /// A game Zest downloaded is Zest's own business; for all others install, launch and uninstall are "open the EA App" (the same approach as Lutris).
+    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { std::fs::write(crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)), if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
     fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_game(g).map(|_| self.native_prefix(g.appid)) }
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         if let Some(dir) = Self::native_game(g).filter(|_| g.installed) { return self.native_launch(g, &dir); }
         self.open_app(if g.installed { "Play" } else { "Install" }, &g.name).map(|action| Launch { action, record: false })
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
-        if let Some(dir) = Self::native_game(g) { return Ok(Action::RemoveInstall { delete: crate::installdir::is_inside(&dir, &self.native_dir()), dir: dir.to_string_lossy().to_string() }); }
+        if let Some(dir) = Self::native_game(g) {
+            let prefix = self.native_prefix(g.appid); if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is running. Close it first.", g.name)); }
+            let (delete, at) = (crate::installdir::is_inside(&dir, &self.native_dir()), dir.to_string_lossy().to_string()); let remove = Action::RemoveInstall { delete, dir: at.clone() };
+            // the game's prefix goes only when its saves are in EA's cloud, as for Epic
+            let saves = self.get("pid").filter(|_| delete).and_then(|u| crate::ea_cloud::Saves::noted(&prefix, &dir, &u));
+            if saves.as_ref().is_some_and(|s| s.rules().safe_in_cloud()) { return Ok(Action::Many(vec![remove, Action::ClearPrefix { game: at, prefix: prefix.to_string_lossy().to_string(), keep: false }])); }
+            // old games save in their own folder, which is about to go
+            if let Some(s) = saves { use crate::cloud_sync::Place; let mut f = s.read()?; f.retain(|n, _| n.to_lowercase().starts_with("%installdir%")); crate::cloud_sync::keep_copy(&s.copies(), "uninstalled", &f)?; }
+            return Ok(remove);
+        }
         self.open_app("Uninstall", &g.name)
     }
+}
+
+/// The sign-in for sending saves after a game: the one it started with, or after a long session a renewed one, kept for the app too.
+pub(crate) fn play_token(http: Arc<dyn Http>, o: &super::ea_play::Order) -> Result<String, String> {
+    if std::env::var_os("ZEST_NO_KEYRING").is_none() { crate::secrets::install(crate::secrets::of_app(Path::new(&o.config))); }
+    EaSource::new(http, PathBuf::from(&o.config), PathBuf::from(&o.db)).token().ok_or_else(|| "the EA sign-in has ended".into())
 }
 
 #[cfg(test)]
@@ -727,7 +755,7 @@ mod tests {
         for (_, p) in crate::wine::prefix_processes(&prefix) { println!("  {p}"); }
         if !t.is_finished() { crate::wine::end_session(&prefix).unwrap(); }
         println!("the run said {:?}", t.join().unwrap());
-        assert!(matches!(s.uninstall(g), Ok(Action::RemoveInstall { delete: true, .. })));
+        assert!(matches!(s.uninstall(g), Ok(Action::RemoveInstall { delete: true, .. } | Action::Many(_))));
     }
     /// Against a real account: lists a game's DLC (`ZEST_EA_NAME`), then adds the ones whose name holds a word of `ZEST_EA_DLC` (split by |; empty = only list) to the copy of the game in
     /// `ZEST_EA_GAMES`/`ZEST_EA_FOLDER`. `ZEST_REAL_DIR` as above.
@@ -784,6 +812,55 @@ mod tests {
     /// Read-only, against a real account: what EA's service says about starting and downloading each EA game of the library (the program to start, the
     /// builds, whether it hands out a download address). `ZEST_REAL_DIR` = a COPY of the data folder; the token is read from the keyring and never printed.
     /// `cargo test -p pd-filter real_ea_launch_facts -- --ignored --nocapture`
+    /// Reads (nothing is changed): which games have cloud saves and achievements, and how many of those the account has. ZEST_REAL_DIR = the data folder.
+    #[test] #[ignore] fn real_ea_saves_and_achievements() {
+        let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring"); let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), dir, db.clone()); let token = s.token().expect("signed in"); let c = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ids: Vec<String> = c.prepare("SELECT platform_id FROM games WHERE platform = 'ea_app' ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        let me = s.juno(&token, "query q { me { player { psd pd } } }", json!({})); let psd = me.as_ref().map(|m| text(&m["me"]["player"], "psd").to_string()).unwrap_or_default(); println!("player: {}", if psd.is_empty() { format!("{:?}", me.err()) } else { "known".into() });
+        let d = s.juno(&token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id displayName primaryMasterTitleId multiplayerId achievementSetOverride cloudSaveConfigurationOverride } }", json!({"offerIds": ids})).unwrap();
+        for o in d["legacyOffers"].as_array().unwrap() {
+            let id = text(o, "offerId"); println!("{} [{id}] title {} mp {} set {}", text(o, "displayName"), o["primaryMasterTitleId"], o["multiplayerId"], o["achievementSetOverride"]); let cs = text(o, "cloudSaveConfigurationOverride"); if !cs.is_empty() { println!("   saves: {}", cs.split_whitespace().collect::<Vec<_>>().join(" ")); }
+            match s.juno(&token, "query q($offerId: String!, $playerPsd: String!) { achievements(offerId: $offerId, playerPsd: $playerPsd, locale: \"en\") { id achievements { id: cacheKey name description howTo awardCount } } }", json!({"offerId": id, "playerPsd": psd})) {
+                Ok(a) => for g in a["achievements"].as_array().into_iter().flatten() { let l = g["achievements"].as_array().cloned().unwrap_or_default(); println!("   achievements {}: {} of {} {:?}", g["id"], l.iter().filter(|x| x["awardCount"].as_i64().unwrap_or(0) > 0).count(), l.len(), l.first().map(|x| (x["id"].to_string(), x["name"].to_string())));
+                    if !l.is_empty() { if let Ok(Some(b)) = s.build_of(&token, id) { let mut n = None; let u = s.juno(&token, "query q($offerId: String!, $buildId: String) { downloadUrl(offerId: $offerId, buildId: $buildId) { url } }", json!({"offerId": id, "buildId": b})).map(|u| text(&u["downloadUrl"], "url").to_string()).unwrap_or_default(); let _ = s.http.get_stream(&u, &[], &mut |_, len| { n = len; false }, &mut |_| false); println!("   download: {:.1} GB", n.unwrap_or(0) as f64 / 1e9); } }
+                    if std::env::var_os("ZEST_LIST").is_some() { for x in l.iter().filter(|x| x["awardCount"].as_i64().unwrap_or(0) == 0) { println!("     - {}: {} {}", text(x, "name"), text(x, "description"), text(x, "howTo")); } } }, Err(e) => println!("   achievements: {e}") }
+        }
+    }
+    /// Lists the cloud saves of ZEST_EA_IDS (offer ids, comma-separated; "all"): a read lock on one game at a time, its list, and the lock released again. No save is changed.
+    #[test] #[ignore] fn real_ea_cloud_list() {
+        const API: &str = "https://cloudsync.juno.ea.com"; let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR")); let want = std::env::var("ZEST_EA_IDS").unwrap();
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring"); let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), dir, db.clone()); let token = s.token().expect("signed in"); let pid = s.get("pid").expect("the account's number"); let c = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ids: Vec<String> = c.prepare("SELECT platform_id FROM games WHERE platform = 'ea_app' ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().filter(|i: &String| want == "all" || want.split(',').any(|w| w == i)).collect();
+        let d = s.juno(&token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id displayName primaryMasterTitleId multiplayerId cloudSaveConfigurationOverride } }", json!({"offerIds": ids})).unwrap();
+        let hide = |t: &str| t.replace(&pid, "ME").split('?').next().unwrap_or("").to_string(); let say = |r: Result<ureq::Response, ureq::Error>| match r { Ok(r) | Err(ureq::Error::Status(_, r)) => Some(r), Err(_) => None };
+        for o in d["legacyOffers"].as_array().unwrap().iter().filter(|o| !text(o, "cloudSaveConfigurationOverride").is_empty()) {
+            let id = format!("{}_{}", text(o, "primaryMasterTitleId"), text(o, "multiplayerId")); let Some(r) = say(ureq::post(&format!("{API}/lock/read/{pid}/{id}")).set("X-Origin-AuthToken", &token).set("Content-Length", "0").timeout(Duration::from_secs(20)).call()) else { println!("{}: no answer", text(o, "displayName")); return };
+            let (st, lock) = (r.status(), r.header("x-origin-sync-lock").map(String::from)); let body = r.into_string().unwrap_or_default(); println!("{} [{id}]: HTTP {st}, lock {}, {}", text(o, "displayName"), lock.is_some(), hide(&body).chars().take(if lock.is_some() { 160 } else { 300 }).collect::<String>());
+            let Some(lock) = lock else { continue };
+            if let Some(u) = roxmltree::Document::parse(&body).ok().and_then(|d| d.descendants().find(|n| n.has_tag_name("manifest") || n.tag_name().name() == "manifest").and_then(|n| n.text().map(String::from))) { if let Some(m) = say(ureq::get(&u).timeout(Duration::from_secs(20)).call()) { let st = m.status(); let t = m.into_string().unwrap_or_default(); println!("   manifest: HTTP {st} {}", t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1500).collect::<String>()); } }
+            let gone = (0..3).find_map(|_| say(ureq::delete(&format!("{API}/lock/delete/{pid}")).set("X-Origin-AuthToken", &token).set("X-Origin-Sync-Lock", &lock).set("Content-Length", "0").timeout(Duration::from_secs(20)).call()).map(|r| r.status()).filter(|s| *s < 300)); println!("   released: {gone:?}"); if gone.is_none() { println!("   STOPPED: the lock was not released"); return; }
+        }
+    }
+    /// Reads the real cloud saves of every game that has them through `ea_cloud`, checked against EA's checksums, and writes them to ZEST_OUT. Nothing is sent.
+    #[test] #[ignore] fn real_ea_cloud_download() {
+        use crate::cloud_sync::{Cloud, Place}; let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR")); let out = PathBuf::from(std::env::var("ZEST_OUT").expect("ZEST_OUT"));
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring"); let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
+        let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("games_") && n.ends_with(".db"))).expect("a games_*.db");
+        let http = Arc::new(crate::net::UreqHttp::new()); let s = EaSource::new(http.clone(), dir, db.clone()); let token = s.token().expect("signed in"); let pid = s.get("pid").unwrap(); let c = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let l: Vec<(String, String)> = c.prepare("SELECT platform_id, name FROM games WHERE platform = 'ea_app' ORDER BY name").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect(); let mut found = 0;
+        for (id, name) in l {
+            let Some(spec) = s.saves_of(&token, &id).unwrap() else { println!("{name}: no cloud saves"); continue }; let home = out.join(&spec.id); let prefix = home.join(".prefixes/-1"); std::fs::create_dir_all(crate::wine::c_drive(&prefix).join("users/steamuser")).unwrap(); let sv = crate::ea_cloud::Saves { spec, prefix, install: home.join("Game"), user: pid.clone() };
+            let mut on = sv.online(&*http, &token); let Some((set, t)) = on.newest().unwrap() else { println!("{name}: none in the cloud"); continue }; let f = on.fetch(&set).unwrap(); found += 1;
+            println!("{name}: {} files, {} bytes, from {}, outside its folders: {:?}", f.len(), f.values().map(Vec::len).sum::<usize>(), crate::ubisoft_cloud::iso(t), f.keys().filter(|n| sv.path(n).is_none()).collect::<Vec<_>>());
+            assert_eq!(sv.rules().before(&mut on, None), Ok(None)); assert!(sv.rules().safe_in_cloud(), "{name}: what was written is what the cloud has");
+        }
+        assert!(found > 0);
+    }
     #[test] #[ignore] fn real_ea_launch_facts() {
         let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));
         if let Some(v) = crate::secrets::platform_vault() { crate::secrets::install(v); }

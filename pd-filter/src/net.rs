@@ -41,6 +41,8 @@ pub trait Http: Send + Sync {
     /// Redirects are followed; there is no overall time limit, only a connect and a read-stall limit. Default: not supported.
     fn get_stream(&self, _url: &str, _headers: &[(&str, &str)], _on_head: &mut dyn FnMut(u16, Option<u64>) -> bool, _on_chunk: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), NetError> { Err(NetError("streaming GET not supported".into())) }
     /// POST a JSON body. Default: not supported (fakes that only GET need not implement it).
+    /// Any method with a body, without following redirects, with the answer's headers. Default: not supported.
+    fn send_raw(&self, _method: &str, _url: &str, _headers: &[(&str, &str)], _body: &[u8], _timeout: Duration) -> Result<Raw, NetError> { Err(NetError("not supported".into())) }
     /// PUT of raw bytes; the status. Default: not supported.
     fn put_bytes(&self, _url: &str, _headers: &[(&str, &str)], _body: &[u8], _timeout: Duration) -> Result<u16, NetError> { Err(NetError("PUT not supported".into())) }
     fn post(&self, _url: &str, _headers: &[(&str, &str)], _body: &str, _timeout: Duration) -> Result<Response, NetError> { Err(NetError("POST not supported".into())) }
@@ -84,6 +86,19 @@ impl Http for UreqHttp {
         let mut b = vec![];
         resp.into_reader().take(1 << 20).read_to_end(&mut b).map_err(|e| NetError(format!("reading the answer: {}", strip_urls(&e.to_string()))))?;
         Ok((status, hs, b))
+    }
+    fn send_raw(&self, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Result<Raw, NetError> {
+        let mut req = self.agent_nr.request(method, url).timeout(timeout);
+        for (k, v) in headers { req = req.set(k, v); }
+        let resp = match req.send_bytes(body) {
+            Ok(r) => r, Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => return Err(NetError(format!("{:?}{}", t.kind(), t.message().map(|m| format!(": {}", strip_urls(m))).unwrap_or_default()))),
+        };
+        let status = resp.status();
+        let mut hs = vec![];
+        for n in resp.headers_names() { for v in resp.all(&n) { hs.push((n.clone(), v.to_string())); } }
+        let body = resp.into_string().map_err(|e| NetError(format!("reading the answer: {}", strip_urls(&e.to_string()))))?;
+        Ok(Raw { status, headers: hs, body })
     }
     fn post_form_raw(&self, url: &str, headers: &[(&str, &str)], form: &[(&str, &str)], timeout: Duration) -> Result<Raw, NetError> {
         let mut req = self.agent_nr.post(url).timeout(timeout);

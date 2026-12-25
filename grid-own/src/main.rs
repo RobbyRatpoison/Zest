@@ -6653,7 +6653,7 @@ fn main() {
         let order = std::env::var(pd_filter::sources::ea_play::ORDER_VAR).ok().and_then(|o| pd_filter::sources::ea_play::Order::from_text(&o));
         std::env::remove_var(pd_filter::sources::ea_play::ORDER_VAR);
         let r = match order { Some(o) => pd_filter::sources::ea_play::run(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), o), None => Err("nothing to start".into()) };
-        if let Err(e) = r { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
+        { use std::io::Write; match r { Ok(None) => {} Ok(Some(d)) => { let _ = writeln!(std::io::stderr(), "{SAVES_DIFFER}{} {}", d.here, d.cloud); } Err(e) => { let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); } } }
         return;
     }
     // `zest --ubi-play`: the same for a Ubisoft game (pd_filter::ubisoft_play)
