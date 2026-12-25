@@ -177,6 +177,40 @@ pub fn prefix_in_use(prefix: &Path) -> bool {
     if !cfg!(target_os = "macos") { return prefix_has_running_process(prefix); }
     std::process::Command::new("ps").args(["-axEww", "-o", "command="]).output().is_ok_and(|o| ps_names_prefix(&String::from_utf8_lossy(&o.stdout), prefix))
 }
+/// Removes a game's own prefix. `keep` = the parts where a game may have put saves stay (the person's folders in it, and Ubisoft's save folder), without caches; links are never followed.
+pub fn clear_prefix(prefix: &Path, keep: bool) -> std::io::Result<()> {
+    if !keep { return std::fs::remove_dir_all(prefix); }
+    fn wanted(rel: &[String]) -> Option<bool> {   // Some(true) = it stays, Some(false) = it goes, None = look inside
+        let r: Vec<&str> = rel.iter().map(String::as_str).collect(); let r = if r.first() == Some(&"pfx") { &r[1..] } else { &r[..] };
+        const UBI: [&str; 5] = ["drive_c", "program files (x86)", "ubisoft", "ubisoft game launcher", "savegames"]; const OURS: [&str; 3] = ["zest", "achievements.json", "cloud.json"];
+        if r.is_empty() || (r.len() <= UBI.len() && r == &UBI[..r.len()]) { return if r.len() == UBI.len() { Some(true) } else { None }; }
+        if r[0] == OURS[0] { return if r.len() == 1 { None } else { Some(OURS[1..].contains(&r[1])) }; }
+        if r[0] != "drive_c" || r[1] != "users" { return Some(false); }
+        match &r[2..] {
+            [] | [_] | [_, "appdata"] | [_, "appdata", "local" | "locallow" | "roaming"] => None, [_, "documents" | "saved games" | "my documents"] => Some(true),
+            [_, "appdata", _, x] => Some(!(["temp", "microsoft", "dxvk", "d3dscache", "openvr", "cache"].contains(x) || x.starts_with("dd_vcredist") || x.ends_with(".log"))), _ => Some(false),
+        }
+    }
+    fn walk(dir: &Path, rel: &mut Vec<String>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?; let (p, t) = (e.path(), e.file_type()?); rel.push(e.file_name().to_string_lossy().to_lowercase());
+            let r = if !t.is_dir() { if wanted(rel) == Some(true) && !t.is_symlink() { Ok(()) } else { std::fs::remove_file(&p) } } else { match wanted(rel) { Some(true) => Ok(()), Some(false) => std::fs::remove_dir_all(&p), None => walk(&p, rel) } };
+            rel.pop(); r?;
+        }
+        Ok(())
+    }
+    /// Folders with nothing in them go as well.
+    fn empty(dir: &Path) -> std::io::Result<()> { for e in std::fs::read_dir(dir)? { let e = e?; if e.file_type()?.is_dir() { empty(&e.path())?; } } let _ = std::fs::remove_dir(dir); Ok(()) }
+    walk(prefix, &mut vec![])?; empty(prefix)
+}
+/// How long a launch gives the game's last session to close: Wine needs some seconds after a game's window is gone (9 seen with Assassin's Creed III).
+pub const CLOSING: std::time::Duration = std::time::Duration::from_secs(12);
+/// Waits while `busy`, at most `up_to`; true = it is over.
+pub fn wait_while(busy: impl Fn() -> bool, up_to: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while busy() { if start.elapsed() >= up_to { return false; } std::thread::sleep(std::time::Duration::from_millis(250)); }
+    true
+}
 /// A line of `ps -E` with this `WINEPREFIX`. The value has no end mark and may hold spaces, so it must be followed by the next variable or the end of the line.
 fn ps_names_prefix(ps: &str, prefix: &Path) -> bool {
     let want = format!("WINEPREFIX={}", prefix.to_string_lossy().trim_end_matches('/'));
@@ -308,6 +342,19 @@ pub fn protocol_action(url: &str, prefix: &Path, restart_if_running: bool, extra
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)] #[test] fn an_uninstall_leaves_only_what_may_hold_saves() {
+        let d = std::env::temp_dir().join(format!("zest_clear_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let p = d.join("-1"); let home = d.join("home"); std::fs::create_dir_all(&home).unwrap(); std::fs::write(home.join("mine.txt"), "x").unwrap();
+        let all = ["system.reg", "zest/ubisoft.reg", "zest/achievements.json", "drive_c/windows/a.dll", "drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/uplay_r1.dll", "drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/savegames/u/5/1.save",
+            "drive_c/users/steamuser/Documents/Game/save.dat", "drive_c/users/steamuser/AppData/Local/dxvk/x.bin", "drive_c/users/steamuser/AppData/Local/Temp/t", "drive_c/users/steamuser/AppData/Roaming/Game/s.sav", "drive_c/users/Public/Desktop/x.lnk"];
+        for f in all { let f = p.join(f); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, "x").unwrap(); } std::os::unix::fs::symlink(&home, p.join("drive_c/users/steamuser/Saved Games")).unwrap(); std::os::unix::fs::symlink(&home, p.join("drive_c/users/me")).unwrap();
+        clear_prefix(&p, true).unwrap(); let left: Vec<&str> = all.into_iter().filter(|f| p.join(f).exists()).collect(); assert_eq!(left, [all[2], all[5], all[6], all[9]]); assert!(!p.join("drive_c/windows").exists() && home.join("mine.txt").is_file(), "a link is removed, never what it points to");
+        clear_prefix(&p, false).unwrap(); assert!(!p.exists() && home.join("mine.txt").is_file()); std::fs::create_dir_all(p.join("drive_c/windows")).unwrap(); clear_prefix(&p, true).unwrap(); assert!(!p.exists()); let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test] fn a_launch_waits_for_a_closing_game_but_not_forever() {
+        let (left, ms) = (std::cell::Cell::new(2), std::time::Duration::from_millis);
+        assert!(wait_while(|| { left.set(left.get() - 1); left.get() > 0 }, ms(5000)) && !wait_while(|| true, ms(300)));
+        let t = std::time::Instant::now(); assert!(wait_while(|| false, ms(5000)) && t.elapsed() < ms(200));
+    }
     #[test] fn a_prefix_in_use_is_read_from_ps() {
         let p = Path::new("/Users/me/EA Games/.prefixes/-5");
         let is = |l: &str| ps_names_prefix(&format!("login HOME=/Users/me\n{l}\n"), p);

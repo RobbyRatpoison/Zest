@@ -10,6 +10,8 @@ pub mod wine_dpapi;
 pub mod startup_sync;
 pub mod signins;
 pub mod ubisoft_account;
+pub mod ubisoft_cloud;
+pub mod ubisoft_achievements;
 pub mod ubisoft_install;
 pub mod ubisoft_play;
 pub mod pending_jobs;

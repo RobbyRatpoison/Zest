@@ -370,9 +370,14 @@ struct HomeState {
     /// A game's DLC as its store lists it (filled by a worker thread; the flag = the game is installed already), and the picker on screen.
     dlc_slot: Arc<std::sync::Mutex<Option<(i64, bool, Result<Vec<pd_filter::sources::DlcOffer>, String>)>>>,
     dlc_pick: Option<dlc_dialog::DlcDialog>,
+    /// Games whose launch is being prepared in the background (a second press does not start them twice).
+    launching: Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
     /// Launch on a game whose updates Zest installs: the store's answer (filled by a worker thread), then the question on screen when there is a newer build.
     update_slot: Arc<std::sync::Mutex<Option<(i64, Result<Option<pd_filter::sources::GameUpdate>, String>)>>>,
     update_ask: Option<(i64, String, pd_filter::sources::GameUpdate)>,
+    /// A game that did not start because its saves changed both here and in the store's cloud (filled by the thread that reads its process), then the question on screen.
+    saves_slot: Arc<std::sync::Mutex<Option<(i64, i64, i64)>>>,
+    saves_ask: Option<(i64, String, i64, i64)>,
     exe_pick: Option<(i64, String, bool, Vec<String>)>,   // the user picks the program for a game: (game, name, launch it afterwards, candidates)
     pick: pick_page::PickState,
     sync: Option<sync::SyncJob>,
@@ -1170,6 +1175,7 @@ impl HomeState {
     }
     /// The update check a launch started: a newer build asks, anything else (none, or the store could not be asked) just starts the game.
     fn poll_update_check(&mut self) {
+        if let Some((appid, here, cloud)) = self.saves_slot.lock().ok().and_then(|mut s| s.take()) { let name = self.data.info(appid).map(|g| g.name.clone()).unwrap_or_default(); self.saves_ask = Some((appid, name, here, cloud)); if let Some(c) = &self.companion_ctx { c.request_repaint(); } }
         let got = self.update_slot.lock().ok().and_then(|mut s| s.take());
         let Some((appid, r)) = got else { return };
         if let Some(c) = &self.companion_ctx { c.request_repaint(); }
@@ -1251,9 +1257,10 @@ impl HomeState {
                     // a game that dies within a second with an error is told about (PlayDate's `check_launch`); one still running or finished cleanly is left alone
                     Ok(mut child) => { let q = self.late_notices.clone(); let wake = self.companion_ctx.clone(); let name = std::path::Path::new(&program).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(program.clone());
                         // Zest's own helper: its lines go to the log, and why a game did not start (which can take a while to turn out) is shown
-                        if own { std::thread::spawn(move || {
+                        if own { let saves = self.saves_slot.clone(); std::thread::spawn(move || {
                             if let Some(e) = child.stderr.take() { use std::io::BufRead; for l in std::io::BufReader::new(e).split(b'\n').map_while(Result::ok) {
                                 let l = String::from_utf8_lossy(&l).to_string();
+                                if let (Some(id), Some((h, c))) = (appid, l.strip_prefix(SAVES_DIFFER).and_then(|t| t.split_once(' ')).and_then(|(h, c)| Some((h.parse().ok()?, c.trim().parse().ok()?)))) { if let Ok(mut s) = saves.lock() { *s = Some((id, h, c)); } if let Some(c) = &wake { c.request_repaint(); } continue; }
                                 match l.strip_prefix(EA_PLAY_FAILED) { Some(why) => { pd_filter::net::log(&format!("the game did not start: {why}")); if let Ok(mut v) = q.lock() { v.push(why.to_string()); } if let Some(c) = &wake { c.request_repaint(); } } None => pd_filter::net::log(&l) }
                             } }
                             let _ = child.wait(); }); return; }
@@ -1270,6 +1277,11 @@ impl HomeState {
                 }
             }
             A::Message(m) => self.toast(m),
+            A::ClearPrefix { game, prefix, keep } => {
+                // only a game's own prefix, and only once the game itself is gone
+                let p = std::path::Path::new(&prefix); let own = p.is_absolute() && p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == ".prefixes");
+                if own && p.is_dir() && !std::path::Path::new(&game).exists() { if let Err(e) = pd_filter::wine::clear_prefix(p, keep) { pd_filter::net::log(&format!("uninstall: {prefix} is not all gone: {e}")); } }
+            }
             A::PickExecutable { dir, candidates } => {
                 if let Some(id) = appid { let name = self.data.info(id).map(|g| g.name.clone()).unwrap_or_default(); let _ = dir; self.exe_pick = Some((id, name, true, candidates)); }
             }
@@ -1385,10 +1397,15 @@ impl HomeState {
                     }
                     if src.has_dlc(&gr) { self.ask_dlc(src, gr); return; }
                     self.begin_install(appid, &gr.platform, &gr.name);
-                } else if action == "launch" && src.updates_itself(&gr) {
+                } else if action == "launch" && (src.updates_itself(&gr) || src.own_prefix(&gr).is_some_and(|p| pd_filter::wine::prefix_in_use(&p))) {
+                    // its last session may still be closing: wait for that (one that keeps running is refused by the launch itself).
                     // a game Zest installed and keeps up to date: ask the store for a newer build first (off the UI thread), then play or offer the update
                     let (slot, ctx, g2) = (self.update_slot.clone(), self.companion_ctx.clone(), gr.clone());
-                    std::thread::spawn(move || { let r = src.update_available(&g2); if let Ok(mut s) = slot.lock() { *s = Some((g2.appid, r)); } if let Some(c) = ctx { c.request_repaint(); } });
+                    let busy = self.launching.clone(); if !busy.lock().map_or(true, |mut b| b.insert(appid)) { return; }
+                    std::thread::spawn(move || {
+                        let closed = src.own_prefix(&g2).map_or(true, |p| pd_filter::wine::wait_while(|| pd_filter::wine::prefix_in_use(&p), pd_filter::wine::CLOSING));
+                        let r = if closed { src.update_available(&g2) } else { Ok(None) };
+                        if let Ok(mut s) = slot.lock() { *s = Some((g2.appid, r)); } if let Ok(mut b) = busy.lock() { b.remove(&g2.appid); } if let Some(c) = ctx { c.request_repaint(); } });
                 } else if action == "launch" {
                     match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
                 } else { match src.uninstall(&gr) {
@@ -4060,6 +4077,22 @@ impl Own {
                 if update { let platform = hs.data.game_ref(appid).map(|g| g.platform).unwrap_or_default(); hs.begin_install(appid, &platform, &name); } else { hs.launch_now(appid); }
             }
         }
+        if let Some((appid, name, here, cloud)) = hs.saves_ask.clone() {
+            let accent = hs.accent; let mut pick: Option<bool> = None; let now = pd_filter::signins::now(); let ago = |t: i64| if t > 0 { pd_filter::import_playdate::ago(t, now) } else { "unknown".to_string() };
+            let out = ui_kit::modal(ui.ctx(), "saves_ask", "Which saves?", 30.0, |ui, r| {
+                ui.label(egui::RichText::new(&name).size(0.95 * r).strong().color(ui_kit::TEXT()));
+                ui.label(ui_kit::muted("The saves on this PC and the ones in the store's cloud are different. The ones you pick replace the others; Zest keeps a copy of those.", 0.85 * r));
+                ui.label(ui_kit::muted(format!("This PC: {}. Cloud: {}.", ago(here), ago(cloud)), 0.85 * r));
+                ui.add_space(0.4 * r);
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, "USE THIS PC'S", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(true); }
+                    if ui_kit::button(ui, "USE THE CLOUD'S", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(false); }
+                });
+            });
+            if out.closed { hs.saves_ask = None; }
+            if let Some(h) = pick { hs.saves_ask = None;
+                if let Some(gr) = hs.data.game_ref(appid) { if let Some(src) = hs.sources.for_game(&gr.platform, &gr.platform_id).cloned() { match src.choose_saves(&gr, h) { Ok(()) => hs.launch_now(appid), Err(e) => hs.toast(e) } } } }
+        }
         if let Some((appid, name, opts)) = hs.install_pick.clone() {
             let accent = hs.accent;
             let mut chosen: Option<String> = None;
@@ -6451,7 +6484,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
@@ -6593,6 +6626,8 @@ impl ApplicationHandler for Shell {
 
 /// How the `--ea-play` and `--ubi-play` processes say why a game did not start.
 const EA_PLAY_FAILED: &str = "zest-error: ";
+/// How `--ubi-play` says that the person has to choose between two sets of saves first: when each was made (Unix time).
+const SAVES_DIFFER: &str = "zest-saves: ";
 fn main() {
     // `zest --version`: the self-updater asks a downloaded program this before it swaps anything
     if std::env::args().nth(1).as_deref() == Some("--version") { println!("Zest {}", pd_filter::updater::VERSION); return; }
@@ -6626,7 +6661,7 @@ fn main() {
         pd_filter::net::set_logger(|m| { use std::io::Write; let _ = writeln!(std::io::stderr(), "{m}"); });
         let order = std::env::var(pd_filter::ubisoft_play::ORDER_VAR).ok().and_then(|o| pd_filter::ubisoft_play::Order::from_text(&o));
         std::env::remove_var(pd_filter::ubisoft_play::ORDER_VAR);
-        if let Err(e) = order.map_or(Err("nothing to start".to_string()), pd_filter::ubisoft_play::play) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
+        { use std::io::Write; match order.map_or(Err("nothing to start".to_string()), pd_filter::ubisoft_play::play) { Ok(None) => {} Ok(Some(d)) => { let _ = writeln!(std::io::stderr(), "{SAVES_DIFFER}{} {}", d.here, d.cloud); } Err(e) => { let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); } } }
         return;
     }
     // `zest --zest-watch <exe> <old copy> <data folder> <old pid> <version>`: the update supervisor (pd_filter::selfupdate), started by the old program

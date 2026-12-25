@@ -428,6 +428,7 @@ impl EpicSource {
         } else { None };
         let args = ei::launch_args(&s("launch_command"), &s("app_name"), &s("namespace"), &account, &display, &code, ovt.as_deref());
         let cwd = exe.parent().map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
+        if crate::wine::prefix_in_use(&self.native_prefix(g.appid)) { return Err(format!("{} is already running.", g.name)); }
         log(&format!("Epic: starting {} ({}) from {}", g.name, s("app_name"), exe.display()));
         // a native build (the Mac build on a Mac) runs as it is; a Windows build outside Windows runs in the game's own prefix
         let native = cfg!(windows) || (s("platform") == "Mac" && cfg!(target_os = "macos"));
@@ -660,6 +661,7 @@ impl LibrarySource for EpicSource {
     }
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, launch: true, installed_scan: true, description: true, art: true, store_page: true, purchase_dates: true, install: self.native_on(), uninstall: true, ..Default::default() } }
     fn native_install_choice(&self) -> Option<bool> { Some(self.native_on()) }
+    fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_marker(g).map(|_| self.native_prefix(g.appid)) }
     fn updates_itself(&self, g: &GameRef) -> bool { g.installed && Self::native_marker(g).is_some() }
     fn update_available(&self, g: &GameRef) -> Result<Option<super::GameUpdate>, String> {
         use super::epic_install as ei;

@@ -413,7 +413,7 @@ impl EaSource {
         crate::wine::resolve_system()?;
         let token = self.token().ok_or("Connect your EA account (Game Sources) to play EA games Zest downloaded")?;
         let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: self.get("pid").unwrap_or_default(), name: self.get("display_name").unwrap_or_default() };
-        let me = std::env::current_exe().map_err(|e| format!("Zest could not find its own program: {e}"))?;
+        let me = super::own_program()?;
         let env = vec![(super::ea_play::ORDER_VAR.to_string(), Some(order.to_text()))];
         let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ea-play".into()], dir: None, env };
         Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {}...", g.name)), spawn]), record: true })
@@ -608,6 +608,7 @@ impl LibrarySource for EaSource {
     fn watch_paths(&self) -> Vec<(PathBuf, bool)> { if cfg!(windows) { vec![] } else { self.prefix().map(|p| vec![(p.join("drive_c/Program Files/EA Games"), true)]).unwrap_or_default() } }
 
     /// A game Zest downloaded is Zest's own business; for all others install, launch and uninstall are "open the EA App" (the same approach as Lutris).
+    fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_game(g).map(|_| self.native_prefix(g.appid)) }
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         if let Some(dir) = Self::native_game(g).filter(|_| g.installed) { return self.native_launch(g, &dir); }
         self.open_app(if g.installed { "Play" } else { "Install" }, &g.name).map(|action| Launch { action, record: false })

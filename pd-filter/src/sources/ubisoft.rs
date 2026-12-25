@@ -301,7 +301,7 @@ impl UbisoftSource {
         crate::wine::resolve_system()?;
         let session = self.session().map_err(UbiErr::text)?;
         let order = crate::ubisoft_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), session };
-        let me = std::env::current_exe().map_err(|e| format!("Zest could not find its own program: {e}"))?;
+        let me = super::own_program()?;
         let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ubi-play".into()], dir: None, env: vec![(crate::ubisoft_play::ORDER_VAR.to_string(), Some(order.to_text()))] };
         Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {}...", g.name)), spawn]), record: true })
     }
@@ -378,6 +378,8 @@ impl LibrarySource for UbisoftSource {
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ubisoft", "native_install", on) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> { self.native_install(g, progress, cancel) }
+    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { let f = crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)); std::fs::write(&f, if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
+    fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_game(g).map(|_| self.native_prefix(g.appid)) }
     fn updates_itself(&self, g: &GameRef) -> bool { g.installed && self.native_on() && Self::native_game(g).is_some() }
     /// A newer build, or a part of the same build the account did not own before (DLC bought since).
     fn update_available(&self, g: &GameRef) -> Result<Option<GameUpdate>, String> {
@@ -456,7 +458,13 @@ impl LibrarySource for UbisoftSource {
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
         let pid = g.platform_id.trim();
         if pid.is_empty() { return Err("Game has no space ID: try syncing again".into()); }
-        if let Some((dir, _)) = Self::native_game(g) { return Ok(Action::RemoveInstall { delete: crate::installdir::is_inside(&dir, &self.native_dir()), dir: dir.to_string_lossy().to_string() }); }
+        if let Some((dir, k)) = Self::native_game(g) {
+            let prefix = self.native_prefix(g.appid); if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is running. Close it first.", g.name)); }
+            let (delete, dir) = (crate::installdir::is_inside(&dir, &self.native_dir()), dir.to_string_lossy().to_string()); let remove = Action::RemoveInstall { delete, dir: dir.clone() }; if !delete || !prefix.is_dir() { return Ok(remove); }
+            // nothing of the game stays when its saves are in Ubisoft's cloud and no achievement waits to be sent
+            let safe = self.saved_session().is_some_and(|s| crate::ubisoft_cloud::Saves::of(&prefix, &s.user_id, k.product).safe_in_cloud()) && !prefix.join("zest/achievements.json").exists();
+            return Ok(Action::Many(vec![remove, Action::ClearPrefix { game: dir, prefix: prefix.to_string_lossy().to_string(), keep: !safe }]));
+        }
         self.send(format!("uplay://uninstall/{}", self.launch_id(pid)))
     }
 }

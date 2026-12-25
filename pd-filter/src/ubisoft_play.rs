@@ -29,7 +29,8 @@ fn items(all: &[crate::ubisoft_account::Owned]) -> Vec<Item> { all.iter().filter
 pub struct Desk { pub product: u64, pub owned: Vec<Item>, pub user_id: String, pub name: String, pub ticket: String, pub app_id: String, /// The game's folder as Windows writes it, with `/` and a `/` at the end.
     pub root: String, /// The program under it, with `/`.
     pub exe: String, /// The folder it runs in, below `root` (empty = `root` itself).
-    pub folder: String, pub language: String, pub chunks: Vec<u64>, /// Set once the game has asked for a Denuvo activation.
+    pub folder: String, pub language: String, pub chunks: Vec<u64>, /// None = the game has none.
+    pub achievements: Option<Arc<crate::ubisoft_achievements::Achievements>>, /// Set once the game has asked for a Denuvo activation.
     pub denuvo: Arc<std::sync::atomic::AtomicBool> }
 impl Desk {
     fn saves(&self) -> String { format!("C:/{LAUNCHER_DIR}/savegames/{}/{}/", self.user_id, self.product) }
@@ -72,8 +73,8 @@ impl Desk {
             let l = self.owned.iter().fold(e().int(1, q.int(1)).int(2, 1), |r, i| r.msg(3, e().int(1, i.product).int(2, if i.addon { 2 } else { 1 }).int(3, 1).int(4, 3).int(6, i.activation)));
             return Some(e().msg(15, e().msg(1, l)).done());
         }
-        // achievements: "unavailable", so that a game does not wait for them
-        if let Some(a) = m.msg(8) { for n in [1, 3] { if let Some(q) = a.msg(n) { return Some(e().msg(5, e().msg(n, e().int(1, q.int(1)).int(2, 8))).done()); } } }
+        // achievements; where there are none "unavailable", so that a game does not wait for them
+        if let Some(a) = m.msg(8) { if let Some(r) = self.achievements.as_ref().and_then(|x| x.answer(&a)) { return Some(e().msg(5, r).done()); } for n in [1, 3] { if let Some(q) = a.msg(n) { return Some(e().msg(5, e().msg(n, e().int(1, q.int(1)).int(2, 8))).done()); } } }
         // not a streamed game; the rest of what a streaming service would know is "not found"
         if let Some(s) = m.msg(27) { let r = e().int(1, s.int(1)); return Some(e().msg(20, if s.has(3) { r.int(2, 1).msg(4, e().int(1, 0)) } else { r.int(2, 4) }).done()); }
         None
@@ -177,8 +178,11 @@ impl Order {
     pub fn to_text(&self) -> String { serde_json::json!({"dir": self.dir, "prefix": self.prefix, "session": self.session.to_json()}).to_string() }
     pub fn from_text(t: &str) -> Option<Order> { let v: serde_json::Value = serde_json::from_str(t).ok()?; let s = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from); Some(Order { dir: s("dir")?, prefix: s("prefix")?, session: crate::ubisoft_account::Session::from_json(&v["session"])? }) }
 }
-/// `zest --ubi-play`: asks Ubisoft for the game's ticket, starts the game and answers it until it ends. Err = why it did not start, for the person.
-pub fn play(o: Order) -> Result<(), String> {
+/// Where the answer to "which saves?" waits for the next start.
+pub fn choice_file(prefix: &Path) -> PathBuf { prefix.join("zest/cloud-choice") }
+/// `zest --ubi-play`: asks Ubisoft for the game's ticket, starts the game and answers it until it ends. Err = why it did not start, for the person. Some = it did not start because the
+/// person has to choose first: the saves here and those in Ubisoft's cloud both changed.
+pub fn play(o: Order) -> Result<Option<crate::ubisoft_cloud::Differ>, String> {
     use crate::ubisoft_account as ua; let dir = PathBuf::from(&o.dir);
     let again = "Install the game again."; let k = crate::ubisoft_install::read_marker(&dir).ok_or(format!("This game's folder is missing what Zest wrote when it installed it. {again}"))?;
     let m = crate::ubisoft_install::kept_manifest(&dir).ok_or(format!("This game's folder is missing what Zest wrote when it installed it. {again}"))?;
@@ -187,10 +191,19 @@ pub fn play(o: Order) -> Result<(), String> {
         let g = l.iter().find(|g| g.product == k.product).cloned().ok_or(ua::UbiErr::Other("Ubisoft says this account does not own the game.".into()))?; let t = ua::game_ticket(&mut d, &mut own, &o.session, g.uplay)?; Ok((g, l, t)) })().map_err(ua::UbiErr::text)?;
     let desk = Desk { product: k.product, owned: items(&all), user_id: o.session.user_id.clone(), name: o.session.name.clone(), ticket,
         app_id: g.app_id.clone(), root: root_of(&dir), exe: k.exe.clone(), folder: k.folder.clone(), language: crate::ubisoft_install::LANGUAGE.into(), chunks: k.chunks.clone(), ..Default::default() };
+    let earned = crate::ubisoft_achievements::Achievements::of(&crate::net::UreqHttp::new(), &o.session, &g.config, Path::new(&o.prefix)); let desk = Desk { achievements: earned.clone(), ..desk };
+    if let Some(a) = &earned { a.sync(); }
+    // saves: what goes wrong here never keeps a game from starting
+    let (http, prefix) = (crate::net::UreqHttp::new(), PathBuf::from(&o.prefix)); let saves = crate::ubisoft_cloud::Saves::of(&prefix, &o.session.user_id, k.product); let mut cloud = crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product);
+    let choice = std::fs::read_to_string(choice_file(&prefix)).ok().map(|t| t == "here"); let _ = std::fs::remove_file(choice_file(&prefix));
+    match saves.before(&mut cloud, choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => log(&format!("Ubisoft saves: {e}")) }
     let denuvo = desk.denuvo.clone(); let registry = own_registry(&m, &dir, crate::ubisoft_install::LANGUAGE);
     run(Start { desk, prefix: PathBuf::from(&o.prefix), dir, args: k.args, registry })?;
+    if let Some(a) = &earned { a.sync(); }   // waits for one being sent, and sends what is left
+    // a connection opened before the game started has long been closed
+    if let Err(e) = saves.after(&mut crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product)) { log(&format!("Ubisoft saves: not sent: {e}")); }
     if denuvo.load(std::sync::atomic::Ordering::Relaxed) { return Err("This game uses Denuvo copy protection, which Zest cannot activate. Play it through Ubisoft Connect instead.".into()); }
-    Ok(())
+    Ok(None)
 }
 
 pub struct Start { pub desk: Desk, pub dir: PathBuf, pub prefix: PathBuf, pub args: String, pub registry: Vec<(String, String, Result<String, u64>)> }

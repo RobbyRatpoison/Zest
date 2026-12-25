@@ -41,6 +41,8 @@ pub trait Http: Send + Sync {
     /// Redirects are followed; there is no overall time limit, only a connect and a read-stall limit. Default: not supported.
     fn get_stream(&self, _url: &str, _headers: &[(&str, &str)], _on_head: &mut dyn FnMut(u16, Option<u64>) -> bool, _on_chunk: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), NetError> { Err(NetError("streaming GET not supported".into())) }
     /// POST a JSON body. Default: not supported (fakes that only GET need not implement it).
+    /// PUT of raw bytes; the status. Default: not supported.
+    fn put_bytes(&self, _url: &str, _headers: &[(&str, &str)], _body: &[u8], _timeout: Duration) -> Result<u16, NetError> { Err(NetError("PUT not supported".into())) }
     fn post(&self, _url: &str, _headers: &[(&str, &str)], _body: &str, _timeout: Duration) -> Result<Response, NetError> { Err(NetError("POST not supported".into())) }
 }
 
@@ -140,6 +142,10 @@ impl Http for UreqHttp {
             if n == 0 { return Ok(()); }
             if !on_chunk(&buf[..n]) { return Ok(()); }
         }
+    }
+    fn put_bytes(&self, url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Result<u16, NetError> {
+        let mut req = self.agent.put(url).timeout(timeout); for (k, v) in headers { req = req.set(k, v); }
+        match req.send_bytes(body) { Ok(r) => Ok(r.status()), Err(ureq::Error::Status(c, _)) => Ok(c), Err(ureq::Error::Transport(t)) => Err(NetError(format!("{:?}{}", t.kind(), t.message().map(|m| format!(": {}", strip_urls(m))).unwrap_or_default()))) }
     }
     fn post(&self, url: &str, headers: &[(&str, &str)], body: &str, timeout: Duration) -> Result<Response, NetError> {
         let mut req = self.agent.post(url).timeout(timeout);

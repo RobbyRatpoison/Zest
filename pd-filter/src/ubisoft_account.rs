@@ -9,7 +9,7 @@ use crate::net::Http;
 
 const SESSIONS: &str = "https://public-ubiservices.ubi.com/v3/profiles/sessions";
 /// Ubisoft Connect for PC, whose services the session is for.
-const APP_ID: &str = "f68a4bb5-608a-4ff2-8123-be8ef797e0a6";
+pub const APP_ID: &str = "f68a4bb5-608a-4ff2-8123-be8ef797e0a6";
 /// The website's own sign-in page.
 pub const LOGIN_URL: &str = "https://connect.ubisoft.com/login?appId=82b650c0-6cb3-40c0-9f41-25a53b62b206&genomeId=42d07c95-9914-4450-8b38-267c4e462b21&lang=en-US&nextUrl=https:%2F%2Fconnect.ubisoft.com%2Fready";
 const HOST: &str = "dmx.upc.ubisoft.com";
@@ -75,7 +75,7 @@ pub fn renew(http: &dyn Http, old: &Session, now: i64) -> Result<Session, UbiErr
 
 // ------------------------------------------------------------------ protobuf
 
-#[derive(Default)] pub struct Out(Vec<u8>);
+#[derive(Clone, Default)] pub struct Out(Vec<u8>);
 impl Out {
     fn varint(&mut self, mut v: u64) { loop { let b = (v & 0x7f) as u8; v >>= 7; if v == 0 { self.0.push(b); return; } self.0.push(b | 0x80); } }
     pub fn int(mut self, field: u64, v: u64) -> Self { self.varint(field << 3); self.varint(v); self }
@@ -168,6 +168,18 @@ impl Demux {
         let r = self.request(3, Out::default().text(2, service))?; let r = In::parse(&r).unwrap_or_default();
         if r.int(2) == 0 { return Err(other(format!("Ubisoft did not open its {service}."))); }
         Ok(Service { id: r.int(1), next: 1 })
+    }
+    /// One request to a service whose messages go without the outer wrapper the others have (`achievements_service`).
+    pub fn call_bare(&mut self, s: &mut Service, build: impl FnOnce(Out) -> Out) -> Result<Vec<u8>, UbiErr> {
+        let id = s.next; s.next += 1; let m = build(Out::default().int(1, id)).done(); let mut framed = (m.len() as u32).to_be_bytes().to_vec(); framed.extend_from_slice(&m);
+        self.send(&Out::default().msg(2, Out::default().msg(1, Out::default().int(1, s.id).bytes(2, &framed))).done())?;
+        for _ in 0..200 {
+            let b = self.receive()?; let Some(push) = In::parse(&b).and_then(|m| m.msg(2)) else { continue };
+            if push.msg(2).is_some_and(|c| c.int(1) == s.id) { return Err(other("Ubisoft closed the connection.")); }
+            let Some(data) = push.msg(1).filter(|d| d.int(1) == s.id).and_then(|d| d.bytes(2)).filter(|d| d.len() >= 4) else { continue };
+            if In::parse(&data[4..]).is_some_and(|x| x.int(1) == id) { return Ok(data[4..].to_vec()); }
+        }
+        Err(other("Ubisoft's service gave no answer."))
     }
     /// One request to a service: `build` gets a request holding its number. The answer is the service's response message.
     pub fn call(&mut self, s: &mut Service, build: impl FnOnce(Out) -> Out) -> Result<Vec<u8>, UbiErr> {
@@ -297,6 +309,38 @@ pub(crate) mod tests {
             println!("add-on {:>6} kind {} state {} build {} part of {:?}: {:?} / {:?}", g.product, g.kind, g.state, !g.manifest.is_empty(), g.part_of, name("name:"), name("l1:")); }
         for g in g.iter().filter(|g| g.kind == 0) { let e = crate::sources::ubisoft::parse_entry(g.product, g.uplay, g.config.as_bytes());
             println!("{:>6} {:>6} state {} build {} {} {:?}", g.product, g.uplay, g.state, g.manifest, e.as_ref().map_or("?", |e| &e.name), e.as_ref().and_then(|e| e.third_party_platform.clone())); }
+    }
+    /// What Ubisoft has on record, for every game with achievements (only reads: nothing waits in the empty folder it uses).
+    #[test] #[ignore] fn real_ubisoft_achievements() {
+        let s = real_session(); let (d, _own, l) = open_owned(&s).expect("connect"); drop(d); let http = crate::net::UreqHttp::new(); crate::net::set_logger(|m| println!("{m}"));
+        for g in l.iter().filter(|g| g.is_game()) { let dir = std::env::temp_dir().join(format!("zest_ubi_ach_live_{}_{}", std::process::id(), g.product));
+            if let Some(a) = crate::ubisoft_achievements::Achievements::of(&http, &s, &g.config, &dir) { a.sync(); let all = |only| In::parse(&a.answer(&In::parse(&Out::default().msg(1, Out::default().int(1, 1).int(2, only)).done()).unwrap()).unwrap().done()).unwrap().msg(1).unwrap().all(3).into_iter().map(|x| { let x = In::parse(x).unwrap(); (x.text(2), x.int(5)) }).collect::<Vec<_>>();
+                println!("{:>6}: {} of {} earned {:?}", g.product, all(1).len(), all(0).len(), all(1)); }
+            let _ = std::fs::remove_dir_all(&dir); }
+    }
+    /// Which games have saves in Ubisoft's cloud? Only reads the list (slots, sizes, times).
+    #[test] #[ignore] fn real_ubisoft_cloud_saves() {
+        let s = real_session(); let http = crate::net::UreqHttp::new(); let (d, _own, l) = open_owned(&s).expect("connect"); drop(d); let auth = format!("Ubi_v1 t={}", s.ticket);
+        for g in l.iter().filter(|g| g.is_game()) {
+            let u = format!("https://public-ubiservices.ubi.com/v1/profiles/{}/entities?name=upcCloudSaveUplayId_{}", s.user_id, g.product);
+            let r = crate::net::Http::get(&http, &u, &[("Ubi-AppId", APP_ID), ("Ubi-SessionId", &s.session_id), ("Authorization", &auth)], Duration::from_secs(15));
+            match r { Err(e) => println!("{}: {}", g.product, e.0), Ok(r) => { let v: Value = serde_json::from_str(&r.body).unwrap_or_default(); let e = v["entities"].as_array().cloned().unwrap_or_default();
+                println!("{:>6} {}: {}", g.product, r.status, e.iter().map(|e| format!("revision {} on {}: {}", e["revision"], e["obj"]["timestamp"], e["obj"]["slots"])).collect::<Vec<_>>().join(" | ")); } }
+        }
+    }
+    /// Downloads the cloud saves of ZEST_UBI_PRODUCTS (numbers with commas) into ZEST_OUT and prints how each file starts next to what the list says of it. Changes nothing at Ubisoft.
+    #[test] #[ignore] fn real_ubisoft_cloud_download() {
+        use std::io::Read; let s = real_session(); let http = crate::net::UreqHttp::new(); let out = std::path::PathBuf::from(std::env::var("ZEST_OUT").unwrap()); let (mut d, mut own, _) = open_owned(&s).expect("connect"); let mut cloud = d.open("cloudsave_service").map_err(|e| e.text()).expect("service");
+        for p in std::env::var("ZEST_UBI_PRODUCTS").unwrap().split(',').map(|p| p.parse::<u64>().unwrap()) {
+            let u = format!("https://public-ubiservices.ubi.com/v1/profiles/{}/entities?name=upcCloudSaveUplayId_{p}", s.user_id); let auth = format!("Ubi_v1 t={}", s.ticket);
+            let r = crate::net::Http::get(&http, &u, &[("Ubi-AppId", APP_ID), ("Ubi-SessionId", &s.session_id), ("Authorization", &auth)], Duration::from_secs(15)).unwrap(); let v: Value = serde_json::from_str(&r.body).unwrap();
+            let token = ownership_token(&mut d, &mut own, &s, p).map_err(|e| e.text()).unwrap();
+            for slot in v["entities"][0]["obj"]["slots"].as_array().cloned().unwrap_or_default() { let id = slot["id"].to_string();
+                let r = d.call(&mut cloud, |q| q.msg(2, Out::default().text(1, &token).int(2, p).int(3, 2).msg(4, Out::default().text(1, &id)))).map_err(|e| e.text()).unwrap(); let r = In::parse(&r).and_then(|r| r.msg(2)).unwrap_or_default();
+                let Some(url) = r.msg(2).map(|h| h.text(2)).filter(|u| u.starts_with("https://")) else { println!("{p}/{id}: status {} and no address", r.int(1)); continue };
+                match http.get_bytes(&url, &[], Duration::from_secs(30)) { Err(e) => println!("{p}/{id}: {}", e.0), Ok((c, b)) => { let mut t = vec![]; let z = flate2::read::ZlibDecoder::new(&b[..]).take(64 << 20).read_to_end(&mut t);
+                    println!("{p}/{id}: HTTP {c}, {} bytes, unpacked {z:?}; list says {} bytes, {}", b.len(), slot["size"], slot["hash"]); if c == 200 { std::fs::write(out.join(format!("{p}-{id}.save")), if z.is_ok() { &t } else { &b }).unwrap(); } } } }
+        }
     }
     pub(crate) fn real_session() -> Session {
         let (http, v, now) = (crate::net::UreqHttp::new(), crate::secrets::platform_vault().expect("a keyring"), crate::signins::now());

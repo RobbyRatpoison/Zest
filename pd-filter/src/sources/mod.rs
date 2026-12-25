@@ -52,6 +52,9 @@ pub struct Caps {
 /// One way a game can be downloaded (a platform's build): what the install is told to take (`key`) and what the person is shown (`label`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstallOption { pub key: String, pub label: String }
+/// Zest's own program, to start a game through it. Once an update has replaced the file, Linux calls the running one "zest (deleted)": the new one in its place is meant.
+pub(crate) fn own_program() -> Result<PathBuf, String> { std::env::current_exe().map(replaced).map_err(|e| format!("Zest could not find its own program: {e}")) }
+fn replaced(p: PathBuf) -> PathBuf { match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")).map(PathBuf::from) { Some(n) if !p.exists() && n.is_file() => n, _ => p } }
 /// A newer build of a game Zest installed: the version on disk, the store's, and roughly how much has to be downloaded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameUpdate { pub from: String, pub to: String, pub bytes: u64 }
@@ -114,6 +117,8 @@ pub enum Action {
     Many(Vec<Action>),
     /// The game's files are removed (`delete`) or only forgotten (the folder is outside the games folder, so it is left alone), then the game is marked not installed.
     RemoveInstall { dir: String, delete: bool },
+    /// After an uninstall that worked (`game` is gone): the game's own Wine prefix goes too. `keep` = what may hold saves stays.
+    ClearPrefix { game: String, prefix: String, keep: bool },
     /// Several files in the game's folder could start it and nothing says which: the app asks, saves the answer as the game's executable and launches again. `candidates` are relative to `dir`.
     PickExecutable { dir: String, candidates: Vec<String> },
 }
@@ -191,6 +196,10 @@ pub trait LibrarySource: Send + Sync {
     fn native_install_choice(&self) -> Option<bool> { None }
     /// Cheap (no network): is this an installed game whose updates Zest installs itself? Launch then asks `update_available` first.
     fn updates_itself(&self, _g: &GameRef) -> bool { false }
+    /// The person's answer when a game's saves changed both here and in the store's cloud: which ones the next start uses (true = the ones here).
+    fn choose_saves(&self, _g: &GameRef, _here: bool) -> Result<(), String> { Ok(()) }
+    /// The Wine prefix that only this game runs in, for a game Zest installed: a launch waits a moment while its last session is still closing.
+    fn own_prefix(&self, _g: &GameRef) -> Option<PathBuf> { None }
     /// Asks the store whether a newer build is out. An update is installed through `install`, which keeps what is already right.
     fn update_available(&self, _g: &GameRef) -> Result<Option<GameUpdate>, String> { Ok(None) }
     fn set_native_install(&self, _on: bool) -> Result<(), String> { Err(format!("{} has no download choice", self.label())) }
@@ -380,6 +389,10 @@ mod tests {
     use super::*;
     struct Fake;
     impl LibrarySource for Fake { fn id(&self) -> &str { "fake" } fn label(&self) -> &str { "Fake Store" } fn caps(&self) -> Caps { Caps { launch: true, ..Default::default() } } }
+    #[test] fn a_replaced_program_is_found_again() {
+        let d = std::env::temp_dir().join(format!("zest_own_{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); let (p, gone) = (d.join("zest"), d.join("zest (deleted)"));
+        assert_eq!(replaced(gone.clone()), gone, "nothing took its place"); std::fs::write(&p, "x").unwrap(); assert_eq!((replaced(gone), replaced(p.clone())), (p.clone(), p)); let _ = std::fs::remove_dir_all(&d);
+    }
     #[test] fn every_builtin_has_a_known_label_a_valid_id_and_no_emulated_clash() {
         let http: Arc<dyn Http> = Arc::new(crate::net::UreqHttp::new());
         let mut r = Registry::builtin(); r.register_builtins(&SourceEnv { http, config_dir: PathBuf::from("/nonexistent"), db: PathBuf::from("/nonexistent/g.db") });
