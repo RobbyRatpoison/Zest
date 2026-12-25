@@ -306,6 +306,31 @@ mod tests {
         assert!(save_login(&fake(false), &d, r#"{"x":"y"}"#).is_err() && saved_cookies(&d).is_none(), "a rejected login is not kept");
         clear(&d).unwrap(); assert!(saved_cookies(&d).is_none() && saved_battletag(&d).is_none());
     }
+    /// Why does a saved sign-in not renew? Walks the renewal and prints hosts, paths and cookie names (never values). Reads the dev app's sign-in and changes nothing.
+    #[test] #[ignore] fn real_battle_net_renewal() {
+        let dir = std::path::PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR")); let v = crate::secrets::platform_vault().expect("a keyring");
+        let raw = crate::account::plugin_secret_in(v.as_ref(), &dir, "battle_net", "web_cookies").expect("a saved sign-in"); let saved: BTreeMap<String, String> = serde_json::from_str(&raw).unwrap();
+        println!("saved: {:?}", saved.keys().collect::<Vec<_>>()); let http = crate::net::UreqHttp::new();
+        for (what, drop) in [("everything", &[][..]), ("without the short-lived ones", &["SESSIONID", "JSESSIONID", "XSRF-TOKEN", "sessionTrackingId"][..]), ("only the long sign-in", &["SESSIONID", "JSESSIONID", "XSRF-TOKEN", "sessionTrackingId", "_ga", "_gid", "BA-tassadar-cl", "cl", "opt"][..])] {
+            println!("== {what}"); let mut own: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new(); let mut shared = saved.clone(); shared.retain(|k, _| !drop.contains(&k.as_str()));
+            let mut url = format!("{BASE}/oauth2/authorization/account-settings");
+            for step in 0..14 {
+                if !is_battle_net(&url) { println!("  points away"); break; }
+                let host = url[8..].split(['/', '?']).next().unwrap().to_string(); let mut m = shared.clone(); m.extend(own.get(&host).cloned().unwrap_or_default());
+                let c = m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+                let r = http.get_raw(&url, &[("Cookie", c.as_str()), ("User-Agent", UA), ("Accept", "text/html,application/json;q=0.9,*/*;q=0.5")], Duration::from_secs(15)).unwrap();
+                let set: Vec<String> = r.header_all("set-cookie").iter().map(|c| { let low = c.to_ascii_lowercase(); let (n, v) = c.split(';').next().unwrap().split_once('=').unwrap(); let wide = low.contains("domain=");
+                    let to = if wide { &mut shared } else { own.entry(host.clone()).or_default() }; if v.is_empty() || low.contains("max-age=0") { to.remove(n); } else { to.insert(n.into(), v.into()); }
+                    format!("{n}{}{}", if wide { "*" } else { "" }, if v.is_empty() || low.contains("max-age=0") { " (removed)" } else { "" }) }).collect();
+                println!("  {} {} {set:?}", r.status, url.split('?').next().unwrap());
+                if (300..400).contains(&r.status) { let l = r.header_all("location").first().map(|l| l.to_string()).unwrap(); url = join(&url, &l); continue; }
+                if url.ends_with("/api/") { println!("  signed in: {}", r.body.contains("\"authenticated\":true")); break; }
+                let title = r.body.split("<title>").nth(1).and_then(|t| t.split('<').next()).unwrap_or("").trim().to_string(); for l in r.body.lines().filter(|l| { let l = l.to_ascii_lowercase(); ["persist", "checkbox", "keep me", "remember"].iter().any(|w| l.contains(w)) }) { println!("    | {}", l.trim().chars().take(200).collect::<String>()); }
+                println!("  page: {title:?}, {} bytes, password field {}, script redirect {}", r.body.len(), r.body.contains("type=\"password\""), r.body.contains("location.")); if step > 11 { break; }
+                url = format!("{BASE}/api/");
+            }
+        }
+    }
     #[test] fn the_sign_in_window_waits_for_the_session_cookie_on_the_account_root() {
         let d = login_done(); assert_eq!(d["names"][0], "*"); assert!(d.get("need_prefix").is_none()); assert_eq!(d["url_not_contains"], "/api/|/callback");
         assert_eq!(login_url(), "https://account.battle.net/api/logout");

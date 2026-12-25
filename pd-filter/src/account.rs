@@ -240,6 +240,8 @@ pub fn plugin_secret_get(dir: &Path, plugin: &str, key: &str) -> Option<String> 
     // a harmless value (a user name, an id) stays in config.json; only secret-looking keys use the vault
     if secrets::is_secret_key(key) { secret_get_with(vault_ref().as_deref(), dir, &loc_plugin(plugin, key)) } else { read(dir)?.get(plugin)?.get(key)?.as_str().map(String::from) }
 }
+/// One stored value out of a given vault (the live tests read the dev app's sign-ins this way).
+#[cfg(test)] pub(crate) fn plugin_secret_in(vault: &dyn Vault, dir: &Path, plugin: &str, key: &str) -> Option<String> { secret_get_with(Some(vault), dir, &loc_plugin(plugin, key)) }
 /// Sets (value Some) or removes (None) one stored value; the rest of the file stays as it is.
 pub fn plugin_secret_set(dir: &Path, plugin: &str, key: &str, value: Option<&str>) -> std::io::Result<()> {
     if secrets::is_secret_key(key) && vault_ref().is_some() { return secret_set_with(vault_ref().as_deref(), dir, &loc_plugin(plugin, key), value); }
