@@ -172,6 +172,18 @@ pub fn find_by_name(prefix: &Path, reg: &Registry, game_name: &str) -> Option<St
 
 /// `_install_present` (watcher.py): whether a game is really installed at `install_path`. EA's Cleanup.exe leaves the top folder behind as an empty shell, so the folder alone proves nothing:
 /// the recorded program still existing, or `__Installer/installerdata.xml` still existing, does.
+/// EA's uninstaller for the game installed in `dir`, from its uninstall entry in the prefix: (program, arguments).
+pub fn uninstaller(prefix: &Path, reg: &Registry, dir: &str) -> Option<(PathBuf, Vec<String>)> {
+    let real = |p: &str| std::fs::canonicalize(p.trim_end_matches('/')).ok();
+    let want = real(dir)?;
+    reg.iter().filter_map(|(k, v)| Some((k.strip_suffix("\\installlocation")?, v))).filter(|(_, at)| real(&resolve_windows_path(prefix, &at.replace('\\', "/"))) == Some(want.clone())).find_map(|(key, _)| {
+        let (exe, args) = reg.get(&format!("{key}\\uninstallstring"))?.strip_prefix('"')?.split_once('"')?;
+        if !exe.to_ascii_lowercase().ends_with("\\cleanup.exe") { return None; }
+        let exe = PathBuf::from(resolve_windows_path(prefix, &exe.replace('\\', "/")));
+        exe.is_file().then(|| (exe, args.split_whitespace().map(String::from).collect()))
+    })
+}
+
 pub fn install_present(install_path: &str, exe_rel: Option<&str>) -> bool {
     let dir = Path::new(install_path);
     if install_path.is_empty() || !dir.is_dir() { return false; }
@@ -216,6 +228,17 @@ mod tests {
         let g = golden(); let reg = load_registry(&root());
         for (expr, w) in g["expr"].as_object().unwrap() { assert_eq!(resolve_registry_path(&root(), &reg, expr), want(w), "{expr}"); }
         for (t, w) in g["norm"].as_object().unwrap() { if t != "<none>" { assert_eq!(normalize_title(t), w.as_str().unwrap(), "{t:?}"); } }
+    }
+    #[cfg(unix)] #[test] fn only_eas_own_uninstaller_for_that_folder_is_taken() {
+        let p = std::env::temp_dir().join(format!("zest_eam_un_{}", std::process::id())); let _ = std::fs::remove_dir_all(&p);
+        for d in ["drive_c/Games/A", "drive_c/Games/B", "drive_c/Inst"] { std::fs::create_dir_all(p.join(d)).unwrap(); }
+        std::fs::write(p.join("drive_c/Inst/Cleanup.exe"), b"x").unwrap();
+        std::fs::write(p.join("system.reg"), "[Software\\\\U\\\\x]\n\"InstallLocation\"=\"C:\\\\Games\\\\A\\\\\"\n\"UninstallString\"=\"\\\"C:\\\\Inst\\\\Cleanup.exe\\\" uninstall_game -autologging\"\n").unwrap();
+        let reg = load_registry(&p);
+        let got = uninstaller(&p, &reg, &p.join("drive_c/Games/A").to_string_lossy()).expect("A has one");
+        assert_eq!(got.1, ["uninstall_game", "-autologging"]);
+        assert!(uninstaller(&p, &reg, &p.join("drive_c/Games/B").to_string_lossy()).is_none());
+        let _ = std::fs::remove_dir_all(&p);
     }
     #[test] fn a_gutted_install_is_not_installed() {
         let reg = load_registry(&root()); let dirs = install_dirs(&root(), &reg);

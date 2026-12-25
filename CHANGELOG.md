@@ -3,9 +3,15 @@
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
 ## v2026.12.8
-Read every version's changes in Zest.
+Ubisoft games without Ubisoft Connect, cloud saves, and EA App games that start and uninstall from Zest.
 
 ### New
+- Linux: Ubisoft games can install, update and run without Ubisoft Connect, and their achievements count on your Ubisoft account. Sign in to your Ubisoft account in Game Sources, then turn on "Download games with Zest". Games with anti-cheat or Denuvo copy protection still need Ubisoft Connect.
+- Linux and Mac: cloud saves for Epic and EA games you install without their launchers, and on Linux for Ubisoft games too. Newer saves are downloaded before the game starts, and yours are uploaded when you quit.
+- If the saves on this PC and in the cloud have both changed, Zest asks which to keep. It keeps a copy of the ones that get replaced.
+- Linux: EA achievements only count when you play through the EA App. This was already so for EA games Zest downloads, added in v2026.12.7. The first time you play one that has achievements, Zest asks whether to use the EA App. It remembers your answer for that game, and you can change it in the game's menu. Games without cloud saves do not share progress between the two ways of playing.
+- Linux: Play now starts games in the EA App directly, without pressing Play there too.
+- Linux: Uninstall Game removes a game the EA App installed, after asking you.
 - Changelog in the menu's Help lists what changed in every version.
 - Zest checks your store sign-ins once a day and renews the ones that can be renewed, so they last longer.
 - Zest tells you when a store has signed you out, or is about to. Game Sources shows until when a sign-in lasts, if the store says so.

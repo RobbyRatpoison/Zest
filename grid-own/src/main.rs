@@ -378,6 +378,11 @@ struct HomeState {
     /// A game that did not start because its saves changed both here and in the store's cloud (filled by the thread that reads its process), then the question on screen.
     saves_slot: Arc<std::sync::Mutex<Option<(i64, i64, i64)>>>,
     saves_ask: Option<(i64, String, i64, i64)>,
+    /// With or without the store's launcher: (game, name, its saves would not be shared).
+    launcher_ask: Option<(i64, String, bool)>,
+    /// An uninstall waiting for the person's yes: (game, name, what is asked), then the game they said yes to.
+    uninstall_ask: Option<(i64, String, String)>,
+    uninstall_ok: Option<i64>,
     exe_pick: Option<(i64, String, bool, Vec<String>)>,   // the user picks the program for a game: (game, name, launch it afterwards, candidates)
     pick: pick_page::PickState,
     sync: Option<sync::SyncJob>,
@@ -1244,7 +1249,7 @@ impl HomeState {
             A::OpenUrl(u) => open_url(&u),
             A::Spawn { program, args, dir, env } => {
                 // Zest's own helper lives in the sandbox (and starts the game on the host itself)
-                let own = args.first().is_some_and(|a| a == "--ea-play" || a == "--ubi-play" || a == pd_filter::epic_play::ARG);
+                let own = args.first().is_some_and(|a| a == "--ea-play" || a == pd_filter::sources::ea_app::APP_ARG || a == "--ubi-play" || a == pd_filter::epic_play::ARG);
                 let sandboxed = pd_filter::sandbox::in_flatpak() && !own;
                 let (prog_run, args_run) = pd_filter::sandbox::wrap(&program, &args, dir.as_deref(), &env, sandboxed);
                 let mut cmd = std::process::Command::new(&prog_run);
@@ -1281,6 +1286,9 @@ impl HomeState {
                 // only a game's own prefix, and only once the game itself is gone
                 let p = std::path::Path::new(&prefix); let own = p.is_absolute() && p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == ".prefixes");
                 if own && p.is_dir() && !std::path::Path::new(&game).exists() { if let Err(e) = pd_filter::wine::clear_prefix(p, keep) { pd_filter::net::log(&format!("uninstall: {prefix} is not all gone: {e}")); } }
+            }
+            A::AskLauncher { separate_saves } => {
+                if let Some(id) = appid { let name = self.data.info(id).map(|g| g.name.clone()).unwrap_or_default(); self.launcher_ask = Some((id, name, separate_saves)); }
             }
             A::PickExecutable { dir, candidates } => {
                 if let Some(id) = appid { let name = self.data.info(id).map(|g| g.name.clone()).unwrap_or_default(); let _ = dir; self.exe_pick = Some((id, name, true, candidates)); }
@@ -1369,6 +1377,8 @@ impl HomeState {
             "open_folder" => match self.data.install_path(appid) {
                 Some(p) if std::path::Path::new(&p).exists() => open_url(&p),
                 _ => self.toast("This game is not installed") },
+            // separate saves are not known here without asking EA: the question on first launch already said so
+            "launcher_choice" => { let name = self.data.info(appid).map(|g| g.name.clone()).unwrap_or_default(); self.launcher_ask = Some((appid, name, false)); }
             "dlc" => {
                 let Some(gr) = self.data.game_ref(appid) else { return };
                 if let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() { self.ask_dlc(src, gr); }
@@ -1408,6 +1418,8 @@ impl HomeState {
                         if let Ok(mut s) = slot.lock() { *s = Some((g2.appid, r)); } if let Ok(mut b) = busy.lock() { b.remove(&g2.appid); } if let Some(c) = ctx { c.request_repaint(); } });
                 } else if action == "launch" {
                     match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
+                } else if let Some(q) = src.uninstall_question(&gr).filter(|_| self.uninstall_ok.take() != Some(appid)) {
+                    self.uninstall_ask = Some((appid, gr.name.clone(), q));
                 } else { match src.uninstall(&gr) {
                     Ok(a) => {
                         // an uninstaller was started (Windows): the game leaves the installed shelves once its entry or its folder is gone
@@ -4093,6 +4105,37 @@ impl Own {
             if let Some(h) = pick { hs.saves_ask = None;
                 if let Some(gr) = hs.data.game_ref(appid) { if let Some(src) = hs.sources.for_game(&gr.platform, &gr.platform_id).cloned() { match src.choose_saves(&gr, h) { Ok(()) => hs.launch_now(appid), Err(e) => hs.toast(e) } } } }
         }
+        if let Some((appid, name, q)) = hs.uninstall_ask.clone() {
+            let accent = hs.accent; let mut pick: Option<bool> = None;
+            let out = ui_kit::modal(ui.ctx(), "uninstall_ask", "Uninstall?", 30.0, |ui, r| {
+                ui.label(egui::RichText::new(&name).size(0.95 * r).strong().color(ui_kit::TEXT()));
+                ui.label(ui_kit::muted(&q, 0.85 * r));
+                ui.add_space(0.4 * r);
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, "UNINSTALL", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(true); }
+                    if ui_kit::button(ui, "CANCEL", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(false); }
+                });
+            });
+            if out.closed { hs.uninstall_ask = None; }
+            if let Some(yes) = pick { hs.uninstall_ask = None; if yes { hs.uninstall_ok = Some(appid); hs.run_action("uninstall", appid, (0.0, 0.0)); } }
+        }
+        if let Some((appid, name, separate)) = hs.launcher_ask.clone() {
+            let accent = hs.accent; let mut pick: Option<bool> = None;
+            let out = ui_kit::modal(ui.ctx(), "launcher_ask", "How do you want to play?", 30.0, |ui, r| {
+                ui.label(egui::RichText::new(&name).size(0.95 * r).strong().color(ui_kit::TEXT()));
+                ui.label(ui_kit::muted("This game has achievements. EA only counts them when you play through the EA App. Without it the game starts directly, but new achievements are not recorded.", 0.85 * r));
+                if separate { ui.label(ui_kit::muted("This game has no cloud saves, so your progress is not shared between the two.", 0.85 * r)); }
+                ui.label(ui_kit::muted("Zest remembers this for the game. You can change it in the game's menu.", 0.85 * r));
+                ui.add_space(0.4 * r);
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, "WITH THE EA APP", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(true); }
+                    if ui_kit::button(ui, "WITHOUT IT", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(false); }
+                });
+            });
+            if out.closed { hs.launcher_ask = None; }
+            if let Some(with) = pick { hs.launcher_ask = None;
+                if let Some(gr) = hs.data.game_ref(appid) { if let Some(src) = hs.sources.for_game(&gr.platform, &gr.platform_id).cloned() { match src.choose_launcher(&gr, with) { Ok(()) => hs.launch_now(appid), Err(e) => hs.toast(e) } } } }
+        }
         if let Some((appid, name, opts)) = hs.install_pick.clone() {
             let accent = hs.accent;
             let mut chosen: Option<String> = None;
@@ -4143,6 +4186,7 @@ impl Own {
                 let gr = hs.data.game_ref(appid);
                 let caps = gr.as_ref().and_then(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).map(|s| s.caps())).unwrap_or_default();
                 let has_dlc = g.installed && gr.as_ref().and_then(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).map(|s| s.has_dlc(gr))).unwrap_or(false);
+                let asked_launcher = g.installed && gr.as_ref().is_some_and(|gr| hs.sources.for_game(&gr.platform, &gr.platform_id).is_some_and(|s| s.launcher_choice(gr).is_some()));
                 // Epic's page can differ from the stored slug (`store_pages::epic_slug`)
                 let page = gr.as_ref().and_then(|gr| hs.sources.store_page(gr));
                 let slug = match &page { Some(p) if g.platform == "epic_games" => p.url().strip_prefix("https://store.epicgames.com/p/").unwrap_or(""), _ => gr.as_ref().map_or("", |gr| &gr.slug) };
@@ -4183,6 +4227,7 @@ impl Own {
                         comp = Some(c.rect); main_ids.push(c.id);
                         let t = trailer_store.is_some().then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
                         if let Some(t) = &t { film = Some(t.rect); main_ids.push(t.id); }
+                        if asked_launcher { let rr = ui_kit::menu_row(ui, "\u{2699}", "With or Without EA App", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("launcher_choice".into()); } }
                         if has_dlc { let rr = ui_kit::menu_row(ui, "\u{002B}", "Add DLC", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("dlc".into()); } }
                         // a rule above the two red rows, so a pad press one row too far does not land on them unnoticed
                         { ui.add_space(0.2 * r); let (rule, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover()); ui.painter().rect_filled(rule, 0.0, ui_kit::RULE()); ui.add_space(0.2 * r); }
@@ -6484,7 +6529,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
@@ -6654,6 +6699,14 @@ fn main() {
         std::env::remove_var(pd_filter::sources::ea_play::ORDER_VAR);
         let r = match order { Some(o) => pd_filter::sources::ea_play::run(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), o), None => Err("nothing to start".into()) };
         { use std::io::Write; match r { Ok(None) => {} Ok(Some(d)) => { let _ = writeln!(std::io::stderr(), "{SAVES_DIFFER}{} {}", d.here, d.cloud); } Err(e) => { let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); } } }
+        return;
+    }
+    // `zest --ea-app`: puts an EA game Zest downloaded into the EA App and opens it
+    if std::env::args().nth(1).as_deref() == Some(pd_filter::sources::ea_app::APP_ARG) {
+        pd_filter::net::set_logger(|m| { use std::io::Write; let _ = writeln!(std::io::stderr(), "{m}"); });
+        let order = std::env::var(pd_filter::sources::ea_app::APP_VAR).unwrap_or_default();
+        std::env::remove_var(pd_filter::sources::ea_app::APP_VAR);
+        if let Err(e) = pd_filter::sources::ea_app::play_with_app(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), &order) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
         return;
     }
     // `zest --ubi-play`: the same for a Ubisoft game (pd_filter::ubisoft_play)

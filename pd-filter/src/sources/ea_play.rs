@@ -27,13 +27,14 @@ const LSX_PORT: u16 = 3216;
 #[derive(Clone, Default)]
 pub struct Order { pub dir: String, pub prefix: String, pub token: String, pub pid: String, pub name: String, /// Zest's data folder and database, to renew the sign-in after a long session.
     pub config: String, pub db: String, /// The game's cloud saves, if it has them.
-    pub saves: Option<crate::ea_cloud::Spec> }
+    pub saves: Option<crate::ea_cloud::Spec>, /// Its achievements, if it has them.
+    pub achievements: Option<crate::ea_achievements::Whose> }
 pub const ORDER_VAR: &str = "ZEST_EA_PLAY";
 impl Order {
-    pub fn to_text(&self) -> String { serde_json::json!({"dir": self.dir, "prefix": self.prefix, "token": self.token, "pid": self.pid, "name": self.name, "config": self.config, "db": self.db, "saves": self.saves.as_ref().map(|s| s.to_json())}).to_string() }
+    pub fn to_text(&self) -> String { serde_json::json!({"dir": self.dir, "prefix": self.prefix, "token": self.token, "pid": self.pid, "name": self.name, "config": self.config, "db": self.db, "saves": self.saves.as_ref().map(|s| s.to_json()), "achievements": self.achievements.as_ref().map(|a| a.to_json())}).to_string() }
     pub fn from_text(t: &str) -> Option<Order> {
         let v: serde_json::Value = serde_json::from_str(t).ok()?; let s = |k: &str| v[k].as_str().map(String::from);
-        Some(Order { dir: s("dir")?, prefix: s("prefix")?, token: s("token")?, pid: s("pid")?, name: s("name")?, config: s("config")?, db: s("db")?, saves: crate::ea_cloud::Spec::from_json(&v["saves"]) })
+        Some(Order { dir: s("dir")?, prefix: s("prefix")?, token: s("token")?, pid: s("pid")?, name: s("name")?, config: s("config").unwrap_or_default(), db: s("db").unwrap_or_default(), saves: crate::ea_cloud::Spec::from_json(&v["saves"]), achievements: crate::ea_achievements::Whose::from_json(&v["achievements"]) })
     }
 }
 
@@ -193,7 +194,7 @@ fn b64(s: &str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------- tokens for the game
 
 /// A value EA puts in the address it redirects to: a one-time `code` or an `access_token` for `client`.
-fn mint(http: &dyn Http, token: &str, client: &str, kind: &str, more: &[(&str, &str)]) -> Option<String> {
+pub(super) fn mint(http: &dyn Http, token: &str, client: &str, kind: &str, more: &[(&str, &str)]) -> Option<String> {
     let mut url = format!("{AUTH_URL}?client_id={}&response_type={kind}&locale=en_US&access_token={}&nonce={}", enc(client), enc(token), u32::from_str_radix(&random_hex(4), 16).unwrap_or(1) >> 2);
     for (k, v) in more { url.push_str(&format!("&{k}={}", enc(v))); }
     let r = http.get_raw(&url, &[("User-Agent", UA)], Duration::from_secs(20)).ok()?;
@@ -201,7 +202,7 @@ fn mint(http: &dyn Http, token: &str, client: &str, kind: &str, more: &[(&str, &
     if v.is_none() { log(&format!("EA play: no {kind} for {client} (HTTP {})", r.status)); }
     v
 }
-const LAUNCH_SCOPES: &str = "basic.commerce.cartv2 service.atom dp.client.default signin social_recommendation_user basic.optin.write basic.commerce.cartv2.write basic.billing external.social_information_ups_admin";
+pub(super) const LAUNCH_SCOPES: &str = "basic.commerce.cartv2 service.atom dp.client.default signin social_recommendation_user basic.optin.write basic.commerce.cartv2.write basic.billing external.social_information_ups_admin";
 
 /// EA's "released to play" check: the day as a number, in EA's own mix.
 fn day_code(year: u32, month: u32, day: u32) -> u32 { let t = 104_729u32.wrapping_mul(year) ^ month.wrapping_mul(224_737) ^ day.wrapping_mul(350_377); t ^ (t << 16) ^ (t >> 16) }
@@ -216,13 +217,15 @@ fn today() -> (u32, u32, u32) {
 // ---------------------------------------------------------------- the local service
 
 /// What the service needs to answer a game.
-struct Desk { http: Arc<dyn Http>, token: String, launch_token: String, pid: String, name: String, game: Marker, hash: Box<dyn Fn() -> Option<String> + Send + Sync>, game_token: Mutex<Option<String>> }
+struct Desk { http: Arc<dyn Http>, token: String, launch_token: String, pid: String, name: String, game: Marker, hash: Box<dyn Fn() -> Option<String> + Send + Sync>, game_token: Mutex<Option<String>>, achievements: Option<Arc<crate::ea_achievements::Achievements>> }
 
 fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;") }
 fn tag(name: &str, body: Option<&str>, a: &[(&str, &str)]) -> String {
     let at: String = a.iter().map(|(k, v)| format!(" {k}=\"{}\"", esc(v))).collect();
     match body { Some(b) => format!("<{name}{at}>{b}</{name}>"), None => format!("<{name}{at}/>") }
 }
+/// An achievement as the EA App tells games.
+fn achievement(i: &crate::ea_achievements::Item, image: &str) -> String { tag("Achievement", None, &[("Id", &i.id), ("Name", &i.name), ("Progress", &i.progress.to_string()), ("Total", &i.total.to_string()), ("Count", &i.count.to_string()), ("Description", &i.text), ("HowTo", &i.how), ("ImageId", image), ("GrantDate", crate::ubisoft_cloud::iso(i.when).trim_end_matches('Z')), ("Expiration", "0000-00-00T00:00:00")]) }
 /// The key both sides switch to after the challenge, from two characters of the answer (Windows' `rand()` seeded with them).
 fn session_key(seed: u32) -> [u8; 16] {
     if seed == 0 { return FIRST_KEY; }
@@ -262,10 +265,14 @@ impl Desk {
             "GetBlockList" => ok(tag("GetBlockListResponse", Some(""), &[("Return", "Success")])),
             "QueryImage" => ok(tag("QueryImageResponse", Some(""), &[("Result", "0")])),
             "GetVoipStatus" => ok(tag("GetVoipStatusResponse", None, &[("Available", "false"), ("Active", "false")])),
+            "QueryAchievements" => match self.achievements.as_ref().map(|a| (a.set(), a.list(&self.token))) {
+                Some((set, Ok(l))) => { let b: String = l.iter().map(|i| achievement(i, &format!("{set}-{}", i.id))).collect(); ok(tag("AchievementSets", Some(&tag("AchievementSet", Some(&b), &[("Name", set), ("GameName", &self.game.title)])), &[])) }
+                r => { if let Some((_, Err(e))) = r { log(&format!("EA achievements: {e}")); } ok(tag("ErrorSuccess", None, &[("Code", "0"), ("Description", "")])) }
+            },
             _ => {
-                // once per kind; whole only for achievements, which hold nothing private
+                // once per kind; whole only for achievements, without the account's number
                 static SEEN: Mutex<Vec<String>> = Mutex::new(vec![]); let whole = n.to_lowercase().contains("achievement"); let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                if whole || !seen.iter().any(|s| s == n) { seen.push(n.to_string()); log(&format!("EA play: the game sent {}", if whole { m.document().input_text()[m.range()].chars().take(2000).collect::<String>() } else { format!("{n:?}, which Zest does not know") })); }
+                if whole || !seen.iter().any(|s| s == n) { seen.push(n.to_string()); log(&format!("EA play: the game sent {}", if whole { m.document().input_text()[m.range()].replace(&self.pid, "").chars().take(2000).collect::<String>() } else { format!("{n:?}, which Zest does not know") })); }
                 ok(tag("ErrorSuccess", None, &[("Code", "0"), ("Description", "")]))
             }
         }
@@ -344,7 +351,8 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
     // the EA App's usual port, or any free one when something (the EA App) has it: games are told which
     let l = std::net::TcpListener::bind(("127.0.0.1", LSX_PORT)).or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0))).map_err(|e| format!("Could not open the local service the game needs: {e}"))?;
     let port = l.local_addr().map(|a| a.port()).unwrap_or(LSX_PORT);
-    let desk = Arc::new(Desk { http: http.clone(), token: o.token.clone(), launch_token: launch_token.clone(), pid: o.pid.clone(), name: o.name.clone(), game: m.clone(), hash: Box::new(move || known.clone()), game_token: Mutex::new(None) });
+    let achievements = o.achievements.clone().map(|w| Arc::new(crate::ea_achievements::Achievements::new(http.clone(), w)));
+    let desk = Arc::new(Desk { achievements, http: http.clone(), token: o.token.clone(), launch_token: launch_token.clone(), pid: o.pid.clone(), name: o.name.clone(), game: m.clone(), hash: Box::new(move || known.clone()), game_token: Mutex::new(None) });
     std::thread::spawn(move || for c in l.incoming().flatten() { let d = desk.clone(); std::thread::spawn(move || d.serve(c)); });
     let (y, mo, d) = today();
     let env: Vec<(String, String)> = [("EAAuthCode", code), ("EAEgsProxyIpcPort", "0".into()), ("EAEntitlementSource", "EA".into()), ("EAExternalSource", "EA".into()), ("EAFreeTrialGame", "false".into()), ("EAGameLocale", "en_US".into()),
@@ -457,7 +465,8 @@ mod tests {
     }
     #[test] fn a_game_gets_its_answers_over_the_local_service() {
         let ea = Arc::new(Ea(Default::default()));
-        let desk = Desk { http: ea.clone(), token: "T".into(), launch_token: "PASS".into(), pid: "777".into(), name: "A & B".into(), game: Marker { content: "1".into(), version: "1.2".into(), ..Default::default() }, hash: Box::new(|| Some("ab".into())), game_token: Mutex::new(None) };
+        let achievements = Some(Arc::new(crate::ea_achievements::Achievements::new(Arc::new(crate::ea_achievements::tests::Site), crate::ea_achievements::Whose::new("P1", "9_8_7").unwrap())));
+        let desk = Desk { achievements, http: ea.clone(), token: "T".into(), launch_token: "PASS".into(), pid: "777".into(), name: "A & B".into(), game: Marker { content: "1".into(), version: "1.2".into(), ..Default::default() }, hash: Box::new(|| Some("ab".into())), game_token: Mutex::new(None) };
         let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(); let at = l.local_addr().unwrap();
         std::thread::spawn(move || { let c = l.accept().unwrap().0; desk.serve(c) });
         let mut s = std::net::TcpStream::connect(at).unwrap(); s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -470,6 +479,9 @@ mod tests {
         let mut ask = |x: &str| { let t = format!("<LSX><Request recipient=\"R\" id=\"9\">{x}</Request></LSX>"); s.write_all(format!("{}\0", hex(&ecb_enc(&key, t.as_bytes()))).as_bytes()).unwrap(); String::from_utf8(ecb_dec(&key, &unhex(&read()).unwrap()).unwrap()).unwrap() };
         assert!(ask("<GetProfile/>").starts_with("<LSX><Response sender=\"R\" id=\"9\"><GetProfileResponse Persona=\"A &amp; B\""));
         assert!(ask("<GetGameInfo GameInfoId=\"INSTALLED_VERSION\"/>").contains("GameInfo=\"1.2\"") && ask("<GetAuthToken/>").contains("value=\"PASS\"") && ask("<SomethingNew/>").contains("ErrorSuccess"));
+        let all = ask("<QueryAchievements UserId=\"777\" PersonaId=\"777\" All=\"true\"/>"); assert!(all.contains("<AchievementSets><AchievementSet Name=\"9_8_7\"") && all.contains("<Achievement Id=\"27\" Name=\"Brain &amp; Freeze\" Progress=\"0\" Total=\"1\" Count=\"0\""));
+        // a grant is answered, and nothing goes to EA (`Site` fails the test on a post)
+        assert!(ask("<GrantAchievement UserId=\"777\" PersonaId=\"777\" AchievementId=\"27\" Progress=\"1\" AchievementCode=\"{K}\"/>").contains("ErrorSuccess"));
         assert!(ask("<GetAuthCode ClientId=\"GOS\" Scope=\"a b\"/>").contains("<AuthCode value=\"ONE\"/>"));
         assert!(ask("<RequestLicense RequestTicket=\"t+k\" TicketEngine=\"denuvo\"/>").contains("License=\"DENUVO\"") && ask("<RequestLicense RequestTicket=\"t2\"/>").contains("DENUVO"));
         let u = ea.0.lock().unwrap().clone();

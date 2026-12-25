@@ -373,6 +373,8 @@ pub fn launcher_exe(config_dir: &Path, platform: &str) -> Option<PathBuf> {
     }
     let cfg = installer_for(platform)?;
     if cfg!(windows) { return windows_launcher_exe(platform, &cfg); }
+    // several versions can be there after an update: the newest
+    if platform == "ea_app" { return crate::sources::ea_app::find_in_ea_folder(&prefix_for(config_dir, platform), cfg.exe_name); }
     find(&prefix_for(config_dir, platform).join("drive_c"), &cfg.exe_name.to_lowercase(), 8)
 }
 

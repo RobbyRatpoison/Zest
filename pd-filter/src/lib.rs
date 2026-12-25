@@ -12,6 +12,7 @@ pub mod signins;
 pub mod ubisoft_account;
 pub mod ubisoft_cloud;
 pub mod cloud_sync;
+pub mod ea_achievements;
 pub mod ea_cloud;
 pub mod epic_cloud;
 pub mod epic_play;

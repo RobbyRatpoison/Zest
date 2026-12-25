@@ -162,7 +162,7 @@ fn session(body: &str) -> Option<Session> {
 
 // ---------------------------------------------------------------- the source
 
-/// `_find_wine_exe`: `EADesktop.exe` (or another program) inside the EA App's folder in the prefix: the non-versioned `EA Desktop/EA Desktop/` first, then any versioned folder except `compatibility32`.
+/// `_find_wine_exe`: `EADesktop.exe` (or another program) inside the EA App's folder in the prefix: the non-versioned `EA Desktop/EA Desktop/` first, then the newest versioned folder except `compatibility32`; one with "-" in its name is a downloaded update that was not installed and comes last.
 pub fn find_in_ea_folder(prefix: &Path, exe: &str) -> Option<PathBuf> {
     let base = prefix.join("drive_c/Program Files/Electronic Arts/EA Desktop");
     if !base.is_dir() { return None; }
@@ -173,7 +173,8 @@ pub fn find_in_ea_folder(prefix: &Path, exe: &str) -> Option<PathBuf> {
         let mut files = vec![];
         for e in std::fs::read_dir(d).ok()?.flatten() { let p = e.path(); if p.is_dir() { if !e.file_name().to_string_lossy().eq_ignore_ascii_case("compatibility32") { subs.push(p); } } else { files.push(e.file_name()); } }
         if files.iter().any(|f| f.to_string_lossy() == exe) { return Some(d.join(exe)); }
-        subs.sort();
+        let rank = |p: &PathBuf| { let n = p.file_name().unwrap_or_default().to_string_lossy().to_string(); let v: Vec<u64> = n.split('-').next().unwrap_or("").split('.').map_while(|x| x.parse().ok()).collect(); (!n.contains('-'), v) };
+        subs.sort_by(|a, b| rank(b).cmp(&rank(a)).then_with(|| a.cmp(b)));
         subs.iter().find_map(|s| walk(s, exe))
     }
     walk(&base, exe)
@@ -410,26 +411,83 @@ impl EaSource {
         log(&format!("EA install: {name:?} done ({} s in all)", t.elapsed().as_secs()));
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(s.exe), note })
     }
-    /// Which files of a game EA keeps in its cloud; None = none.
-    fn saves_of(&self, token: &str, offer: &str) -> Result<Option<crate::ea_cloud::Spec>, String> {
-        let d = self.juno(token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id primaryMasterTitleId multiplayerId cloudSaveConfigurationOverride } }", json!({"offerIds": [offer]}))?;
-        Ok(d["legacyOffers"].as_array().and_then(|l| l.first()).and_then(crate::ea_cloud::Spec::of))
+    /// What a game has with EA: which files are kept in its cloud, and its achievements for this player. None = none.
+    #[allow(clippy::type_complexity)]
+    fn extras_of(&self, token: &str, offer: &str) -> Result<(Option<crate::ea_cloud::Spec>, Option<crate::ea_achievements::Whose>), String> {
+        let d = self.juno(token, "query q($offerIds: [String!]!) { me { player { psd } } legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { offerId: id primaryMasterTitleId multiplayerId achievementSetOverride cloudSaveConfigurationOverride } }", json!({"offerIds": [offer]}))?;
+        let o = d["legacyOffers"].as_array().and_then(|l| l.first()).cloned().unwrap_or_default();
+        Ok((crate::ea_cloud::Spec::of(&o), crate::ea_achievements::Whose::new(text(&d["me"]["player"], "psd"), text(&o, "achievementSetOverride"))))
     }
     /// Starts a game Zest downloaded, through a process of Zest's own that answers the game while it runs (`ea_play.rs`).
     fn native_launch(&self, g: &GameRef, dir: &Path) -> Result<Launch, String> {
+        let chosen = self.launcher_choice(g);
+        if chosen == Some(true) { return self.launch_with_app(g, dir); }
         let prefix = self.native_prefix(g.appid);
         if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
         crate::wine::resolve_system()?;
         let token = self.token().ok_or("Connect your EA account (Game Sources) to play EA games Zest downloaded")?;
         let user = self.get("pid").unwrap_or_default();
         // offline or no answer: what was noted last time
-        let saves = match ei::read_marker(dir).ok_or(()).and_then(|m| self.saves_of(&token, &m.offer).map_err(|e| log(&format!("EA saves: {e}")))) { Ok(s) => s, Err(()) => crate::ea_cloud::Saves::noted(&prefix, dir, &user).map(|s| s.spec) };
-        let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: user, name: self.get("display_name").unwrap_or_default(), config: self.config_dir.to_string_lossy().into(), db: self.db.to_string_lossy().into(), saves };
+        let (saves, achievements) = match ei::read_marker(dir).ok_or(()).and_then(|m| self.extras_of(&token, &m.offer).map_err(|e| log(&format!("EA saves and achievements: {e}")))) { Ok(s) => s, Err(()) => (crate::ea_cloud::Saves::noted(&prefix, dir, &user).map(|s| s.spec), None) };
+        // there is no EA App for Mac, so nothing to ask there
+        if cfg!(target_os = "linux") && chosen.is_none() && achievements.is_some() { return Ok(Launch { action: Action::AskLauncher { separate_saves: saves.is_none() }, record: false }); }
+        let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: user, name: self.get("display_name").unwrap_or_default(), config: self.config_dir.to_string_lossy().into(), db: self.db.to_string_lossy().into(), saves, achievements };
         let me = super::own_program()?;
         let env = vec![(super::ea_play::ORDER_VAR.to_string(), Some(order.to_text()))];
         let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ea-play".into()], dir: None, env };
         Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {}...", g.name)), spawn]), record: true })
     }
+    /// Playing through the EA App: a process of Zest's own puts the game there (`ea_install::lend_to_ea_app`, which can take a while) and then opens the app.
+    fn launch_with_app(&self, g: &GameRef, dir: &Path) -> Result<Launch, String> {
+        let app = self.app_prefix()?;
+        let env = vec![(APP_VAR.to_string(), Some(json!({"app": app, "dir": dir, "config": self.config_dir, "db": self.db, "name": g.name}).to_string()))];
+        let spawn = Action::Spawn { program: super::own_program()?.to_string_lossy().to_string(), args: vec![APP_ARG.into()], dir: None, env };
+        Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {} in the EA App...", g.name)), spawn]), record: true })
+    }
+    /// The EA App's prefix, when the app is in it.
+    fn app_prefix(&self) -> Result<PathBuf, String> {
+        self.prefix().filter(|p| wine_launcher(p).is_some()).ok_or_else(|| "The EA App is not set up. Use START LAUNCHER on its card in Game Sources first".into())
+    }
+    /// Has the EA App start a game it has: a launch link, which the app takes whether it is open or not. It reads `offerIds` as content ids.
+    fn app_start(&self, app: &Path, content: &str) -> Result<Action, String> {
+        let exe = find_in_ea_folder(app, "EALauncher.exe").ok_or("The EA App is not set up. Use START LAUNCHER on its card in Game Sources first")?;
+        let link = [format!("origin2://game/launch?offerIds={content}")];
+        if !app_running(&crate::wine::prefix_processes(app)) { return crate::wine::launch_action_full(&exe, app, &link, None, &app_env()); }
+        let mut a = crate::wine::session_action(&exe, app, &link)?;
+        if let Action::Spawn { env, .. } = &mut a { env.extend(app_env().into_iter().map(|(k, v)| (k, Some(v)))); }
+        Ok(a)
+    }
+    /// Play for a game the EA App installed: started by link. None = only the app can be opened (Windows and Mac, the app not set up, or no content id known for the game).
+    fn start_in_app(&self, g: &GameRef) -> Result<Option<Launch>, String> {
+        if !cfg!(target_os = "linux") { return Ok(None); }
+        let Ok(app) = self.app_prefix() else { return Ok(None) };
+        if find_in_ea_folder(&app, "EALauncher.exe").is_none() { return Ok(None); }
+        let content: Option<String> = rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+            .and_then(|c| c.query_row("SELECT platform_appname FROM games WHERE appid = ?1", [g.appid], |r| r.get(0)).ok());
+        let Some(content) = content.filter(|c| content_ok(c)) else { return Ok(None) };
+        let start = self.app_start(&app, &content)?;
+        Ok(Some(Launch { action: Action::Many(vec![Action::Message(format!("Starting {} in the EA App...", g.name)), start]), record: true }))
+    }
+    /// For a game the EA App installed (Linux): (the app's prefix, EA's uninstaller for it, its arguments).
+    fn own_uninstaller(&self, g: &GameRef) -> Option<(PathBuf, PathBuf, Vec<String>)> {
+        if !cfg!(target_os = "linux") || Self::native_game(g).is_some() { return None; }
+        let (app, dir) = (self.prefix()?, g.install_path.as_deref().filter(|p| !p.is_empty())?);
+        let (exe, args) = super::ea_manifest::uninstaller(&app, &super::ea_manifest::load_registry(&app), dir)?;
+        Some((app, exe, args))
+    }
+    /// Copies the saves a game keeps in its own folder to `<games dir>/.saves`, before EA's uninstaller takes the folder.
+    fn keep_folder_saves(&self, g: &GameRef, app: &Path) -> Result<(), String> {
+        use crate::cloud_sync::Place;
+        let token = self.token().ok_or("Connect your EA account (Game Sources) first: Zest asks EA where this game keeps its saves")?;
+        let spec = self.extras_of(&token, &g.platform_id).map_err(|e| format!("Could not ask EA where this game keeps its saves: {e}"))?.0;
+        let (Some(spec), Some(dir)) = (spec, g.install_path.as_deref()) else { return Ok(()) };
+        let keep = self.native_dir().join(".saves").join(&spec.id);
+        let saves = crate::ea_cloud::Saves { spec, prefix: app.to_path_buf(), install: PathBuf::from(dir), user: self.get("pid").unwrap_or_default() };
+        let mut files = saves.read()?; files.retain(|n, _| n.to_lowercase().starts_with("%installdir%"));
+        if !files.is_empty() { crate::cloud_sync::keep_copy(&keep, "uninstalled", &files)?; }
+        Ok(())
+    }
+    fn choice_key(g: &GameRef) -> Option<String> { Some(format!("with_app:{}", ei::read_marker(&Self::native_game(g)?)?.content)) }
     fn prefix(&self) -> Option<PathBuf> { super::rockstar::prefix_setting(&self.config_dir, "ea_app") }
     /// `_open_ea_app`: start the EA App (natively on Windows, in its Wine prefix on Linux) and tell the user to finish there. An app that is already open is not started again.
     fn open_app(&self, verb: &str, name: &str) -> Result<Action, String> {
@@ -442,10 +500,7 @@ impl EaSource {
         let prefix = self.prefix().ok_or("EA App not configured. Set up its Wine prefix in Game Sources.")?;
         let exe = wine_launcher(&prefix).ok_or("EA App not installed in the Wine prefix")?;
         if app_running(&crate::wine::prefix_processes(&prefix)) { return Ok(Action::Message(format!("EA App is already open: {} \"{name}\" there.", verb.to_lowercase()))); }
-        // winegstreamer off (it aborts the app's web view), DXVK settings for its GPU process; the app runs directly, not in a virtual desktop
-        let mut env: Vec<(String, String)> = [("WINEDEBUG", "-all"), ("WINEDLLOVERRIDES", "winegstreamer="), ("DXVK_ASYNC", "1"), ("DXVK_LOG_LEVEL", "none"), ("WINEFSYNC", "1"), ("WINEESYNC", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let icd = "/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json";
-        if Path::new(icd).exists() { env.push(("VK_ICD_FILENAMES".into(), icd.into())); }
+        let env = app_env();
         let spawn = crate::wine::launch_action_full(&exe, &prefix, &["-ls=Launcher".to_string()], None, &env)?;
         Ok(Action::Many(vec![Action::Message(say), spawn]))
     }
@@ -620,15 +675,22 @@ impl LibrarySource for EaSource {
     fn watch_paths(&self) -> Vec<(PathBuf, bool)> { if cfg!(windows) { vec![] } else { self.prefix().map(|p| vec![(p.join("drive_c/Program Files/EA Games"), true)]).unwrap_or_default() } }
 
     /// A game Zest downloaded is Zest's own business; for all others install, launch and uninstall are "open the EA App" (the same approach as Lutris).
+    fn launcher_choice(&self, g: &GameRef) -> Option<bool> { crate::installdir::plugin_flag(&self.config_dir, "ea_app", &Self::choice_key(g)?) }
+    fn choose_launcher(&self, g: &GameRef, with: bool) -> Result<(), String> {
+        if with { self.app_prefix()?; }
+        crate::installdir::set_plugin_flag(&self.config_dir, "ea_app", &Self::choice_key(g).ok_or("Zest did not install this game")?, with)
+    }
     fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { std::fs::write(crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)), if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
     fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_game(g).map(|_| self.native_prefix(g.appid)) }
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         if let Some(dir) = Self::native_game(g).filter(|_| g.installed) { return self.native_launch(g, &dir); }
+        if g.installed { if let Some(l) = self.start_in_app(g)? { return Ok(l); } }
         self.open_app(if g.installed { "Play" } else { "Install" }, &g.name).map(|action| Launch { action, record: false })
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
         if let Some(dir) = Self::native_game(g) {
             let prefix = self.native_prefix(g.appid); if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is running. Close it first.", g.name)); }
+            if let (Some(app), Some(m)) = (self.prefix(), ei::read_marker(&dir)) { ei::take_back(&app, &m.content)?; }
             let (delete, at) = (crate::installdir::is_inside(&dir, &self.native_dir()), dir.to_string_lossy().to_string()); let remove = Action::RemoveInstall { delete, dir: at.clone() };
             // the game's prefix goes only when its saves are in EA's cloud, as for Epic
             let saves = self.get("pid").filter(|_| delete).and_then(|u| crate::ea_cloud::Saves::noted(&prefix, &dir, &u));
@@ -637,11 +699,41 @@ impl LibrarySource for EaSource {
             if let Some(s) = saves { use crate::cloud_sync::Place; let mut f = s.read()?; f.retain(|n, _| n.to_lowercase().starts_with("%installdir%")); crate::cloud_sync::keep_copy(&s.copies(), "uninstalled", &f)?; }
             return Ok(remove);
         }
+        if let Some((app, exe, args)) = self.own_uninstaller(g) {
+            if crate::wine::prefix_in_use(&app) { return Err("Close the EA App and its games first".into()); }
+            self.keep_folder_saves(g, &app)?;
+            let run = crate::wine::launch_action_full(&exe, &app, &args, None, &app_env())?;
+            return Ok(Action::Many(vec![Action::Message(format!("Uninstalling {}...", g.name)), run]));
+        }
         self.open_app("Uninstall", &g.name)
+    }
+    fn uninstall_question(&self, g: &GameRef) -> Option<String> {
+        self.own_uninstaller(g).map(|_| "EA's uninstaller removes the game. Some older games keep saves in their own folder: Zest first copies the ones EA's cloud settings name, but any others there may be lost.".to_string())
     }
 }
 
 /// The sign-in for sending saves after a game: the one it started with, or after a long session a renewed one, kept for the app too.
+/// What the EA App needs to run in Wine.
+fn app_env() -> Vec<(String, String)> {
+    // winegstreamer off (it aborts the app's web view), DXVK settings for its GPU process; the app runs directly, not in a virtual desktop
+    let mut env: Vec<(String, String)> = [("WINEDEBUG", "-all"), ("WINEDLLOVERRIDES", "winegstreamer="), ("DXVK_ASYNC", "1"), ("DXVK_LOG_LEVEL", "none"), ("WINEFSYNC", "1"), ("WINEESYNC", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let icd = "/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json";
+    if Path::new(icd).exists() { env.push(("VK_ICD_FILENAMES".into(), icd.into())); }
+    env
+}
+pub const APP_ARG: &str = "--ea-app";
+pub const APP_VAR: &str = "ZEST_EA_APP";
+/// `zest --ea-app`: puts the game in the EA App and has the app start it. What to do is in `APP_VAR`.
+pub fn play_with_app(http: Arc<dyn Http>, order: &str) -> Result<(), String> {
+    let v: Value = serde_json::from_str(order).map_err(|_| "nothing to start".to_string())?;
+    let path = |k: &str| PathBuf::from(text(&v, k));
+    let (app, dir) = (path("app"), path("dir"));
+    ei::lend_to_ea_app(&app, &dir)?;
+    let m = ei::read_marker(&dir).ok_or("This game's folder is missing what Zest wrote when it installed it")?;
+    let action = EaSource::new(http, path("config"), path("db")).app_start(&app, &m.content)?;
+    ei::command(&action)?.spawn().map_err(|e| format!("Could not start the EA App: {e}"))?.wait().map_err(|e| e.to_string())?;
+    Ok(())
+}
 pub(crate) fn play_token(http: Arc<dyn Http>, o: &super::ea_play::Order) -> Result<String, String> {
     if std::env::var_os("ZEST_NO_KEYRING").is_none() { crate::secrets::install(crate::secrets::of_app(Path::new(&o.config))); }
     EaSource::new(http, PathBuf::from(&o.config), PathBuf::from(&o.db)).token().ok_or_else(|| "the EA sign-in has ended".into())
@@ -846,6 +938,17 @@ mod tests {
             let gone = (0..3).find_map(|_| say(ureq::delete(&format!("{API}/lock/delete/{pid}")).set("X-Origin-AuthToken", &token).set("X-Origin-Sync-Lock", &lock).set("Content-Length", "0").timeout(Duration::from_secs(20)).call()).map(|r| r.status()).filter(|s| *s < 300)); println!("   released: {gone:?}"); if gone.is_none() { println!("   STOPPED: the lock was not released"); return; }
         }
     }
+    /// Reads (nothing is changed) one achievement set (ZEST_EA_SET) from the achievements service: whether it takes Zest's sign-in, and how it numbers them.
+    #[test] #[ignore] fn real_ea_achievement_set() {
+        let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR")); let set = std::env::var("ZEST_EA_SET").expect("ZEST_EA_SET");
+        let real = crate::secrets::platform_vault().and_then(|v| v.get("plugin/ea_app")).expect("an EA sign-in in the keyring"); let mem: Arc<dyn crate::secrets::Vault> = Arc::new(crate::secrets::MemVault::default()); mem.put("plugin/ea_app", &real); crate::secrets::install(mem);
+        let s = EaSource::new(Arc::new(crate::net::UreqHttp::new()), dir.clone(), dir.join("none.db")); let token = s.token().expect("signed in"); let pid = s.get("pid").unwrap(); let me = s.juno(&token, "query q { me { player { psd pd } } }", json!({})).unwrap(); let (psd, pd) = (text(&me["me"]["player"], "psd").to_string(), text(&me["me"]["player"], "pd").to_string());
+        println!("pd is pid: {}, psd is pid: {}", pd == pid, psd == pid);
+        for (who, id) in [("pid", &pid), ("psd", &psd)] {
+            let r = s.http.get(&format!("https://achievements.gameservices.ea.com/achievements/personas/{id}/{set}/all?lang=en_US&metadata=true&fullset=true"), &[("X-AuthToken", &token), ("X-Api-Version", "1")], Duration::from_secs(20)).unwrap(); let hide = |t: &str| t.replace(&pid, "ME").replace(&psd, "PSD");
+            println!("{who}: HTTP {} {}", r.status, hide(&r.body).chars().take(700).collect::<String>()); if let Ok(v) = serde_json::from_str::<Value>(&r.body) { println!("   number 27: {}", hide(&v["achievements"]["27"].to_string())); }
+        }
+    }
     /// Reads the real cloud saves of every game that has them through `ea_cloud`, checked against EA's checksums, and writes them to ZEST_OUT. Nothing is sent.
     #[test] #[ignore] fn real_ea_cloud_download() {
         use crate::cloud_sync::{Cloud, Place}; let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR")); let out = PathBuf::from(std::env::var("ZEST_OUT").expect("ZEST_OUT"));
@@ -854,12 +957,17 @@ mod tests {
         let http = Arc::new(crate::net::UreqHttp::new()); let s = EaSource::new(http.clone(), dir, db.clone()); let token = s.token().expect("signed in"); let pid = s.get("pid").unwrap(); let c = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let l: Vec<(String, String)> = c.prepare("SELECT platform_id, name FROM games WHERE platform = 'ea_app' ORDER BY name").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect(); let mut found = 0;
         for (id, name) in l {
-            let Some(spec) = s.saves_of(&token, &id).unwrap() else { println!("{name}: no cloud saves"); continue }; let home = out.join(&spec.id); let prefix = home.join(".prefixes/-1"); std::fs::create_dir_all(crate::wine::c_drive(&prefix).join("users/steamuser")).unwrap(); let sv = crate::ea_cloud::Saves { spec, prefix, install: home.join("Game"), user: pid.clone() };
+            let Some(spec) = s.extras_of(&token, &id).unwrap().0 else { println!("{name}: no cloud saves"); continue }; let home = out.join(&spec.id); let prefix = home.join(".prefixes/-1"); std::fs::create_dir_all(crate::wine::c_drive(&prefix).join("users/steamuser")).unwrap(); let sv = crate::ea_cloud::Saves { spec, prefix, install: home.join("Game"), user: pid.clone() };
             let mut on = sv.online(&*http, &token); let Some((set, t)) = on.newest().unwrap() else { println!("{name}: none in the cloud"); continue }; let f = on.fetch(&set).unwrap(); found += 1;
             println!("{name}: {} files, {} bytes, from {}, outside its folders: {:?}", f.len(), f.values().map(Vec::len).sum::<usize>(), crate::ubisoft_cloud::iso(t), f.keys().filter(|n| sv.path(n).is_none()).collect::<Vec<_>>());
             assert_eq!(sv.rules().before(&mut on, None), Ok(None)); assert!(sv.rules().safe_in_cloud(), "{name}: what was written is what the cloud has");
         }
         assert!(found > 0);
+    }
+    #[test] fn the_newest_ea_app_is_the_one_that_starts() {
+        let p = std::env::temp_dir().join(format!("zest_ea_newest_{}", std::process::id())); let _ = std::fs::remove_dir_all(&p); let base = p.join("drive_c/Program Files/Electronic Arts/EA Desktop");
+        for v in ["13.99.0.1", "13.847.2.6362", "13.900.0.1-1798169877"] { for d in ["EA Desktop", "EA Desktop/compatibility32"] { std::fs::create_dir_all(base.join(v).join(d)).unwrap(); std::fs::write(base.join(v).join(d).join("EADesktop.exe"), "").unwrap(); } }
+        assert_eq!(find_in_ea_folder(&p, "EADesktop.exe"), Some(base.join("13.847.2.6362/EA Desktop/EADesktop.exe"))); let _ = std::fs::remove_dir_all(&p);
     }
     #[test] #[ignore] fn real_ea_launch_facts() {
         let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").expect("ZEST_REAL_DIR"));

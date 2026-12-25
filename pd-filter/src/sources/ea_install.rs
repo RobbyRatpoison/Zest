@@ -366,6 +366,54 @@ pub fn set_up(prefix: &Path, dir: &Path, m: &Marker, s: &Setup) -> Result<(), St
     place_stub(prefix)?;
     r.map_err(|e| format!("The game's own setup did not finish: {e}"))
 }
+/// Removes the copies of a game that Zest put in the EA App (`lend_to_ea_app`), when the game is uninstalled. A copy the EA App installed itself carries no mark and stays.
+pub fn take_back(app: &Path, content: &str) -> Result<(), String> {
+    for d in std::fs::read_dir(crate::wine::c_drive(app).join("Program Files/EA Games")).into_iter().flatten().flatten().map(|e| e.path()) {
+        if !std::fs::read_to_string(d.join(LENT)).is_ok_and(|c| c == content) { continue; }
+        if crate::wine::prefix_in_use(app) { return Err("Close the EA App first: it has a copy of this game".into()); }
+        std::fs::remove_dir_all(&d).map_err(|e| format!("Could not remove the EA App's copy: {e}"))?;
+    }
+    Ok(())
+}
+const LENT: &str = ".zest-lent";
+/// Puts a game Zest downloaded where the EA App in `app` keeps its games, for playing it there (achievements count only that way). The copy shares its blocks with Zest's
+/// (a reflink), so it takes no space, and either can be changed or removed without the other. Then EA's setup step runs, which writes the registry entry the EA App looks for.
+/// Nothing else of Zest's goes into that prefix: no stand-in launcher. A copy already there is left alone. Gives the copy's folder.
+pub fn lend_to_ea_app(app: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let m = read_marker(dir).ok_or("This game's folder is missing what Zest wrote when it installed it")?;
+    let name = dir.file_name().ok_or("The game's folder has no name")?;
+    let games = crate::wine::c_drive(app).join("Program Files/EA Games");
+    let to = games.join(name);
+    if to.exists() { return Ok(to); }
+    // the EA App can have the game already, under a folder name of its own
+    let registry = super::ea_manifest::load_registry(app);
+    if let Some((there, _)) = super::ea_manifest::find_by_content_id(app, &registry, &m.content) { return Ok(PathBuf::from(there)); }
+    if crate::wine::prefix_in_use(app) { return Err("Close the EA App first".into()); }
+    let xml = std::fs::read(super::ea_manifest::manifest_path(&dir.to_string_lossy())).map_err(|_| "The game's setup file is missing".to_string())?;
+    let setup = read_setup(&xml, &m.exe, &m.args)?;
+    // made under another name, so half a copy never passes for the game
+    let part = games.join(".zest-copy");
+    let _ = std::fs::remove_dir_all(&part);
+    std::fs::create_dir_all(&games).map_err(|e| format!("Could not make the EA App's games folder: {e}"))?;
+    let done = std::process::Command::new("cp").args(["-a", "--reflink=always", "--"]).arg(dir).arg(&part).output().map_err(|e| format!("Could not copy the game: {e}"))?;
+    if !done.status.success() {
+        let _ = std::fs::remove_dir_all(&part);
+        return Err("Could not share the game with the EA App without a second copy: its folder and Zest's must be on one drive that can do that (Btrfs or XFS)".into());
+    }
+    let _ = std::fs::remove_file(part.join(MARKER));
+    std::fs::write(part.join(LENT), &m.content).map_err(|e| format!("Could not prepare the EA App's copy: {e}"))?;
+    std::fs::rename(&part, &to).map_err(|e| format!("Could not put the game in the EA App's folder: {e}"))?;
+    if let Some((exe, args)) = &setup.touchup {
+        let exe = case_insensitive_join(&to, exe);
+        if exe.is_file() {
+            let _aside = DxAside::new(&to);
+            // the folder as a real install in that prefix records it (`C:`), not by where it is on this PC (`Z:`)
+            let inside = format!("C:\\Program Files\\EA Games\\{}", name.to_string_lossy());
+            run_batch(app, &[format!("\"{}\" {}", bat_quote(&win_path(&exe)), bat_quote(&touchup_args(args, &to).replace(&win_path(&to), &inside)))], Duration::from_secs(600)).map_err(|e| { let _ = std::fs::remove_dir_all(&to); format!("The game's own setup did not finish: {e}") })?;
+        }
+    }
+    Ok(to)
+}
 /// NVIDIA's PhysX system software, which some older games expect on the PC and EA's download leaves out (Dragon Age: Origins: "Missing DLL: [NxCharacter.dll]").
 const PHYSX_URL: &str = "https://us.download.nvidia.com/Windows/9.23.1019/PhysX_9.23.1019_SystemSoftware.exe";
 const PHYSX_SHA256: &str = "9b42b84e881769d681e09f62a1b51532616b2e6a2d5d99d0ccae6eb5fbbc208c";
@@ -413,6 +461,27 @@ mod tests {
     use crate::zipwrite::ZipOut;
 
     fn tmpdir(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("zest_eai_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); d }
+    #[test] fn a_copy_the_ea_app_already_has_is_left_alone() {
+        let d = tmpdir("lend"); let (game, app) = (d.join("zest/Some Game"), d.join("app"));
+        std::fs::create_dir_all(&game).unwrap(); std::fs::write(game.join(MARKER), r#"{"content":"1","exe":"g.exe"}"#).unwrap();
+        let there = crate::wine::c_drive(&app).join("Program Files/EA Games/Some Game");
+        std::fs::create_dir_all(&there).unwrap(); std::fs::write(there.join("save"), "kept").unwrap();
+        assert_eq!(lend_to_ea_app(&app, &game).unwrap(), there);
+        assert_eq!(std::fs::read_to_string(there.join("save")).unwrap(), "kept");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test] fn uninstalling_takes_back_only_the_copy_zest_made() {
+        let app = tmpdir("back"); let games = crate::wine::c_drive(&app).join("Program Files/EA Games");
+        for (name, mark) in [("ours", Some("1")), ("eas", None), ("other", Some("2"))] { let d = games.join(name); std::fs::create_dir_all(&d).unwrap(); if let Some(m) = mark { std::fs::write(d.join(LENT), m).unwrap(); } }
+        take_back(&app, "1").unwrap();
+        assert!(!games.join("ours").exists() && games.join("eas").exists() && games.join("other").exists());
+        let _ = std::fs::remove_dir_all(&app);
+    }
+    /// `ZEST_APP_PREFIX=<the EA App's prefix> ZEST_REAL_DIR=<a game Zest installed>`: puts it in the EA App.
+    #[test] #[ignore] fn real_lend_to_ea_app() {
+        let v = |k: &str| PathBuf::from(std::env::var(k).expect(k));
+        println!("{}", lend_to_ea_app(&v("ZEST_APP_PREFIX"), &v("ZEST_REAL_DIR")).unwrap().display());
+    }
     /// EA's server: one file, in ranges. `asked` counts them; `stale` refuses that many first (an address that has run out).
     struct Cdn { zip: Vec<u8>, asked: AtomicU64, stale: AtomicU64 }
     impl Http for Cdn {

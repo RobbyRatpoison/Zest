@@ -121,6 +121,9 @@ pub enum Action {
     ClearPrefix { game: String, prefix: String, keep: bool },
     /// Several files in the game's folder could start it and nothing says which: the app asks, saves the answer as the game's executable and launches again. `candidates` are relative to `dir`.
     PickExecutable { dir: String, candidates: Vec<String> },
+    /// A game that can be played without its store's launcher, where achievements count only with it: the app asks which, passes the answer to `choose_launcher` and launches again.
+    /// `separate_saves` = the game has no cloud saves, so the two ways of playing do not share progress.
+    AskLauncher { separate_saves: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +208,9 @@ pub trait LibrarySource: Send + Sync {
     fn set_native_install(&self, _on: bool) -> Result<(), String> { Err(format!("{} has no download choice", self.label())) }
     /// The builds on offer for one game, so the person can pick one when there are several (needs the network).
     fn install_options(&self, _cx: &SourceCtx, _g: &GameRef) -> Result<Vec<InstallOption>, String> { Ok(vec![]) }
+    /// The answer remembered for a game that `AskLauncher` asked about (true = through the launcher). None = never asked.
+    fn launcher_choice(&self, _g: &GameRef) -> Option<bool> { None }
+    fn choose_launcher(&self, _g: &GameRef, _with: bool) -> Result<(), String> { Ok(()) }
     /// Cheap (no network): can this store have DLC for this game that Zest downloads? Then `dlc_offers` is asked before an install, and the game's menu offers its DLC once it is installed.
     fn has_dlc(&self, _g: &GameRef) -> bool { false }
     /// The DLC the account owns for a game, only what has files to download (needs the network).
@@ -228,6 +234,8 @@ pub trait LibrarySource: Send + Sync {
 
     /// Play. The returned action is carried out by the app.
     fn launch(&self, g: &GameRef) -> Result<Launch, String> { { let _ = g; Err(format!("Launching {} games is not supported yet", self.label())) } }
+    /// What to ask before `uninstall` of this game, when it removes files on a single click. None = nothing to ask.
+    fn uninstall_question(&self, _g: &GameRef) -> Option<String> { None }
     /// Windows: the game's own uninstall entry in the registry; elsewhere a store that does not say how is not supported yet.
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> { if cfg!(windows) { crate::winuninstall::action(g) } else { Err(format!("Uninstalling {} games is not supported yet", self.label())) } }
 
