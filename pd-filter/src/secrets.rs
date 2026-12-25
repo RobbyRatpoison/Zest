@@ -126,6 +126,11 @@ impl Vault for WindowsVault {
 /// Settings > Account. Typed API keys (`account/<id>`, `sgdb`) are not sign-ins: without a keyring they stay in `config.json` as before, whatever the choice.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fallback { Ask, File, Session }
+/// The place the app keeps its secrets in, for data folder `root`: the keyring, else what the user chose.
+pub fn of_app(root: &std::path::Path) -> Arc<dyn Vault> {
+    let mode = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|st| st.get("keyring_fallback").and_then(|v| v.as_str()).map(Fallback::from_key)).unwrap_or(Fallback::Ask);
+    Arc::new(WithFallback::new(platform_vault(), root.join("zest_secrets.json"), mode))
+}
 impl Fallback {
     pub fn key(self) -> &'static str { match self { Fallback::Ask => "ask", Fallback::File => "file", Fallback::Session => "session" } }
     pub fn from_key(k: &str) -> Fallback { match k { "file" => Fallback::File, "session" => Fallback::Session, _ => Fallback::Ask } }

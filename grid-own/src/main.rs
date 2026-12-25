@@ -1244,7 +1244,7 @@ impl HomeState {
             A::OpenUrl(u) => open_url(&u),
             A::Spawn { program, args, dir, env } => {
                 // Zest's own helper lives in the sandbox (and starts the game on the host itself)
-                let own = args.first().is_some_and(|a| a == "--ea-play" || a == "--ubi-play");
+                let own = args.first().is_some_and(|a| a == "--ea-play" || a == "--ubi-play" || a == pd_filter::epic_play::ARG);
                 let sandboxed = pd_filter::sandbox::in_flatpak() && !own;
                 let (prog_run, args_run) = pd_filter::sandbox::wrap(&program, &args, dir.as_deref(), &env, sandboxed);
                 let mut cmd = std::process::Command::new(&prog_run);
@@ -6662,6 +6662,13 @@ fn main() {
         let order = std::env::var(pd_filter::ubisoft_play::ORDER_VAR).ok().and_then(|o| pd_filter::ubisoft_play::Order::from_text(&o));
         std::env::remove_var(pd_filter::ubisoft_play::ORDER_VAR);
         { use std::io::Write; match order.map_or(Err("nothing to start".to_string()), pd_filter::ubisoft_play::play) { Ok(None) => {} Ok(Some(d)) => { let _ = writeln!(std::io::stderr(), "{SAVES_DIFFER}{} {}", d.here, d.cloud); } Err(e) => { let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); } } }
+        return;
+    }
+    // `zest --epic-play`: an Epic game with cloud saves (pd_filter::epic_play)
+    if std::env::args().nth(1).as_deref() == Some(pd_filter::epic_play::ARG) {
+        use std::io::Write; pd_filter::net::set_logger(|m| { let _ = writeln!(std::io::stderr(), "{m}"); });
+        let order = std::env::var(pd_filter::epic_play::ORDER_VAR).ok().and_then(|o| pd_filter::epic_play::Order::from_text(&o)); std::env::remove_var(pd_filter::epic_play::ORDER_VAR);
+        match order.map_or(Err("nothing to start".to_string()), pd_filter::epic_play::play) { Ok(None) => {} Ok(Some(d)) => { let _ = writeln!(std::io::stderr(), "{SAVES_DIFFER}{} {}", d.here, d.cloud); } Err(e) => { let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); } }
         return;
     }
     // `zest --zest-watch <exe> <old copy> <data folder> <old pid> <version>`: the update supervisor (pd_filter::selfupdate), started by the old program

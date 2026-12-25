@@ -433,9 +433,18 @@ impl EpicSource {
         // a native build (the Mac build on a Mac) runs as it is; a Windows build outside Windows runs in the game's own prefix
         let native = cfg!(windows) || (s("platform") == "Mac" && cfg!(target_os = "macos"));
         let action = if native { Action::Spawn { program: exe.to_string_lossy().to_string(), args, dir: Some(cwd.to_string_lossy().to_string()), env: vec![] } }
-            else { crate::wine::launch_action_full(&exe, &self.native_prefix(g.appid), &args, Some(&cwd), &[])? };
+            else { let a = crate::wine::launch_action_full(&exe, &self.native_prefix(g.appid), &args, Some(&cwd), &[])?; self.with_saves(g, dir, marker, &account, a) };
         Ok(Launch { action, record: true })
     }
+    /// A game with cloud saves starts through `zest --epic-play`, which brings and sends them. Anything unclear: the start as it is.
+    fn with_saves(&self, g: &GameRef, dir: &std::path::Path, marker: &Value, user: &str, start: Action) -> Action {
+        let s = |k: &str| marker[k].as_str().unwrap_or("").to_string(); let Some(spec) = self.catalog_item(&s("namespace"), &s("catalog_id")).as_ref().and_then(crate::epic_cloud::spec) else { return start };
+        let (Ok((token, left)), Ok(me)) = (self.play_token(), super::own_program()) else { return start }; let t = |p: &std::path::Path| p.to_string_lossy().to_string();
+        let o = crate::epic_play::Order { name: g.name.clone(), dir: t(dir), prefix: t(&self.native_prefix(g.appid)), config: t(&self.config_dir), db: t(&self.db), token, until: crate::signins::now() + left, user: user.into(), namespace: s("namespace"), catalog: s("catalog_id"), app: s("app_name"), spec, start };
+        Action::Spawn { program: t(&me), args: vec![crate::epic_play::ARG.into()], dir: None, env: vec![(crate::epic_play::ORDER_VAR.to_string(), Some(o.to_text()))] }
+    }
+    /// A valid access token and for how many seconds it is good.
+    pub(crate) fn play_token(&self) -> Result<(String, i64), String> { let t = self.access_token().map_err(|e| e.text())?; let left = self.token.lock().unwrap().as_ref().map_or(0, |x| x.1.saturating_duration_since(Instant::now()).as_secs() as i64); Ok((t, left)) }
     /// Windows: what Epic's launcher installs before a game's first start. The Visual C++ runtime once per PC (when System32 lacks it), then the game's own
     /// prerequisite installer when its manifest lists one and it has not run for these prerequisites yet. Both ask for administrator rights (one prompt each).
     /// None = all done; Some(text) = what is missing, for the end-of-install message (the install itself still counts).
@@ -661,6 +670,7 @@ impl LibrarySource for EpicSource {
     }
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, launch: true, installed_scan: true, description: true, art: true, store_page: true, purchase_dates: true, install: self.native_on(), uninstall: true, ..Default::default() } }
     fn native_install_choice(&self) -> Option<bool> { Some(self.native_on()) }
+    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { std::fs::write(crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)), if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
     fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_marker(g).map(|_| self.native_prefix(g.appid)) }
     fn updates_itself(&self, g: &GameRef) -> bool { g.installed && Self::native_marker(g).is_some() }
     fn update_available(&self, g: &GameRef) -> Result<Option<super::GameUpdate>, String> {
@@ -793,8 +803,12 @@ impl LibrarySource for EpicSource {
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(m.launch_exe.replace('\\', "/")), note })
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
-        if let Some((dir, _)) = Self::native_marker(g) {
-            return Ok(Action::RemoveInstall { delete: crate::installdir::is_inside(&dir, &self.native_dir()), dir: dir.to_string_lossy().to_string() });
+        if let Some((dir, k)) = Self::native_marker(g) {
+            let prefix = self.native_prefix(g.appid); if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is running. Close it first.", g.name)); }
+            let (delete, s) = (crate::installdir::is_inside(&dir, &self.native_dir()), |x: &str| k[x].as_str().unwrap_or("").to_string()); let (ns, cid, app) = (s("namespace"), s("catalog_id"), s("app_name")); let at = dir.to_string_lossy().to_string(); let remove = Action::RemoveInstall { delete, dir: at.clone() };
+            // the game's prefix goes only when its saves are in Epic's cloud: a game without cloud saves can keep them anywhere in it, the registry too
+            let safe = delete && self.secret("account_id").and_then(|u| crate::epic_cloud::Saves::noted(&prefix, &dir, &u, (&ns, &cid, &app))).is_some_and(|s| s.safe_in_cloud());
+            return Ok(if safe { Action::Many(vec![remove, Action::ClearPrefix { game: at, prefix: prefix.to_string_lossy().to_string(), keep: false }]) } else { remove });
         }
         if cfg!(windows) { crate::winuninstall::action(g) } else { Err("Uninstall this game in the Epic Games Launcher".into()) }
     }
@@ -1427,6 +1441,52 @@ mod deep_scan_tests {
         }
         fn post(&self, _u: &str, _h: &[(&str, &str)], _b: &str, _t: Duration) -> Result<Response, NetError> {
             Ok(Response { status: 200, retry_after: None, body: json!({"access_token": "AT", "refresh_token": "RT2", "expires_in": 7200}).to_string() })
+        }
+    }
+    /// Reads (nothing is changed): the account's cloud saves, the save folders of games with some and of installed ones, and their achievements. ZEST_REAL_DIR = the data folder.
+    #[test] #[ignore] fn real_epic_account_saves_and_achievements() {
+        let dir = PathBuf::from(std::env::var("ZEST_REAL_DIR").unwrap()); let db = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("games_") && p.extension().is_some_and(|x| x == "db")).unwrap();
+        crate::net::set_logger(|m| println!("{m}")); let s = EpicSource::new(Arc::new(crate::net::UreqHttp::new()), dir.clone(), db.clone()); let me = s.secret("account_id").expect("signed in");
+        // the app's current token as it is: a renewal here would replace the one the app keeps
+        let v = crate::secrets::platform_vault().expect("a keyring"); let at = crate::account::plugin_secret_in(v.as_ref(), &dir, "epic_games", "access_token").expect("a sign-in"); *s.token.lock().unwrap() = Some((at, Instant::now() + Duration::from_secs(600)));
+        let r = s.api_get(&format!("https://datastorage-public-service-liveegs.live.use1a.on.epicgames.com/api/v1/access/egstore/savesync/{me}/"), 30).map_err(|e| e.text()).unwrap(); println!("list: HTTP {}, {} bytes", r.status, r.body.len());
+        let v: Value = serde_json::from_str(&r.body).unwrap_or_default(); let mut apps: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (name, f) in v["files"].as_object().into_iter().flatten() {
+            let p: Vec<&str> = name.split('/').collect(); let i = p.iter().position(|x| *x == me).map_or(0, |i| i + 1);
+            let mut keys: Vec<&str> = f.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect(); keys.sort();
+            apps.entry(p.get(i).unwrap_or(&"").to_string()).or_default().push(format!("{} {} {:?}", p[(i + 1).min(p.len())..].join("/"), f["lastModified"], keys));
+        }
+        // ZEST_OUT = a folder: every game's newest save is unpacked there
+        if let Ok(out) = std::env::var("ZEST_OUT") {
+            use super::super::epic_install as ei; let files = v["files"].as_object().unwrap(); let link = |n: &str| files[n]["readLink"].as_str().map(String::from);
+            for app in apps.keys() {
+                let pre = |n: &str| n.contains(&format!("/{app}/")) || n.starts_with(&format!("{app}/")); let Some(newest) = files.keys().filter(|n| pre(n) && n.ends_with(".manifest")).max_by_key(|n| files[*n]["lastModified"].as_str().unwrap_or("").to_string()) else { println!("{app}: no manifest"); continue };
+                let (_, b) = s.http.get_bytes(&link(newest).unwrap(), &[], Duration::from_secs(30)).unwrap(); let m = match ei::parse_manifest(&b) { Ok(m) => m, Err(e) => { println!("{app}: {e}"); continue } };
+                println!("{app}: {} binary {} | {} files, {} chunks | feature {} | app {} build {} exe {:?} cmd {:?} custom {:?}", newest.rsplit('/').next().unwrap(), b[0] != b'{', m.files.len(), m.chunks.len(), m.feature_level, m.app_name, m.build_version, m.launch_exe, m.launch_command, m.custom.keys().collect::<Vec<_>>());
+                let root = PathBuf::from(&out).join(app); std::fs::create_dir_all(&root).unwrap(); std::fs::write(PathBuf::from(&out).join(format!("{app}.manifest")), &b).unwrap(); let base = "x:"; let http = &s.http;
+                let fetch = |u: &str| -> Result<Vec<u8>, String> { let t = u.trim_start_matches("x:").trim_start_matches('/'); let n = files.keys().find(|n| pre(n) && n.ends_with(t)).ok_or(format!("no {t}"))?; http.get_bytes(&link(n).unwrap(), &[], Duration::from_secs(30)).map(|x| x.1).map_err(|e| e.to_string()) };
+                println!("   {:?}", ei::download(&root, &m, base, &fetch, &|| false, &mut |_, _| {})); for f in m.files.iter().take(8) { println!("   {} {}", f.filename.replace(&me, "ME"), f.size()); }
+            }
+            return;
+        }
+        // achievement records, with and without the sign-in, on Epic's two addresses (ZEST_EPIC_NS = a game's namespace)
+        if let Ok(ns) = std::env::var("ZEST_EPIC_NS") {
+            let at = s.access_token().map_err(|e| e.text()).unwrap(); let auth = format!("Bearer {at}");
+            let q = json!({"query": "query p($e: String!, $s: String!) { PlayerAchievement { playerAchievementGameRecordsBySandbox(epicAccountId: $e, sandboxId: $s) { records { totalUnlocked playerAchievements { playerAchievement { achievementName unlocked unlockDate } } } } } }", "variables": {"e": me, "s": ns}}).to_string();
+            for u in [GRAPHQL, "https://launcher.store.epicgames.com/graphql"] { for signed in [false, true] { let mut h = GQL_HEADERS.to_vec(); if signed { h.push(("Authorization", &auth)); } match s.http.post(u, &h, &q, Duration::from_secs(20)) { Ok(r) => println!("{u} signed {signed}: HTTP {} {}", r.status, r.body.replace(&me, "ME").chars().take(500).collect::<String>()), Err(e) => println!("{u}: {e}") } } }
+            return;
+        }
+        let c = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut q = c.prepare("SELECT name, COALESCE(platform_ns,''), COALESCE(platform_id,''), COALESCE(NULLIF(platform_appname,''), platform_slug, ''), COALESCE(installed,0) FROM games WHERE platform = 'epic_games'").unwrap();
+        let games: Vec<(String, String, String, String, i64)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().flatten().collect();
+        for a in apps.keys().filter(|a| !games.iter().any(|g| g.3 == **a)) { println!("not in the library: {a}, {} files", apps[a].len()); }
+        for (name, ns, cid, app, inst) in &games {
+            let files = apps.get(app); if files.is_none() && *inst == 0 { continue; }
+            let item = s.catalog_item(ns, cid).unwrap_or_default(); let attr: Vec<String> = item["customAttributes"].as_object().into_iter().flatten().filter(|(k, _)| k.to_lowercase().contains("cloud") || k.to_lowercase().contains("save")).map(|(k, v)| format!("{k}={}", v["value"])).collect();
+            println!("{name} [{app}] installed {inst}\n   folder: {attr:?}"); for f in files.into_iter().flatten().take(6) { println!("   {f}"); } if let Some(n) = files.map(|f| f.len()).filter(|n| *n > 6) { println!("   ... {n} files"); }
+            let a = s.gql("query a($s: String!, $l: String!) { Achievement { productAchievementsRecordBySandbox(sandboxId: $s, locale: $l) { totalAchievements } } }", json!({"s": ns, "l": "en"}), 20).unwrap_or_default();
+            let b = s.gql("query p($e: String!, $s: String!) { PlayerAchievement { playerAchievementGameRecordsBySandbox(epicAccountId: $e, sandboxId: $s) { records { totalUnlocked playerAchievements { playerAchievement { achievementName unlocked unlockDate } } } } } }", json!({"e": me, "s": ns}), 20).unwrap_or_default();
+            println!("   achievements: {} ; mine: {}", a.to_string().chars().take(200).collect::<String>(), b.to_string().replace(&me, "ME").chars().take(300).collect::<String>());
         }
     }
     #[test] fn the_deep_scan_flags_untouched_dlc_and_extras_only() {

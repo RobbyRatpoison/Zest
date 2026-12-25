@@ -28,7 +28,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     }
     let mut o = [0; 16]; for (i, x) in h.iter().enumerate() { o[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes()); } o
 }
-fn base64(b: &[u8]) -> String {
+pub(crate) fn base64(b: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     b.chunks(3).map(|c| { let n = c.iter().fold(0u32, |n, x| n << 8 | *x as u32) << (8 * (3 - c.len())); (0..4).map(|i| if i <= c.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' }).collect::<String>() }).collect()
 }
@@ -182,7 +182,7 @@ impl Saves {
         log(&format!("Ubisoft saves: {} sent to the cloud", here.len())); self.note(&Known { revision: l["revision"].as_u64(), files: sums(here) })
     }
 }
-fn iso(t: i64) -> String { let (d, s) = (t.div_euclid(86400), t.rem_euclid(86400)); let (y, m, day) = civil(d); format!("{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60) }
+pub(crate) fn iso(t: i64) -> String { let (d, s) = (t.div_euclid(86400), t.rem_euclid(86400)); let (y, m, day) = civil(d); format!("{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60) }
 /// Days since 1970 as a date.
 fn civil(z: i64) -> (i64, i64, i64) { let z = z + 719468; let era = z.div_euclid(146097); let doe = z.rem_euclid(146097); let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let m = if mp < 10 { mp + 3 } else { mp - 9 }; (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1) }
 
