@@ -414,6 +414,10 @@ struct HomeState {
     /// Messages from threads that watch a started game (it died at once); shown by the next frame.
     late_notices: Arc<std::sync::Mutex<Vec<String>>>,
     notice_store: notices::Stored,
+    /// The developer's urgent messages (`pd_filter::messages`): asked for once a start, shown one after another.
+    messages_asked: bool,
+    messages_rx: Option<mpsc::Receiver<String>>,
+    messages: Vec<pd_filter::messages::Message>,
     /// A Fetch Dates run in progress: (games from other stores, Steam games), so the bar counts all of them from the start and keeps the finished store part in its total.
     dates_run: Option<(usize, usize)>,
     installed_scanned: bool,
@@ -1067,6 +1071,10 @@ impl HomeState {
     }
 
     /// Drain a running job; when it ends, refresh what it changed.
+    fn seen_messages(&self) -> Vec<String> {
+        self.data.state_json().get("messages_seen").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    }
+
     /// What the last check for a newer Zest said, kept so the dot is still there after a restart.
     fn update_found(&mut self, version: Option<&str>) {
         if self.data.state_json().get("zest_update_found").and_then(|v| v.as_str()) != version { self.data.save_pref("zest_update_found", serde_json::json!(version)); }
@@ -1086,6 +1094,18 @@ impl HomeState {
     fn sync_tick(&mut self) {
         self.companion_tick();
         self.startup_sync_tick();
+        // urgent messages from the developer: every start, whatever the update settings say
+        if !self.messages_asked && self.companion_ctx.is_some() {
+            self.messages_asked = true;
+            let ctx = self.companion_ctx.clone().unwrap();
+            let (tx, rx) = mpsc::channel(); self.messages_rx = Some(rx);
+            std::thread::spawn(move || { let _ = tx.send(pd_filter::messages::fetch(&pd_filter::net::UreqHttp::new())); ctx.request_repaint(); });
+        }
+        if let Some(body) = self.messages_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.messages_rx = None;
+            let seen = self.seen_messages();
+            self.messages = pd_filter::messages::due(&body, pd_filter::messages::platform(), pd_filter::updater::VERSION, &seen);
+        }
         // once a day, quietly: is there a newer Zest? (a toast, nothing more; the menu's Check for Updates does the rest)
         if !self.update_started && self.companion_ctx.is_some() && self.data.state_bool("check_updates", true) {
             self.update_started = true;
@@ -1503,7 +1523,7 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { Groups(Box<groups_dialog::GroupsDialog>), PinEdit { index: Option<usize>, name: String }, PinList { first: usize }, SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
+enum Modal { Message(Box<pd_filter::messages::Message>), Groups(Box<groups_dialog::GroupsDialog>), PinEdit { index: Option<usize>, name: String }, PinList { first: usize }, SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
 /// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools, Community Tools and Help lists, Settings).
@@ -3300,6 +3320,8 @@ impl Own {
                 if sections.is_empty() { hs.data.save_pref("whats_new_seen", serde_json::json!(running)); } else { self.modal = Some(Modal::WhatsNew { sections, all: false }); }
             }
         }
+        // after What's new and whatever else opens by itself, and never over a window the user has open
+        if self.modal.is_none() && !self.menu_open && self.pad_free() && !hs.messages.is_empty() { self.modal = Some(Modal::Message(Box::new(hs.messages.remove(0)))); }
         let Some(m) = self.modal.take() else { return };
         let accent = egui::Color32::from_rgb(self.theme.accent.0, self.theme.accent.1, self.theme.accent.2);
         let ctx = ui.ctx().clone();
@@ -3760,6 +3782,26 @@ impl Own {
                 if let Some(on) = at_start { hs.data.save_pref("intro", serde_json::json!(on)); }
                 if play { self.play_intro = Some((hs.data.state_bool("intro_sound", true), None)); }
                 if out.closed { hs.data.save_pref("whats_new_seen", serde_json::json!(pd_filter::updater::VERSION)); None } else { Some(Modal::WhatsNew { sections, all }) }
+            }
+            Modal::Message(msg) => {
+                let (mut ok, mut open) = (false, false);
+                let out = ui_kit::modal_footer(&ctx, "developer_message", &msg.title, 32.0, |ui, r| {
+                    ui.label(egui::RichText::new(&msg.text).size(0.95 * r).color(ui_kit::TEXT()));
+                }, |ui, r| {
+                    let w = if msg.link.is_some() { (ui.available_width() - ui.spacing().item_spacing.x) / 2.0 } else { ui.available_width() };
+                    ui.horizontal(|ui| {
+                        if ui_kit::nav_button(ui, "OK", w, r, None).clicked() { ok = true; }
+                        if let Some((_, label)) = &msg.link { if ui_kit::nav_button_primary(ui, label, w, r).clicked() { open = true; } }
+                    });
+                });
+                if open { if let Some((url, _)) = &msg.link { open_url(url); } }
+                if out.closed || ok {
+                    // read: not shown again
+                    let mut seen = hs.seen_messages(); seen.push(msg.id.clone());
+                    hs.data.save_pref("messages_seen", serde_json::json!(seen));
+                    ctx.request_repaint();
+                    None
+                } else { Some(Modal::Message(msg)) }
             }
             Modal::RolledBack(n) => {
                 let mut ok = false;
@@ -6691,7 +6733,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), notice_store: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), notice_store: Default::default(), messages_asked: false, messages_rx: None, messages: Vec::new(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open

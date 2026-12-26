@@ -14,6 +14,7 @@ Pin your favorite Library views to the top bar, and see what needs your attentio
 ### Notifications
 - A dot beside the menu button shows when something needs you, and dots inside the menu lead to it: a newer Zest, an expired sign-in, a failed store sync or BLAEO results.
 - An expired sign-in is fixed by signing in again or disconnecting.
+- In an emergency, a message from the developer can show when Zest starts.
 - Check for Updates lists what is new in every version you skipped, not only the newest.
 
 ## v2026.12.8
