@@ -114,6 +114,19 @@ impl GroupSources {
         if game.get(group).and_then(|v| v.as_array()).map_or(false, |a| a.is_empty()) { game.remove(group); }
         if game.is_empty() { self.assignments().remove(&key); }
     }
+    /// The user took the group off the game: nothing owns it there any more.
+    pub fn forget(&mut self, appid: i64, group: &str) {
+        let key = appid.to_string();
+        let Some(game) = self.assignments().get_mut(&key).and_then(|g| g.as_object_mut()) else { return };
+        game.remove(group);
+        if game.is_empty() { self.assignments().remove(&key); }
+    }
+    /// The user renamed the group: its owners go with it.
+    pub fn rename(&mut self, appid: i64, old: &str, new: &str) {
+        let Some(owners) = self.0["assignments"][appid.to_string()][old].as_array().cloned() else { return };
+        self.forget(appid, old);
+        for o in owners.iter().filter_map(|o| o.as_str()) { self.add_owner(appid, new, o); }
+    }
     /// The BLAEO lists seen at the last apply: id -> name, and (appid, list id) pairs.
     pub fn stored_lists(&self) -> BTreeMap<String, String> {
         self.0["sources"].as_object().into_iter().flatten().filter(|(_, s)| s["type"] == "blaeo")

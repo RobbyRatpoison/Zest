@@ -8,6 +8,8 @@ Pin your favorite Library views to the top bar, and see what needs your attentio
 ### New
 - Pinned views: keep a filter, sort, grouping and layout as a tab beside Pick 6. Set up the Library, open View and press Pin this view.
 - Right-click a pin (X on a gamepad) to rename, move, update or remove it.
+- Library Tools > Groups: make groups, add and remove games, rename, merge and delete them.
+- Renaming a group updates the filters and pins that use it. Before deleting one, Zest shows what changes.
 
 ### Notifications
 - A dot beside the menu button shows when something needs you, and dots inside the menu lead to it: a newer Zest, an expired sign-in, a failed store sync or BLAEO results.

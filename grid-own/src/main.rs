@@ -11,6 +11,7 @@ mod card_actions;
 mod machine;
 mod notices;
 mod pins_ui;
+mod groups_dialog;
 mod pick_page;
 mod ui_kit;
 mod edit_dialog;
@@ -1502,7 +1503,7 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { PinEdit { index: Option<usize>, name: String }, PinList { first: usize }, SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
+enum Modal { Groups(Box<groups_dialog::GroupsDialog>), PinEdit { index: Option<usize>, name: String }, PinList { first: usize }, SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
 /// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools, Community Tools and Help lists, Settings).
@@ -1514,7 +1515,7 @@ const HELP: [(&str, &str, &str); 4] = [("tutorial", "Tutorial", "A tour of every
     ("send_log", "Send Log to Developer", "Sends Zest's log (never your sign-ins or keys) so a problem can be looked into"),
     ("discord", "Discord \u{2197}", "The community server: questions, ideas and bug reports")];
 /// Library Tools: (menu key, title, what it does).
-const LIBRARY_TOOLS: [(&str, &str, &str); 4] = [("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),
+const LIBRARY_TOOLS: [(&str, &str, &str); 5] = [("groups", "Groups", "Add, rename, merge and delete your game groups"), ("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),
     ("blacklist", "Blacklist & Junk Finder", "Remove soundtracks, demos and tools; bring back removed games"), ("hltb", "HowLongToBeat Matches", "Confirm or fix which HowLongToBeat page each game uses"),
     ("plugins", "Plugins", "The plugins folder and the third-party plugins Zest found in it")];
 
@@ -3254,6 +3255,7 @@ impl Own {
                 "help" => self.modal = Some(Modal::Help),
                 "junk" => self.modal = Some(Modal::Junk(Box::new(junk_dialog::JunkDialog::new(&ui.ctx().clone(), hs.data.db_path(), hs.data.root_dir())))),
                 "blacklist" => self.modal = Some(Modal::Blacklist { entries: hs.data.blacklist(), query: String::new() }),
+                "groups" => self.modal = Some(Modal::Groups(Box::new(groups_dialog::GroupsDialog::new(&hs.data)))),
                 "duplicates" => self.modal = Some(Modal::Duplicates { items: hs.data.dup_suggestions().into_iter().map(|s| (s, false)).collect(), tab: 0, order: hs.data.priority_platforms(), hide: hs.data.state_bool("hide_duplicates", true), status: None }),
                 "populate" => { let ctx = ui.ctx().clone(); hs.start_sync(&ctx, sync::Kind::Populate, vec![0], "Adding new games", None); }
                 "settings" | "settings_account" => { self.modal = Some(Modal::Settings(Box::new(settings_dialog::SettingsDialog::open(hs.data.root_dir(), hs.data.state_json()).with_db(hs.data.db_path()).with_art_platforms(hs.data.priority_platforms().into_iter().map(|p| { let l = hs.sources.label(&p); let st = p != "steam" && hs.sources.caps(&p).art; (p, l, st) }).collect())))); if a == "settings_account" { if let Some(Modal::Settings(d)) = &mut self.modal { d.show_account(); } } }
@@ -3479,6 +3481,11 @@ impl Own {
             Modal::PinList { first } => {
                 let (closed, want) = pins_ui::overflow(&ctx, &pd_filter::pins::read(hs.data.state_json()), first);
                 if want.is_some() { self.want_pin = want; ctx.request_repaint(); None } else { (!closed).then_some(Modal::PinList { first }) }
+            }
+            Modal::Groups(mut d) => {
+                let out = d.show(&ctx, &mut hs.data);
+                if out.changed { hs.data.refresh_info(); hs.dirty = true; }
+                (!out.closed).then_some(Modal::Groups(d))
             }
             Modal::LibraryTools => {
                 // a short list like the Settings groups: each row opens its tool in this window's place
@@ -6755,7 +6762,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         let l = (0..18).map(|i| pd_filter::sources::DlcOffer { key: i.to_string(), name: if i == 4 { "A Very Long Name of a DLC Pack That Does Not Fit on One Line of This Window (Part One, Part Two, Part Three)".into() } else { format!("Sample DLC {}", i + 1) }, bytes: 1_400_000 * (i + 1) * (i + 1) * (i + 1), installed: adding && i % 5 == 1, sign_in: adding && i < 6 }).collect();
         hs.dlc_pick = Some(dlc_dialog::DlcDialog::new(0, "Sample Game".into(), l, adding));
     }
-    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "help", "duplicates", "community", "whats_new", "changelog"].into_iter().find(|k| *k == m); }
+    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "groups", "help", "duplicates", "community", "whats_new", "changelog"].into_iter().find(|k| *k == m); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app
 }

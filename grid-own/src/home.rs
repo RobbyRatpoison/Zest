@@ -321,7 +321,7 @@ impl HomeData {
         Ok(n)
     }
 
-    fn dup_conn(&self) -> Result<rusqlite::Connection, String> {
+    pub(crate) fn dup_conn(&self) -> Result<rusqlite::Connection, String> {
         let c = rusqlite::Connection::open(&self.db).map_err(|e| e.to_string())?;
         c.busy_timeout(std::time::Duration::from_secs(10)).ok();
         Ok(c)

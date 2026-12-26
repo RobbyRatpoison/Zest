@@ -28,6 +28,7 @@ pub mod shelf;
 pub mod home;
 pub mod pick;
 pub mod pins;
+pub mod groups;
 pub mod dupes;
 pub mod dates;
 pub mod descriptions;
