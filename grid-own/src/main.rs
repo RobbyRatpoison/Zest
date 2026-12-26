@@ -10,6 +10,7 @@ use std::collections::HashSet;
 mod card_actions;
 mod machine;
 mod notices;
+mod pins_ui;
 mod pick_page;
 mod ui_kit;
 mod edit_dialog;
@@ -1501,7 +1502,7 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
+enum Modal { PinEdit { index: Option<usize>, name: String }, PinList { first: usize }, SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
 /// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools, Community Tools and Help lists, Settings).
@@ -1538,6 +1539,10 @@ struct Own {
     play_intro: Option<(bool, Option<intro::Choice>)>,   // a dialog asked to play the intro (with sound or not; `None` = the active theme's): started once its pass is over
     shot_size: Option<(usize, usize)>,   // --screenshot renders at exactly this size, whatever size the compositor gives the window
     want_page: Option<Page>,
+    want_pin: Option<pins_ui::Want>,
+    /// The pinned views for the top bar (name, is it what the Library shows), and how many of them it had room for.
+    pin_tabs: Vec<(String, bool)>,
+    pins_shown: usize,
     home: Option<HomeState>,
     cjk_done: bool,
     /// when Home last reloaded the Library's list (see `LIB_RELOAD_FROM_HOME`)
@@ -2614,7 +2619,7 @@ impl Own {
             ("review_percentage", "Review Score"), ("weighted_percentage", "Weighted Score"), ("platform", "Library")];
         let (mut sort, mut order, mut group, _) = self.view_stage.clone();
         let mut cw = self.cw;
-        let (mut apply, mut cancel) = (false, false);
+        let (mut apply, mut cancel, mut pin) = (false, false, false);
         let _cols = self.core.cols;
         let accent = egui::Color32::from_rgb(self.theme.accent.0, self.theme.accent.1, self.theme.accent.2);
         if std::env::var_os("ZEST_MEM").is_some() {
@@ -2678,6 +2683,8 @@ impl Own {
                 let w = (edge.get() - ui.cursor().min.x).max(8.0 * r);
                 ui.add_enabled_ui(!auto, |ui| { ui_kit::slider(ui, &mut cw, 120.0, 400.0, 10.0, w, accent); });
             });
+            ui.add_space(0.8 * r);
+            if ui_kit::settings_row(ui, "Pin this view to the top bar\u{2026}", r, false).clicked() { pin = true; }
         }, |ui, r| {
             ui.horizontal(|ui| {
                 let gap = ui.spacing().item_spacing.x;
@@ -2688,6 +2695,8 @@ impl Own {
         });
         self.cw = cw;   // the cards follow the slider as it moves
         if out.closed || cancel { self.view_open = false; self.cw = self.applied_cw; }
+        // pinning applies what the window shows first, so that is what gets pinned
+        if pin { apply = true; self.want_pin = Some(pins_ui::Want::New); ui.ctx().request_repaint(); }
         if apply {
             if sort != self.view_vals.0 { self.view_changes.push(("sort", serde_json::json!(sort))); }
             if order != self.view_vals.1 { self.view_changes.push(("order", serde_json::json!(order))); }
@@ -2774,6 +2783,13 @@ impl Own {
             F::Apply { tree, hidden } => { self.apply_filter(hs, tree, hidden); }
             F::Quick { tree, hidden } => { self.apply_filter(hs, Some(tree), hidden); }
             F::SavedFilters { map, filter_tree } => {
+                // pins of a renamed or deleted saved filter, while the old filters are still there to copy from
+                if let Some(ft) = &filter_tree {
+                    let mut pins = pd_filter::pins::read(hs.data.state_json());
+                    if let Some(pair) = ft.get("__rename").and_then(|v| v.as_array()) { if let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str()) { pd_filter::pins::filter_renamed(&mut pins, a, b); } }
+                    if let Some(old) = ft.get("__delete").and_then(|v| v.as_str()) { pd_filter::pins::filter_deleted(&mut pins, old, hs.data.state_json()); }
+                    if !pins.is_empty() { hs.data.save_pref(pd_filter::pins::KEY, pd_filter::pins::to_value(&pins)); }
+                }
                 hs.data.save_pref("saved_filters", map);
                 // renaming or deleting the saved filter that is active moves or clears the pointer
                 if let Some(ft) = filter_tree {
@@ -3163,13 +3179,49 @@ impl Own {
     }
 
     /// Open what the menu chose, and draw the open dialog.
-    /// What the top bar shows that needs the library (notification dots). Both kinds of page call it.
+    /// What the top bar shows that needs the library (notification dots, pinned views), and what was pressed there. Both kinds of page call it.
     fn publish_bar(&mut self, h: &mut HomeState) {
+        if let Some(w) = self.want_pin.take() { self.pin_act(h, w); }
         let st = h.data.state_json();
+        self.pin_tabs = pd_filter::pins::read(st).into_iter().map(|p| { let on = p.matches(st); (p.name, on) }).collect();
         let n = h.pending_notices(self.blaeo_parked.as_ref().and_then(|p| p.notice()).is_some());
         // an update is announced on the menu button until the menu has been opened once; the menu's own entry keeps its dot
         if self.menu_open && n.update_new { let v = h.data.state_json().get("zest_update_found").cloned().unwrap_or_default(); h.data.save_pref("zest_update_seen", v); }
         notices::set(&self.ctx, n);
+    }
+
+    fn pin_act(&mut self, h: &mut HomeState, want: pins_ui::Want) {
+        use pins_ui::Want as W;
+        let pins = pd_filter::pins::read(h.data.state_json());
+        self.ctx.request_repaint();
+        match want {
+            W::New => {
+                // a saved filter's own name is the likely one, and a pad user can press PIN without typing
+                let saved = h.data.state_json().get("filter_tree").and_then(|t| t.get("saved_filter")).and_then(|v| v.as_str()).map(String::from);
+                self.modal = Some(Modal::PinEdit { index: None, name: saved.unwrap_or_else(|| format!("View {}", pins.len() + 1)) });
+            }
+            W::Options(i) => if let Some(p) = pins.get(i) { self.modal = Some(Modal::PinEdit { index: Some(i), name: p.name.clone() }); },
+            W::Overflow => self.modal = Some(Modal::PinList { first: self.pins_shown }),
+            W::Open(i) => {
+                let Some(p) = pins.get(i) else { return };
+                self.modal = None;
+                let was = if self.list_mode { "list" } else if grid_core::is_horizontal() { "horizontal" } else { "vertical" };
+                let prefs = p.prefs(h.data.state_json());
+                for (k, v) in prefs { h.data.save_pref(k, v); }
+                if let Some(note) = h.data.ensure_filter_platforms() { h.toast(note); }
+                self.search = h.data.state_json().get("filter_tree").map(pd_filter::search_words).unwrap_or_default();
+                self.search_applied = self.search.clone();
+                self.search_edit_at = None;
+                self.view_vals = h.data.view_values();
+                self.view_stage = (self.view_vals.0.clone(), self.view_vals.1.clone(), self.view_vals.2.clone(), self.cw);
+                if p.layout != was && self.apply_orientation(&p.layout) { h.toast("Preparing the covers. The view changes when it is done."); }
+                h.dirty = true;
+                let st = h.data.state_json().clone();
+                h.pick.refresh_filter(&st);
+                self.scroll_to = Some(0.0);
+                if self.page != Page::Library { self.want_page = Some(Page::Library); }
+            }
+        }
     }
 
     fn modal_ui(&mut self, ui: &mut egui::Ui, hs: &mut HomeState) {
@@ -3402,6 +3454,31 @@ impl Own {
                     }
                     plugins_dialog::PluginsOut::Sync(platform) => { hs.start_sync_with(&self.ctx, sync::Kind::PluginSync, None, Some(platform.clone()), vec![0], &format!("Syncing {}", hs.sources.label(&platform)), None); Some(Modal::Plugins(d)) }
                 }
+            }
+            Modal::PinEdit { index, mut name } => {
+                use pd_filter::pins;
+                let mut list = pins::read(hs.data.state_json());
+                let count = list.len();
+                let out = pins_ui::edit(&ctx, index, count, &mut name);
+                let mut changed = false;
+                let keep = match out {
+                    pins_ui::EditOut::None => true,
+                    pins_ui::EditOut::Close => false,
+                    pins_ui::EditOut::Save(n) if n.trim().is_empty() => true,
+                    pins_ui::EditOut::Save(n) => {
+                        match index.and_then(|i| list.get_mut(i)) { Some(p) => p.name = n.trim().to_string(), None => list.push(pins::Pin::capture(hs.data.state_json(), &n)) }
+                        changed = true; false
+                    }
+                    pins_ui::EditOut::Update => { if let Some(p) = index.and_then(|i| list.get_mut(i)) { *p = pins::Pin::capture(hs.data.state_json(), &p.name); changed = true; } false }
+                    pins_ui::EditOut::Move(d) => { if let Some(i) = index { let j = i.saturating_add_signed(d); if j < list.len() { list.swap(i, j); changed = true; } } false }
+                    pins_ui::EditOut::Remove => { if let Some(i) = index.filter(|i| *i < list.len()) { list.remove(i); changed = true; } false }
+                };
+                if changed { hs.data.save_pref(pins::KEY, pins::to_value(&list)); ctx.request_repaint(); }
+                keep.then_some(Modal::PinEdit { index, name })
+            }
+            Modal::PinList { first } => {
+                let (closed, want) = pins_ui::overflow(&ctx, &pd_filter::pins::read(hs.data.state_json()), first);
+                if want.is_some() { self.want_pin = want; ctx.request_repaint(); None } else { (!closed).then_some(Modal::PinList { first }) }
             }
             Modal::LibraryTools => {
                 // a short list like the Settings groups: each row opens its tool in this window's place
@@ -3897,6 +3974,42 @@ impl Own {
             if resp.clicked() { if let Some(p) = page { self.want_page = Some(p); } }
             x += galley.size().x + 38.7 * sc;
         }
+        // pinned views, as many as leave the status line its room; the rest are behind MORE
+        let pins = self.pin_tabs.clone();
+        let limit = rect.right() - pad - (9.0 + if self.status.is_some() { 14.0 } else { 0.0 }) * rem;
+        let lay = |text: &str, color: Color32| { let mut job = egui::text::LayoutJob::default();
+            job.append(text, 0.0, egui::text::TextFormat { font_id: theme::bold(tab_font), color, extra_letter_spacing: 1.15 * sc, ..Default::default() });
+            ui.painter().layout_job(job) };
+        let labels: Vec<String> = pins.iter().map(|(n, _)| if n.chars().count() > 22 { format!("{}\u{2026}", n.chars().take(21).collect::<String>()) } else { n.clone() }.to_uppercase()).collect();
+        let widths: Vec<f32> = labels.iter().map(|l| lay(l, Color32::WHITE).size().x).collect();
+        let more_w = lay("MORE", Color32::WHITE).size().x;
+        let gap = 38.7 * sc;
+        let all_end = x + widths.iter().map(|w| w + gap).sum::<f32>() - gap;
+        let mut shown = pins.len();
+        if all_end > limit {
+            let (mut end, mut n) = (x, 0);
+            while n < pins.len() && end + widths[n] + gap + more_w <= limit { end += widths[n] + gap; n += 1; }
+            shown = n;
+        }
+        self.pins_shown = shown;
+        let extra = usize::from(shown < pins.len());
+        for k in 0..shown + extra {
+            let (label, on) = if k < shown { (labels[k].as_str(), pins[k].1 && self.page == Page::Library) } else { ("MORE", false) };
+            let size = lay(label, Color32::WHITE).size();
+            let tab = egui::Rect::from_min_size(egui::pos2(x, cy - size.y / 2.0), size);
+            let resp = ui.interact(tab.expand2(egui::vec2(6.0, 8.0)), ui.id().with(("pin", k)), egui::Sense::click());
+            if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            self.pad_nav_rects.push(resp.rect);
+            if self.pad_nav == Some(k + 4) { self.pad_ring_draw(ui.ctx(), resp.rect, screen, false, 4.0); }
+            let ink = if on { col(t.text_heading) } else if resp.hovered() { col(t.accent) } else { col(t.text_secondary) };
+            ui.painter().galley(tab.min, lay(label, ink), Color32::PLACEHOLDER);
+            // the view on screen is underlined: LIBRARY is lit as well, being the page
+            if on { ui.painter().line_segment([egui::pos2(tab.left(), tab.bottom() + 4.0), egui::pos2(tab.right() - 1.15 * sc, tab.bottom() + 4.0)], egui::Stroke::new(2.0_f32, col(t.accent))); }
+            if resp.clicked() { self.want_pin = Some(if k < shown { pins_ui::Want::Open(k) } else { pins_ui::Want::Overflow }); ui.ctx().request_repaint(); }
+            if k < shown && resp.secondary_clicked() { self.want_pin = Some(pins_ui::Want::Options(k)); ui.ctx().request_repaint(); }
+            x += size.x + gap;
+        }
+        let bar_tabs = shown + extra;
         // .nav-btn: bg-surface fill, 1px 20% white border, 0.375rem radius, height 3.2vh, semi-bold uppercase text with 0.5px letter spacing
         let btn_h = screen.height() * 0.032;
         let radius = egui::CornerRadius::same((0.375 * rem).round() as u8);
@@ -3968,9 +4081,9 @@ impl Own {
         if status_clicked { self.status_clicked = true; }
         let _ = want_exit;
         if exit { self.want_exit = true; }
-        // the pad reaches the fullscreen and EXIT buttons too: nav indices 4 and 5, after the menu button and the three tabs
-        self.pad_nav_rects.truncate(4); self.pad_nav_rects.push(fs_rect); self.pad_nav_rects.push(exit_rect);
-        for (k, rc) in [(4usize, fs_rect), (5, exit_rect)] { if self.pad_nav == Some(k) && rc.is_positive() { self.pad_ring_draw(ui.ctx(), rc, ui.ctx().content_rect(), false, 4.0); } }
+        // the pad reaches the fullscreen and EXIT buttons too: the last two, after the menu button, the three tabs and the pins
+        self.pad_nav_rects.truncate(4 + bar_tabs); self.pad_nav_rects.push(fs_rect); self.pad_nav_rects.push(exit_rect);
+        for (k, rc) in [(4 + bar_tabs, fs_rect), (5 + bar_tabs, exit_rect)] { if self.pad_nav == Some(k) && rc.is_positive() { self.pad_ring_draw(ui.ctx(), rc, ui.ctx().content_rect(), false, 4.0); } }
     }
 
     /// Labels (the shuffle link is clickable), titles of covers that have no image, and the chart widgets: the Home page's text and vector art.
@@ -4804,9 +4917,15 @@ impl Own {
                                 if self.page == Page::Library && !self.pad_bar_items.is_empty() { self.pad_bar = Some(self.pad_bar_items.len() / 2); }
                             }
                             Nav::Confirm => {
-                                match i { 0 => { self.menu_open = true; self.pad_menu = true; } 4 => self.want_fullscreen = true, 5 => self.want_exit = true, _ => { self.want_page = Some(PAGES[i - 1]); self.pad_cur = None; } }
+                                // the menu button, three pages, the pins (and MORE), fullscreen, EXIT
+                                let n = self.pad_nav_rects.len();
+                                match i { 0 => { self.menu_open = true; self.pad_menu = true; } 1..=3 => { self.want_page = Some(PAGES[i - 1]); self.pad_cur = None; }
+                                    _ if i + 2 == n => self.want_fullscreen = true, _ if i + 1 == n => self.want_exit = true,
+                                    _ => self.want_pin = Some(if i - 4 < self.pins_shown { pins_ui::Want::Open(i - 4) } else { pins_ui::Want::Overflow }) }
                                 self.pad_nav = None;
                             }
+                            // X on a pin: its options, as right-click
+                            Nav::Menu if i >= 4 && i - 4 < self.pins_shown => { self.want_pin = Some(pins_ui::Want::Options(i - 4)); self.pad_nav = None; }
                             _ => {}
                         }
                     }
@@ -6609,7 +6728,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let mut app = Own {
         window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None, trailer: None, behind: Default::default(), sfx: Default::default(),
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: true, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status_at: None, list_status: Default::default(), list_edit: None, details: details_page::DetailsPage::new(&root), details_out: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, platforms: Default::default(), badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, want_pin: None, pin_tabs: Vec::new(), pins_shown: 0, home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: true, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status_at: None, list_status: Default::default(), list_edit: None, details: details_page::DetailsPage::new(&root), details_out: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, platforms: Default::default(), badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
         next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,

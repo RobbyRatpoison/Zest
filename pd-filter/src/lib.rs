@@ -27,6 +27,7 @@ pub use query::{search_words, strip_search_condition as strip_search};
 pub mod shelf;
 pub mod home;
 pub mod pick;
+pub mod pins;
 pub mod dupes;
 pub mod dates;
 pub mod descriptions;
