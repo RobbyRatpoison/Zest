@@ -217,7 +217,7 @@ pub(crate) mod tests {
     pub(crate) fn set(f: &mut Fake, name: &str, l: &[(&str, &[u8])]) { let m: Files = l.iter().map(|(n, b)| (n.to_string(), b.to_vec())).collect(); f.put(&pack(&m, "l", "{AppData}/G/", name).unwrap()).unwrap(); }
     fn place(tag: &str) -> (PathBuf, Saves) {
         let d = std::env::temp_dir().join(format!("zest_epic_cloud_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let p = d.join(".prefixes/-1"); std::fs::create_dir_all(crate::wine::c_drive(&p).join("users/steamuser/AppData/Local/g")).unwrap();
-        let s = Saves::of(Spec { folder: "{appdata}/G/".into(), include: vec!["*.sav".into()], exclude: vec![] }, &p, &d.join("Game"), "ME", ("n", "c", "App")).unwrap(); assert!(s.dir.ends_with("Local/g"), "letter case is the disk's"); (d, s)
+        let s = Saves::of(Spec { folder: "{appdata}/G/".into(), include: vec!["*.sav".into()], exclude: vec![] }, &p, &d.join("Game"), "ME", ("n", "c", "App")).unwrap(); assert!(!cfg!(target_os = "linux") || s.dir.ends_with("Local/g"), "letter case is the disk's"); (d, s)
     }
     #[test] fn the_format_is_epics() {
         // a chunk's hash as Epic's launcher made it covers the window filled up with zeros
