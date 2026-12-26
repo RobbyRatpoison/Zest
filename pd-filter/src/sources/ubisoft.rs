@@ -604,7 +604,7 @@ mod tests {
         let g = GameRef { appid: 1, name: "G".into(), platform: "ubisoft".into(), platform_id: "5".into(), slug: String::new(), appname: String::new(), installed: true, install_path: Some(dir.to_string_lossy().into()), executable: None };
         // a folder outside the games folder is only forgotten, never deleted
         assert_eq!(s.uninstall(&g).unwrap(), Action::RemoveInstall { dir: dir.to_string_lossy().into(), delete: false });
-        std::fs::remove_dir_all(&d).unwrap();
+        drop(c); std::fs::remove_dir_all(&d).unwrap();
     }
     #[test] fn a_broken_record_is_skipped_and_the_scan_resyncs() {
         let good = raw_entries(&std::fs::read(here().join("data/ubisoft_configurations")).unwrap());
