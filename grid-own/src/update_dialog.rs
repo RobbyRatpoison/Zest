@@ -108,6 +108,13 @@ impl UpdateDialog {
                     Install::WindowsSetup => "The installer runs quietly and starts Zest again when it is done. If the new version fails to start twice, this version and your library come back.",
                     _ => "Zest replaces itself and starts again when the download is done. If the new version fails to start twice, this version and your library come back.",
                 }, 0.75 * r));
+                if !u.skipped.is_empty() {
+                    ui.add_space(0.5 * r);
+                    ui.label(egui::RichText::new(format!("Also new since {}", updater::VERSION)).size(0.9 * r).strong().color(ui_kit::heading()));
+                    egui::ScrollArea::vertical().id_salt("skipped").max_height(12.0 * r).show(ui, |ui| {
+                        for (v, headline) in &u.skipped { ui.label(egui::RichText::new(format!("{v}: {headline}")).size(0.82 * r).color(ui_kit::TEXT())); }
+                    });
+                }
             } else if ui_kit::button(ui, "CHECK AGAIN", Kind::Plain, accent, r).clicked() && !self.busy { recheck = true; }
             if !self.status.is_empty() { ui.add_space(0.3 * r); ui.label(ui_kit::muted(self.status.clone(), 0.85 * r)); }
             if self.installed && ui_kit::button(ui, "RESTART NOW", Kind::Primary, accent, r).clicked() { restart = true; }

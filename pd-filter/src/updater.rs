@@ -52,7 +52,7 @@ pub fn setup_silent_args() -> Vec<String> { ["/VERYSILENT", "/SUPPRESSMSGBOXES",
 pub struct Asset { pub name: String, pub url: String, pub size: u64 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Update { pub version: String, pub notes: String, pub page: String, pub prerelease: bool, pub asset: Option<Asset> }
+pub struct Update { pub version: String, pub notes: String, pub page: String, pub prerelease: bool, pub asset: Option<Asset>, /** the releases between the running one and this, newest first: (version, headline) */ pub skipped: Vec<(String, String)> }
 
 /// The download for this kind of install among a release's files.
 pub fn choose_asset(assets: &[Asset], kind: Install, arch: &str) -> Option<Asset> {
@@ -84,7 +84,11 @@ pub fn pick_release(releases: &Value, beta: bool, current: &str, failed: &[Strin
     let assets: Vec<Asset> = r["assets"].as_array()?.iter().filter_map(|a| Some(Asset { name: a["name"].as_str()?.to_string(), url: a["browser_download_url"].as_str()?.to_string(), size: a["size"].as_u64().unwrap_or(0) })).collect();
     let asset = choose_asset(&assets, kind, arch);
     if asset.is_none() { return None; }
-    Some(Update { version: ver, notes: r["body"].as_str().unwrap_or("").trim().to_string(), page: r["html_url"].as_str().unwrap_or("").to_string(), prerelease: r["prerelease"].as_bool().unwrap_or(false), asset })
+    let mut skipped: Vec<(String, String)> = releases.as_array()?.iter().filter(|r| !r["draft"].as_bool().unwrap_or(false) && !r["prerelease"].as_bool().unwrap_or(false))
+        .filter_map(|r| Some((r["tag_name"].as_str()?.strip_prefix(TAG_PREFIX)?.to_string(), crate::whats_new::headline(r["body"].as_str().unwrap_or("").trim()))))
+        .filter(|(v, headline)| is_newer(v, current) && is_newer(&ver, v) && !headline.is_empty() && !failed.contains(v)).collect();
+    skipped.sort_by(|a, b| if is_newer(&a.0, &b.0) { std::cmp::Ordering::Less } else if is_newer(&b.0, &a.0) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+    Some(Update { skipped, version: ver, notes: r["body"].as_str().unwrap_or("").trim().to_string(), page: r["html_url"].as_str().unwrap_or("").to_string(), prerelease: r["prerelease"].as_bool().unwrap_or(false), asset })
 }
 
 /// GitHub's API address. `ZEST_UPDATE_API` points the check at a test server, but only a local one (loopback, or the address a VM sees its host at): the update
