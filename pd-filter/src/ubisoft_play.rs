@@ -139,7 +139,7 @@ pub fn tell_connect(prefix: &Path, dir: &Path, ids: &[u64]) -> Result<(), String
 pub fn anticheat_runtimes(dir: &Path) -> (Vec<(String, String)>, Option<&'static str>) {
     let (mut env, mut missing) = (vec![], None);
     for (folder, var, name) in [("BattlEye", "PROTON_BATTLEYE_RUNTIME", "Proton BattlEye Runtime"), ("EasyAntiCheat", "PROTON_EAC_RUNTIME", "Proton EasyAntiCheat Runtime")] {
-        if !dir.join(folder).is_dir() { continue; }
+        if !cfg!(target_os = "linux") || !dir.join(folder).is_dir() { continue; }
         match crate::wine::steam_app_dir(name) { Some(p) => env.push((var.to_string(), p.to_string_lossy().to_string())), None => missing = Some(name) }
     }
     (env, missing)

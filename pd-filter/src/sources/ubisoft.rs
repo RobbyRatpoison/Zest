@@ -238,7 +238,7 @@ impl UbisoftSource {
     pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { UbisoftSource { http, config_dir, db, renewing: Mutex::new(()) } }
     // ---- the account, and games Zest downloads itself
     /// Starting a game needs its messages passed out of Wine; on Windows the launcher itself is there, and a Mac has not been tried.
-    const NATIVE: bool = cfg!(target_os = "linux");
+    const NATIVE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
     fn saved_session(&self) -> Option<Session> { Session::from_json(&serde_json::from_str(&crate::account::plugin_secret_get(&self.config_dir, "ubisoft", "account_session")?).ok()?) }
     fn save_session(&self, s: Option<&Session>) -> Result<(), String> { crate::account::plugin_secret_set(&self.config_dir, "ubisoft", "account_session", s.map(|s| s.to_json().to_string()).as_deref()).map_err(|_| "Could not save the sign-in".to_string()) }
     /// A session good for at least half an hour, renewed first when needed (asks Ubisoft).
@@ -267,6 +267,7 @@ impl UbisoftSource {
     fn native_install(&self, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
         let name = &g.name; let prefix = self.native_prefix(g.appid);
         if crate::wine::prefix_in_use(&prefix) { return Err(format!("{name} is running. Close it first.")); }
+        if cfg!(target_os = "macos") && crate::wine::resolve_system().is_err() { crate::macwine::install(&*self.http, cancel, &mut |_, detail| progress(&format!("{name}: {detail}"), 0, 0))?; }
         crate::wine::resolve_system()?;
         progress(&format!("{name}: asking Ubisoft for the download"), 0, 0);
         let (o, bytes, m, addresses, owned) = self.build_of(g)?;
@@ -312,8 +313,9 @@ impl UbisoftSource {
         let chosen = self.launcher_choice(g);
         let marker = install::read_marker(dir).ok_or("This game's folder is missing what Zest wrote when it installed it")?;
         let anticheat = install::kept_manifest(dir).is_some_and(|m| install::anticheat(&m));
-        if chosen == Some(true) { return self.launch_with_connect(g, dir, &marker); }
-        if anticheat && chosen.is_none() { return Ok(Launch { action: Action::AskLauncher { separate_saves: false }, record: false }); }
+        // on a Mac there is no Connect in a prefix of Zest's and no anti-cheat runtime, so nothing to ask
+        if cfg!(target_os = "linux") && chosen == Some(true) { return self.launch_with_connect(g, dir, &marker); }
+        if cfg!(target_os = "linux") && anticheat && chosen.is_none() { return Ok(Launch { action: Action::AskLauncher { separate_saves: false }, record: false }); }
         let prefix = self.native_prefix(g.appid);
         if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
         crate::wine::resolve_system()?;
@@ -321,7 +323,7 @@ impl UbisoftSource {
         let order = crate::ubisoft_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), session };
         let me = super::own_program()?;
         let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ubi-play".into()], dir: None, env: vec![(crate::ubisoft_play::ORDER_VAR.to_string(), Some(order.to_text()))] };
-        let note = match crate::ubisoft_play::anticheat_runtimes(dir).1 { Some(missing) => format!("Starting {}... {missing} (in Steam, under Tools) is not installed, so the anti-cheat may not start.", g.name), None => format!("Starting {}...", g.name) };
+        let note = if cfg!(target_os = "macos") && anticheat { format!("Starting {}... Its anti-cheat may not work on a Mac, and online features may be disabled.", g.name) } else { match crate::ubisoft_play::anticheat_runtimes(dir).1 { Some(missing) => format!("Starting {}... {missing} (in Steam, under Tools) is not installed, so the anti-cheat may not start.", g.name), None => format!("Starting {}...", g.name) } };
         Ok(Launch { action: Action::Many(vec![Action::Message(note), spawn]), record: true })
     }
 
