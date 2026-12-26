@@ -3,29 +3,25 @@
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
 ## v2026.12.8
-Ubisoft games without Ubisoft Connect, cloud saves, and EA App games that start and uninstall from Zest.
+Ubisoft without Ubisoft Connect, cloud saves, and better EA App support.
 
 ### New
-- Linux: Ubisoft games can install, update and run without Ubisoft Connect, and their achievements count on your Ubisoft account. Sign in to your Ubisoft account in Game Sources, then turn on "Download games with Zest". Games with anti-cheat or Denuvo copy protection still need Ubisoft Connect.
-- Linux and Mac: cloud saves for Epic and EA games you install without their launchers, and on Linux for Ubisoft games too. Newer saves are downloaded before the game starts, and yours are uploaded when you quit.
-- If the saves on this PC and in the cloud have both changed, Zest asks which to keep. It keeps a copy of the ones that get replaced.
-- Linux: EA achievements only count when you play through the EA App. This was already so for EA games Zest downloads, added in v2026.12.7. The first time you play one that has achievements, Zest asks whether to use the EA App. It remembers your answer for that game, and you can change it in the game's menu. Games without cloud saves do not share progress between the two ways of playing.
-- Linux: Play now starts games in the EA App directly, without pressing Play there too.
-- Linux: Uninstall Game removes a game the EA App installed, after asking you.
-- Changelog in the menu's Help lists what changed in every version.
-- Zest checks your store sign-ins once a day and renews the ones that can be renewed, so they last longer.
-- Zest tells you when a store has signed you out, or is about to. Game Sources shows until when a sign-in lasts, if the store says so.
+- Linux: play Ubisoft games without Ubisoft Connect, achievements included. Turn on "Download games with Zest". Denuvo games work too; anti-cheat games still need Connect.
+- Cloud saves for Epic and EA games played without their launchers (Linux and Mac), and Ubisoft (Linux).
+- Linux: EA games Zest downloads only earn achievements through the EA App. Zest now asks which way to play; change it in the game's menu. Progress may not carry over between the two.
+- Linux: Play and Uninstall now work for EA App games without clicking around in the app.
+- Full changelog under Help.
+- List view now says when no games match your filters.
+- Store sign-ins last longer, and Zest warns you when one ends.
 
 ### Other stores
-- Fixed stores set to sync when Zest starts waiting until you moved the mouse.
-- Battle.net account: your IP address and account number no longer go into Zest's log, and Send Log removes them from older logs.
-- Battle.net account: fixed showing as signed out after half an hour.
-- PlayStation: Zest signs in again by itself instead of needing you every 10 days. For this it keeps your PlayStation sign-in code in your system's keyring; Disconnect deletes it. Sign in once more to switch this on.
-- PlayStation: clearer sign-in steps.
-- Mac: fixed Zest not being able to download Wine.
+- PlayStation: no more signing in every 10 days. Sign in once more to switch this on.
+- Battle.net: fixed showing as signed out, and your IP and account number stay out of logs.
+- Mac: fixed Wine not downloading.
+- Fixed startup syncs waiting for you to move the mouse.
 
 ### Gamepad
-- Fixed What's New not scrolling with a controller.
+- Fixed What's New not scrolling.
 
 ## v2026.12.7
 Pick the DLC to install, Epic games without the launcher, and more reliable filters.

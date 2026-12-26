@@ -1,6 +1,6 @@
 //! Starts a Ubisoft game that Zest downloaded, without Ubisoft Connect. A game asks the running launcher, over local named pipes, who is signed in and what they own; here a small
 //! program in the game's prefix (`assets/ubi-pipes.c`) passes those pipes on to Zest, which answers with the user's own session and Ubisoft's own ticket for the game.
-//! The game and Ubisoft's DLLs stay as Ubisoft made them. A game with Denuvo asks for more (its activation), which is not answered yet.
+//! The game and Ubisoft's DLLs stay as Ubisoft made them. A game with Denuvo also asks for its activation (`ubisoft_denuvo`).
 //! Message layouts: `YoobieRE/ubisoft-demux-node` (MIT); the order of a start: DroidDeck's description of it and `Foxtrot47/Ubisoft-Connect-RE`.
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -30,8 +30,8 @@ pub struct Desk { pub product: u64, pub owned: Vec<Item>, pub user_id: String, p
     pub root: String, /// The program under it, with `/`.
     pub exe: String, /// The folder it runs in, below `root` (empty = `root` itself).
     pub folder: String, pub language: String, pub chunks: Vec<u64>, /// None = the game has none.
-    pub achievements: Option<Arc<crate::ubisoft_achievements::Achievements>>, /// Set once the game has asked for a Denuvo activation.
-    pub denuvo: Arc<std::sync::atomic::AtomicBool> }
+    pub achievements: Option<Arc<crate::ubisoft_achievements::Achievements>>, /// For a game with Denuvo, which asks.
+    pub activation: Option<Arc<crate::ubisoft_denuvo::Activation>> }
 impl Desk {
     fn saves(&self) -> String { format!("C:/{LAUNCHER_DIR}/savegames/{}/{}/", self.user_id, self.product) }
     /// The answer to one message on one pipe (numbers as in `ubi-pipes.c`), None = nothing to say.
@@ -44,6 +44,7 @@ impl Desk {
                 Some(e().msg(2, e().msg(1, e().int(1, 0).int(2, 0).text(3, &format!("{}{}", self.root, self.exe)).text(4, &if self.folder.is_empty() { self.root.clone() } else { format!("{}{}/", self.root, self.folder) }).int(8, 3).msg(9, e().msg(1, key(1, 113)).msg(1, key(3, 123))))).done()) }
             1 => { m.msg(2)?; Some(e().msg(13, e().int(1, 1).int(3, 0).int(4, 3).int(6, 0)).done()) }
             2 => self.uplay(&m),
+            3 => self.activation.as_ref()?.answer(&m),
             5 => { let id = m.int(1); let r = e().int(1, id);
                 if m.has(12) { Some(r.msg(12, e().text(1, &self.saves()).int(2, 1)).done()) } else if m.has(2) { Some(r.msg(2, e().text(1, &self.name).text(2, "").text(3, "")).done()) } else if m.has(3) { Some(r.msg(3, e().int(2, 1)).done()) } else { None } }
             _ => None,
@@ -91,7 +92,6 @@ impl Desk {
             let mut n = [0u8; 4]; c.read_exact(&mut n).ok()?; let n = u32::from_be_bytes(n) as usize; if n > MAX { return None; }
             let mut b = vec![0u8; n]; c.read_exact(&mut b).ok()?;
             let a = self.answer(pipe, &b);
-            if pipe == 3 { self.denuvo.store(true, std::sync::atomic::Ordering::Relaxed); }
             log(&format!("Ubisoft play: pipe {pipe} asked {} ({})", shape(&b, 3), if a.is_some() { "answered" } else { "no answer" }));
             if let Some(a) = a { let mut f = (a.len() as u32).to_be_bytes().to_vec(); f.extend(a); c.write_all(&f).ok()?; }
         }
@@ -197,12 +197,14 @@ pub fn play(o: Order) -> Result<Option<crate::ubisoft_cloud::Differ>, String> {
     let (http, prefix) = (crate::net::UreqHttp::new(), PathBuf::from(&o.prefix)); let saves = crate::ubisoft_cloud::Saves::of(&prefix, &o.session.user_id, k.product); let mut cloud = crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product);
     let choice = std::fs::read_to_string(choice_file(&prefix)).ok().map(|t| t == "here"); let _ = std::fs::remove_file(choice_file(&prefix));
     match saves.before(&mut cloud, choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => log(&format!("Ubisoft saves: {e}")) }
-    let denuvo = desk.denuvo.clone(); let registry = own_registry(&m, &dir, crate::ubisoft_install::LANGUAGE);
+    let activation = crate::ubisoft_denuvo::Activation::of(&o.session, k.product, Path::new(&o.prefix)); let desk = Desk { activation: Some(activation.clone()), ..desk };
+    let registry = own_registry(&m, &dir, crate::ubisoft_install::LANGUAGE);
     run(Start { desk, prefix: PathBuf::from(&o.prefix), dir, args: k.args, registry })?;
     if let Some(a) = &earned { a.sync(); }   // waits for one being sent, and sends what is left
     // a connection opened before the game started has long been closed
-    if let Err(e) = saves.after(&mut crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product)) { log(&format!("Ubisoft saves: not sent: {e}")); }
-    if denuvo.load(std::sync::atomic::Ordering::Relaxed) { return Err("This game uses Denuvo copy protection, which Zest cannot activate. Play it through Ubisoft Connect instead.".into()); }
+    let mut later = crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product); later.has_cloud_saves = crate::ubisoft_cloud::has_cloud_saves(&g.config);
+    if let Err(e) = saves.after(&mut later) { log(&format!("Ubisoft saves: not sent: {e}")); }
+    if let Some(why) = activation.failed() { return Err(why.text().into()); }
     Ok(None)
 }
 

@@ -66,21 +66,28 @@ impl<'a> Cloud<'a> {
 
 /// Where the account's saves of one game are: Ubisoft, or a stand-in in the tests.
 pub trait Store {
-    /// The entity with the list; None = this game has no cloud saves.
+    /// The entity with the list; None = the account has none for this game (yet).
     fn list(&mut self) -> Result<Option<Value>, String>;
+    /// Makes an empty list, for a game that has cloud saves but never sent one. false = the game has no cloud saves.
+    fn create_list(&mut self) -> Result<bool, String>;
     fn write_list(&mut self, entity: &Value) -> Result<(), String>;
     fn get(&mut self, slot: &str) -> Result<Option<Vec<u8>>, String>;
     fn put(&mut self, slot: &str, save: &[u8]) -> Result<(), String>;
 }
-pub struct Online<'a> { pub http: &'a dyn Http, pub session: Session, pub product: u64, cloud: Option<Cloud<'a>> }
+pub struct Online<'a> { pub http: &'a dyn Http, pub session: Session, pub product: u64, /// Ubisoft's entry says the game has cloud saves.
+    pub has_cloud_saves: bool, cloud: Option<Cloud<'a>> }
 impl<'a> Online<'a> {
-    pub fn new(http: &'a dyn Http, session: Session, product: u64) -> Self { Online { http, session, product, cloud: None } }
+    pub fn new(http: &'a dyn Http, session: Session, product: u64) -> Self { Online { http, session, product, has_cloud_saves: false, cloud: None } }
     fn cloud(&mut self) -> Result<&mut Cloud<'a>, String> {
         if self.cloud.is_none() { let (d, own, _) = crate::ubisoft_account::open_owned(&self.session).map_err(UbiErr::text)?; self.cloud = Some(Cloud::open(self.http, &self.session, d, own, self.product).map_err(UbiErr::text)?); }
         Ok(self.cloud.as_mut().expect("just opened"))
     }
 }
 const API: &str = "https://public-ubiservices.ubi.com/v1/profiles";
+/// Where Ubisoft Connect keeps the lists, the same for every game.
+const LIST_SPACE: &str = "e17be87d-2996-4f3b-97c4-19bb2dae2933";
+/// Does the launcher's entry about a game say that it has cloud saves?
+pub fn has_cloud_saves(config: &str) -> bool { config.lines().any(|l| l.trim() == "cloud_saves: yes") }
 impl Store for Online<'_> {
     fn list(&mut self) -> Result<Option<Value>, String> {
         let auth = format!("Ubi_v1 t={}", self.session.ticket); let name = format!("upcCloudSaveUplayId_{}", self.product);
@@ -88,6 +95,14 @@ impl Store for Online<'_> {
         if r.status != 200 { return Err(format!("Ubisoft's list of cloud saves answered {}.", r.status)); }
         let v: Value = serde_json::from_str(&r.body).map_err(|_| "Ubisoft's list of cloud saves was not readable.".to_string())?;
         Ok(v["entities"].as_array().ok_or("Ubisoft's list of cloud saves was not readable.")?.iter().find(|e| e["name"] == name.as_str()).cloned())
+    }
+    fn create_list(&mut self) -> Result<bool, String> {
+        if !self.has_cloud_saves { return Ok(false); }
+        let auth = format!("Ubi_v1 t={}", self.session.ticket);
+        let body = json!({"name": format!("upcCloudSaveUplayId_{}", self.product), "type": "cloudSave", "spaceId": LIST_SPACE, "tags": [], "obj": {"slots": [], "timestamp": crate::signins::now().to_string(), "pc_name": "Zest"}}).to_string();
+        let r = self.http.post(&format!("{API}/{}/entities", self.session.user_id), &[("Ubi-AppId", crate::ubisoft_account::APP_ID), ("Ubi-SessionId", &self.session.session_id), ("Authorization", &auth), ("Content-Type", "application/json")], &body, WAIT).map_err(|_| "Could not reach Ubisoft's cloud saves.".to_string())?;
+        if !(200..=299).contains(&r.status) { return Err(format!("Ubisoft did not make a list of saves for this game ({}).", r.status)); }
+        log("Ubisoft saves: made this game's first list of cloud saves"); Ok(true)
     }
     fn write_list(&mut self, e: &Value) -> Result<(), String> {
         let id = e["entityId"].as_str().filter(|i| i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).ok_or("Ubisoft's list of cloud saves has no number.")?; let auth = format!("Ubi_v1 t={}", self.session.ticket);
@@ -161,7 +176,7 @@ impl Saves {
     /// After the game: sends what changed. A cloud that changed meanwhile is left alone (the next start asks).
     pub fn after(&self, st: &mut dyn Store) -> Result<(), String> {
         let here = local(&self.dir).map_err(|e| format!("Could not read the saves: {e}"))?; let k = self.known(); if here.is_empty() || sums(&here) == k.files { return Ok(()); }
-        let Some(e) = st.list()? else { log("Ubisoft saves: this game has no cloud saves"); return Ok(()) };
+        let e = match st.list()? { Some(e) => e, None => { if !st.create_list()? { log("Ubisoft saves: this game has no cloud saves"); return Ok(()); } st.list()?.ok_or("Ubisoft did not keep the new list of saves.")? } };
         if !slots(&e).is_empty() && e["revision"].as_u64() != k.revision { return Err("the cloud has other saves; the next start asks which to keep".into()); }
         self.send(st, &e, &here)
     }
@@ -188,8 +203,9 @@ fn civil(z: i64) -> (i64, i64, i64) { let z = z + 719468; let era = z.div_euclid
 
 #[cfg(test)]
 mod tests {
-    #[derive(Default)] struct Fake { files: Files, entity: Option<Value>, refuse: bool }
+    #[derive(Default)] struct Fake { creates: bool, files: Files, entity: Option<Value>, refuse: bool }
     impl Store for Fake {
+        fn create_list(&mut self) -> Result<bool, String> { if self.creates { self.entity = Some(json!({"entityId": "e-2", "revision": 0, "name": "n", "obj": {"slots": []}})); } Ok(self.creates) }
         fn list(&mut self) -> Result<Option<Value>, String> { Ok(self.entity.clone()) }
         fn write_list(&mut self, e: &Value) -> Result<(), String> { if self.refuse { return Err("no".into()); } let mut e = e.clone(); e["revision"] = json!(e["revision"].as_u64().unwrap() + 1); self.entity = Some(e); Ok(()) }
         fn get(&mut self, s: &str) -> Result<Option<Vec<u8>>, String> { Ok(self.files.get(s).cloned()) }
@@ -197,7 +213,7 @@ mod tests {
     }
     fn save(c: u8) -> Vec<u8> { let mut b = vec![0; 600]; b[..4].copy_from_slice(&548u32.to_le_bytes()); b[599] = c; b }
     fn place(tag: &str) -> (PathBuf, Saves) { let d = std::env::temp_dir().join(format!("zest_ubi_cloud_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let s = Saves::of(&d.join(".prefixes/-1"), "U", 54); std::fs::create_dir_all(&s.dir).unwrap(); (d, s) }
-    fn cloud_with(l: &[(&str, u8)]) -> Fake { Fake { files: l.iter().map(|(s, c)| (s.to_string(), save(*c))).collect(), refuse: false, entity: Some(json!({"entityId": "e-1", "revision": 1, "name": "n", "obj": {"timestamp": "1482565627", "slots": l.iter().map(|(s, _)| json!({"id": s.parse::<u64>().unwrap(), "size": 600})).collect::<Vec<_>>()}})) } }
+    fn cloud_with(l: &[(&str, u8)]) -> Fake { Fake { creates: false, files: l.iter().map(|(s, c)| (s.to_string(), save(*c))).collect(), refuse: false, entity: Some(json!({"entityId": "e-1", "revision": 1, "name": "n", "obj": {"timestamp": "1482565627", "slots": l.iter().map(|(s, _)| json!({"id": s.parse::<u64>().unwrap(), "size": 600})).collect::<Vec<_>>()}})) } }
     #[test] fn saves_go_both_ways_and_the_replaced_ones_are_kept() {
         let (d, s) = place("ways"); let mut c = cloud_with(&[("1", 7), ("2", 8)]); let write = |n: &str, b: u8| std::fs::write(s.dir.join(format!("{n}.save")), save(b)).unwrap(); let last = |n: &str| local(&s.dir).unwrap()[n][599];
         assert_eq!(s.before(&mut c, None), Ok(None)); assert_eq!((last("1"), last("2")), (7, 8)); assert!(s.safe_in_cloud()); assert_eq!(s.after(&mut c), Ok(())); assert_eq!(c.entity.as_ref().unwrap()["revision"], 1, "nothing changed, nothing sent");
@@ -207,6 +223,12 @@ mod tests {
         // another PC wrote: taken as it is, and a save it deleted goes here too
         c.files.insert("1".into(), save(20)); c.entity.as_mut().unwrap()["revision"] = json!(5); c.entity.as_mut().unwrap()["obj"]["slots"] = json!([{"id": 1, "size": 600}]);
         assert_eq!(s.before(&mut c, None), Ok(None)); assert_eq!((local(&s.dir).unwrap().len(), last("1")), (1, 20)); let _ = std::fs::remove_dir_all(&d);
+    }
+#[test] fn a_game_that_never_sent_a_save_gets_its_first_list() {
+        let (d, s) = place("first"); std::fs::write(s.dir.join("1.save"), save(3)).unwrap();
+        let mut no = Fake::default(); assert_eq!(s.after(&mut no), Ok(())); assert!(no.entity.is_none() && no.files.is_empty(), "a game without cloud saves gets no list");
+        let mut c = Fake { creates: true, ..Default::default() }; assert_eq!(s.before(&mut c, None), Ok(None)); assert_eq!(s.after(&mut c), Ok(())); assert_eq!((c.files["1"][599], s.safe_in_cloud()), (3, true));
+        assert!(has_cloud_saves("root:\n  start_game:\n  cloud_saves: yes\n") && !has_cloud_saves("  cloud_saves: no\n")); let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn when_both_sides_changed_a_person_chooses() {
         let (d, s) = place("both"); let write = |b: u8| std::fs::write(s.dir.join("1.save"), save(b)).unwrap(); let last = || local(&s.dir).unwrap()["1"][599];
@@ -229,6 +251,25 @@ mod tests {
         let hex = |b: &[u8]| md5(b).iter().map(|x| format!("{x:02x}")).collect::<String>();
         assert_eq!((hex(b"").as_str(), hex(b"abc").as_str(), hex(&[b'1'; 64]).len()), ("d41d8cd98f00b204e9800998ecf8427e", "900150983cd24fb0d6963f7d28e17f72", 32)); assert_eq!(hex(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"), "57edf4a22be3c955ac49da2e2107b67a");
         assert_eq!((base64(b"abc"), base64(b"ab"), base64(b"a")), ("YWJj".into(), "YWI=".into(), "YQ==".into()));
+    }
+    /// The first upload of a game that has no list yet, through the same way a finished game takes: ZEST_UBI_PRODUCT, and ZEST_UBI_SAVES = a folder with its `.save` files (copied, never changed).
+    #[test] #[ignore] fn real_ubisoft_cloud_first_upload() {
+        let s = ua::tests::real_session(); let http = crate::net::UreqHttp::new(); let p: u64 = std::env::var("ZEST_UBI_PRODUCT").unwrap().parse().unwrap(); crate::net::set_logger(|m| println!("{m}"));
+        let d = std::env::temp_dir().join(format!("zest_ubi_first_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let saves = Saves::of(&d.join(".prefixes/-1"), &s.user_id, p); std::fs::create_dir_all(&saves.dir).unwrap();
+        for f in std::fs::read_dir(std::env::var("ZEST_UBI_SAVES").unwrap()).unwrap().flatten() { std::fs::copy(f.path(), saves.dir.join(f.file_name())).unwrap(); }
+        let owned = ua::open_owned(&s).map_err(|e| e.text()).unwrap().2; let mut c = Online::new(&http, s.clone(), p); c.has_cloud_saves = has_cloud_saves(&owned.iter().find(|g| g.product == p).unwrap().config);
+        println!("has cloud saves: {}", c.has_cloud_saves); println!("result: {:?}", saves.after(&mut c)); println!("in the list: {:?}", c.list().unwrap().map(|e| slots(&e))); let _ = std::fs::remove_dir_all(&d);
+    }
+    /// What the account's save lists look like (no names of people or save marks are printed).
+    #[test] #[ignore] fn real_ubisoft_cloud_lists() {
+        let s = ua::tests::real_session(); let http = crate::net::UreqHttp::new(); let auth = format!("Ubi_v1 t={}", s.ticket);
+        for g in ua::open_owned(&s).map_err(|e| e.text()).unwrap().2 { if [54, 205, 46, 1803, 5487, 5595, 80].contains(&g.product) { println!("config {}:", g.product); let l: Vec<&str> = g.config.lines().collect(); for (i, x) in l.iter().enumerate() { if x.contains("cloud_saves") || x.contains("savegames") { for y in &l[i..(i + 8).min(l.len())] { println!("    {y}"); } break; } } } }
+        for p in [54u64, 205, 46, 1803, 5487] {
+            let name = format!("upcCloudSaveUplayId_{p}");
+            let r = http.get(&format!("{API}/{}/entities?name={name}", s.user_id), &[("Ubi-AppId", ua::APP_ID), ("Ubi-SessionId", &s.session_id), ("Authorization", &auth)], WAIT).unwrap();
+            let v: Value = serde_json::from_str(&r.body).unwrap(); let e = v["entities"].as_array().and_then(|a| a.iter().find(|e| e["name"] == name.as_str()).cloned());
+            match e { None => println!("{p}: none ({})", r.status), Some(e) => println!("{p}: keys {:?}\n   type {} space {} tags {} revision {} obj keys {:?}", e.as_object().map(|o| o.keys().collect::<Vec<_>>()), e["type"], e["spaceId"], e["tags"], e["revision"], e["obj"].as_object().map(|o| o.keys().collect::<Vec<_>>())) }
+        }
     }
     /// Sends a copy of a save to a slot no game uses, reads it back, and deletes it. The account's list of saves and its real slots stay as they are. ZEST_UBI_SAVE = the file, ZEST_UBI_PRODUCT = the game.
     #[test] #[ignore] fn real_ubisoft_cloud_round_trip() {

@@ -1730,7 +1730,6 @@ impl Own {
         });
         if self.view_open { self.view_panel(ui); }
         self.pad_empty = None;
-        if self.list_mode { self.list_ui(ui, grid); return; }
         if self.lib_loaded && self.lib_full.is_some() && self.core.games.is_empty() {
             // nothing passes the filter, the hidden libraries or the search (the page's `library-empty-state`)
             let r = ui_kit::rem(ui.ctx());
@@ -1748,6 +1747,7 @@ impl Own {
             *grid = Some((egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, 1.0)), 0.0));   // the frame needs a grid rectangle even when there are no cards (as the list view gives one)
             return;
         }
+        if self.list_mode { self.list_ui(ui, grid); return; }
         let avail = ui.available_size();
         let bar = ui.spacing().scroll.allocated_width();
         let lay = layout(self.sim_w.unwrap_or(avail.x) - bar, self.cw.round() as u32);
@@ -5780,7 +5780,7 @@ impl Own {
             }
             if h.pointer.and_then(|p| hit(p.x, p.y)).is_some() && h.menu.is_none() { self.ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
             // gamepad cursor over the cards: rows are (first, count) over the shown games
-            if !pad_navs.is_empty() && self.list_mode {
+            if !pad_navs.is_empty() && self.list_mode && !self.core.games.is_empty() {
                 use gamepad::Nav;
                 let n_games = self.core.games.len();
                 // the first press after the mouse moved starts where the mouse was: the row it was last over is selected, and that press does nothing more (as in the grid)

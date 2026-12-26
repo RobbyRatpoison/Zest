@@ -122,7 +122,8 @@ const MAX_SLICE: u64 = 256 << 20;
 pub fn wanted<'a>(m: &'a Manifest, owned: &[u64], language: &str) -> Vec<&'a File> {
     m.chunks.iter().filter(|c| takes(c, owned, language)).flat_map(|c| &c.files).collect()
 }
-fn takes(c: &Chunk, owned: &[u64], language: &str) -> bool { (c.language.is_empty() || c.language.eq_ignore_ascii_case(language)) && (c.products.is_empty() || c.products.iter().any(|p| owned.contains(p))) }
+/// One pack can serve several languages, listed with commas (Far Cry 5's English is also its Arabic, Chinese and more).
+fn takes(c: &Chunk, owned: &[u64], language: &str) -> bool { (c.language.is_empty() || c.language.split(',').any(|l| l.trim().eq_ignore_ascii_case(language))) && (c.products.is_empty() || c.products.iter().any(|p| owned.contains(p))) }
 fn sha1(b: &[u8]) -> [u8; 20] { ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().try_into().expect("20 bytes") }
 /// A downloaded piece, checked and unpacked.
 fn open_slice(s: &Slice, raw: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -301,6 +302,11 @@ mod tests {
         let german = Out::default().int(1, 2).int(2, 0).msg(3, file("data/de.dat", 0)).text(5, "de-DE");
         let m = Out::default().msg(4, main).msg(4, dlc).msg(4, german).int(17, 1).int(21, 3).int(22, 3).msg(2, Out::default().text(1, "$INSTALL_DIR/setup.exe").text(3, "/q")).msg(5, Out::default().text(1, "HKLM\\X\\Dir").int(2, 0).msg(3, Out::default().text(1, "$INSTALL_DIR").text(2, "en-US"))).done();
         let mut bytes = vec![0u8; HEADER]; bytes.extend(zlib(&m)); (bytes, cdn)
+    }
+    #[test] fn a_pack_listed_for_several_languages_is_for_each_of_them() {
+        let pack = |id, language: &str| Chunk { id, language: language.into(), ..Default::default() };
+        let m = Manifest { chunks: vec![pack(0, ""), pack(1, "en-US,ar-SA,zh-TW"), pack(2, "fr-FR")], ..Default::default() };
+        assert_eq!((wanted_chunks(&m, &[], "en-US"), wanted_chunks(&m, &[], "zh-TW")), (vec![0, 1], vec![0, 1]));
     }
     struct Cdn(HashMap<String, Vec<u8>>, AtomicU64);
     impl Http for Cdn {
