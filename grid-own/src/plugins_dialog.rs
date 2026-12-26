@@ -100,6 +100,7 @@ impl PluginsDialog {
         let accent = ui_kit::accent();
         let mut out = PluginsOut::None;
         if let Some(u) = self.pending_url.take() { out = PluginsOut::OpenUrl(u); }
+        let pending = crate::notices::get(ctx);
         let res = ui_kit::modal(ctx, "game_sources", ui_kit::SOURCES_TITLE, ui_kit::SOURCES_WIDTH, |ui, r| {
             ui_kit::source_tabs(ui, "stores", r);
             ui.horizontal(|ui| {
@@ -152,10 +153,14 @@ impl PluginsDialog {
                             let name = ui.add(egui::Label::new(egui::RichText::new(p.label()).size(1.0 * r).strong().color(crate::ui_kit::heading())).selectable(false).sense(egui::Sense::click()));
                             if name.clicked() { self.rows[i].open = !open; if open { self.rows[i].pasting = None; } else { self.expanded(i); } }
                             if name.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                            if pending.store(p.id()) { crate::notices::dot(ui.painter(), name.rect.right_center() + egui::vec2(0.6 * r, 0.0), r); ui.add_space(1.2 * r); }
                             let kind = match &plugin { Some(pl) => format!("plugin v{}  \u{b7}  {}", pl.manifest().version, if pl.running() { "running" } else { "idle" }), None => String::new() };   // every store but a plugin's is built in: only a plugin says what it is
                             if !kind.is_empty() { ui.label(ui_kit::muted(kind, 0.75 * r)); }
                         });
+                        let expired = pending.signed_out.contains(p.id());
+                        const EXPIRED: &str = "Sign-in expired. Sign in again, or disconnect.";
                         if !open {
+                            if expired { ui.label(egui::RichText::new(EXPIRED).size(0.78 * r).color(crate::ui_kit::warning())); }
                             // collapsed: when it last synced (the sign-in shows once the row is opened)
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
                             let mut bits: Vec<String> = vec![];
@@ -180,6 +185,7 @@ impl PluginsDialog {
                             let status = match (&row.connected, &row.user) { (Some(true), Some(u)) => format!("Signed in as {u}{}", row.until), (Some(true), None) => format!("Signed in{}", row.until), (Some(false), _) => "Not signed in".into(), (None, _) => "Checking...".into() };
                             ui.label(ui_kit::muted(status, 0.8 * r));
                         }
+                        if expired { ui.label(egui::RichText::new(EXPIRED).size(0.8 * r).color(crate::ui_kit::warning())); }
                         if let Some(e) = &row.error { ui.label(egui::RichText::new(e).size(0.8 * r).color(crate::ui_kit::text_danger())); }
                         if let Some((ins, ph)) = row.pasting.clone() {
                             for (n, line) in ins.iter().enumerate() { ui.label(ui_kit::muted(format!("{}. {line}", n + 1), 0.8 * r)); }
@@ -189,7 +195,7 @@ impl PluginsDialog {
                                 if ui_kit::button(ui, "CONNECT", Kind::Primary, accent, r).clicked() && !row.busy && !row.value.trim().is_empty() {
                                     row.busy = true; let v = row.value.trim().to_string();
                                     let (p2, tx, ctx2, root) = (p.clone(), self.tx.clone(), self.ctx.clone(), root0.clone());
-                                    std::thread::spawn(move || { pd_filter::signins::started(&root, p2.id(), None); let r = p2.auth_complete(&v); pd_filter::net::log(&format!("sign-in {} (pasted value): {}", p2.id(), match &r { Ok(a) => format!("connected = {}", a.connected), Err(e) => format!("failed: {e}") })); let _ = tx.send(Msg::Done(i, r.map(|v| (v.connected, v.username)))); ctx2.request_repaint(); });
+                                    std::thread::spawn(move || { pd_filter::signins::started(&root, p2.id(), None); let r = p2.auth_complete(&v); pd_filter::net::log(&format!("sign-in {} (pasted value): {}", p2.id(), match &r { Ok(a) => format!("connected = {}", a.connected), Err(e) => format!("failed: {e}") })); if r.as_ref().is_ok_and(|a| a.connected) { crate::notices::settled(&root, p2.id()); } let _ = tx.send(Msg::Done(i, r.map(|v| (v.connected, v.username)))); ctx2.request_repaint(); });
                                 }
                             });
                         }
@@ -198,9 +204,11 @@ impl PluginsDialog {
                                 if row.connected == Some(true) {
                                     if p.sign_in_hint().is_none() && ui_kit::button(ui, "DISCONNECT", Kind::Plain, accent, r).clicked() && !row.busy {   // a store signed in inside its launcher has nothing to disconnect here
                                         row.busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
-                                        std::thread::spawn(move || { let _ = tx.send(Msg::Done(i, p2.auth_disconnect().map(|_| (false, None)))); ctx2.request_repaint(); });
+                                        let root = root0.clone();
+                                        std::thread::spawn(move || { let r = p2.auth_disconnect(); if r.is_ok() { crate::notices::settled(&root, p2.id()); } let _ = tx.send(Msg::Done(i, r.map(|_| (false, None)))); ctx2.request_repaint(); });
                                     }
-                                } else {
+                                }
+                                if row.connected != Some(true) || (expired && p.account_login().is_none()) {
                                     // a store whose own login page works in an embedded window gets the window first (the password is typed on the store's page); the paste flow stays beside it
                                     let web = p.web_login_done().filter(|_| pd_filter::weblogin::helper_path().is_some());
                                     if let Some(hint) = p.sign_in_hint() {
@@ -218,6 +226,7 @@ impl PluginsDialog {
                                                     p2.auth_complete(&v)
                                                 });
                                                 pd_filter::net::log(&format!("sign-in {}: {}", p2.id(), match &r { Ok(v) => format!("connected = {}", v.connected), Err(e) => format!("failed: {e}") }));
+                                                if r.as_ref().is_ok_and(|v| v.connected) { crate::notices::settled(&root, p2.id()); }
                                                 let _ = tx.send(Msg::Done(i, r.map(|v| (v.connected, v.username)))); ctx2.request_repaint();
                                             });
                                         } else {
@@ -291,9 +300,10 @@ impl PluginsDialog {
                                 if ui_kit::button(ui, "BROWSE", Kind::Plain, accent, r).on_hover_text("Choose the folder (Wine prefix) the launcher is installed in: the one with drive_c inside").clicked() && !row.busy {
                                     row.busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
                                     let start = cur.clone().map(std::path::PathBuf::from).unwrap_or_else(pd_filter::installdir::home);
+                                    let root = root0.clone();
                                     std::thread::spawn(move || {
                                         let r = match rfd::FileDialog::new().set_title("Launcher folder (the Wine prefix)").set_directory(start).pick_folder() {
-                                            Some(dir) => p2.auth_complete(&dir.to_string_lossy()).map(|v| (v.connected, v.username)),
+                                            Some(dir) => p2.auth_complete(&dir.to_string_lossy()).map(|v| { if v.connected { crate::notices::settled(&root, p2.id()); } (v.connected, v.username) }),
                                             None => p2.auth_status().map(|v| (v.connected, v.username)),   // cancelled: nothing changes
                                         };
                                         let _ = tx.send(Msg::Done(i, r)); ctx2.request_repaint();
@@ -302,7 +312,8 @@ impl PluginsDialog {
                                 }
                                 if cur.is_some() && ui_kit::button(ui, "FORGET", Kind::Plain, accent, r).on_hover_text("Stop using this folder (the folder itself is not touched)").clicked() && !row.busy {
                                     row.busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
-                                    std::thread::spawn(move || { let _ = tx.send(Msg::Done(i, p2.auth_disconnect().map(|_| (false, None)))); ctx2.request_repaint(); });
+                                    let root = root0.clone();
+                                    std::thread::spawn(move || { let r = p2.auth_disconnect(); if r.is_ok() { crate::notices::settled(&root, p2.id()); } let _ = tx.send(Msg::Done(i, r.map(|_| (false, None)))); ctx2.request_repaint(); });
                                     row.folder = None;
                                 }
                             });
@@ -315,9 +326,11 @@ impl PluginsDialog {
                                 if matches!(row.account, Some((true, _))) {
                                     if ui_kit::button(ui, "DISCONNECT ACCOUNT", Kind::Plain, accent, r).clicked() && !row.account_busy {
                                         row.account_busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
-                                        std::thread::spawn(move || { let _ = tx.send(Msg::Account(i, p2.account_disconnect().map(|_| (false, None)))); ctx2.request_repaint(); });
+                                        let root = root0.clone();
+                                        std::thread::spawn(move || { let r = p2.account_disconnect(); if r.is_ok() { crate::notices::settled(&root, p2.id()); } let _ = tx.send(Msg::Account(i, r.map(|_| (false, None)))); ctx2.request_repaint(); });
                                     }
-                                } else if ui_kit::button(ui, "SIGN IN TO ACCOUNT", Kind::Plain, accent, r).clicked() && !row.account_busy {
+                                }
+                                if (!matches!(row.account, Some((true, _))) || expired) && ui_kit::button(ui, "SIGN IN TO ACCOUNT", Kind::Plain, accent, r).clicked() && !row.account_busy {
                                     match pd_filter::weblogin::helper_path() {
                                         None => row.account_error = Some("This needs the sign-in window, which this build does not include.".into()),
                                         Some(h) => {
@@ -325,6 +338,7 @@ impl PluginsDialog {
                                             let (p2, tx, ctx2, al2, root) = (p.clone(), self.tx.clone(), self.ctx.clone(), al.clone(), root0.clone());
                                             std::thread::spawn(move || {
                                                 let r = pd_filter::weblogin::run(&h, &format!("Sign in to {}", al2.label), &al2.url, &al2.done, 600).and_then(|v| { pd_filter::signins::started(&root, p2.id(), None); p2.account_complete(&v) }).map(|name| (true, name));
+                                                if r.is_ok() { crate::notices::settled(&root, p2.id()); }
                                                 let _ = tx.send(Msg::Account(i, r)); ctx2.request_repaint();
                                             });
                                         }

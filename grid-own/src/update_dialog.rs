@@ -13,6 +13,8 @@ pub struct UpdateDialog {
     tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, ctx: egui::Context, asked: bool,
     /// A Flatpak update is installed: RESTART NOW starts the new version (Flatpak does not swap the running program, so nothing restarts by itself).
     installed: bool,
+    /// What a finished check found (the version, or nothing newer), for the app to take.
+    pub checked: Option<Option<String>>,
 }
 pub enum UpdateOut { None, Close, /// The user changed a setting (`beta_updates`, `check_updates`): value to store.
     Pref(&'static str, bool), /// A file or folder to open.
@@ -23,7 +25,7 @@ pub enum UpdateOut { None, Close, /// The user changed a setting (`beta_updates`
 impl UpdateDialog {
     pub fn new(ctx: &egui::Context, root: std::path::PathBuf, beta: bool, auto: bool) -> Self {
         let (tx, rx) = mpsc::channel();
-        let mut d = UpdateDialog { root, beta, auto, status: String::new(), found: None, busy: false, progress: Arc::new(Mutex::new((0, 0))), cancel: Cancel::new(), tx, rx, ctx: ctx.clone(), asked: false, installed: false };
+        let mut d = UpdateDialog { root, beta, auto, status: String::new(), found: None, busy: false, progress: Arc::new(Mutex::new((0, 0))), cancel: Cancel::new(), tx, rx, ctx: ctx.clone(), asked: false, installed: false, checked: None };
         d.check(); d
     }
     fn check(&mut self) {
@@ -71,7 +73,7 @@ impl UpdateDialog {
         let mut out = UpdateOut::None;
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Checked(r) => { self.busy = false; match r { Ok(Some(u)) => { self.status = String::new(); self.found = Some(u); } Ok(None) => self.status = format!("You're up to date (Zest {}).", updater::VERSION), Err(e) => self.status = e } }
+                Msg::Checked(r) => { self.busy = false; if let Ok(found) = &r { self.checked = Some(found.as_ref().map(|u| u.version.clone())); } match r { Ok(Some(u)) => { self.status = String::new(); self.found = Some(u); } Ok(None) => self.status = format!("You're up to date (Zest {}).", updater::VERSION), Err(e) => self.status = e } }
                 Msg::Downloaded(r) => { self.busy = false; match r {
                     Ok(s) if s.starts_with("INSTALLED:") => { self.status = "Installed. Restart Zest to use the new version.".into(); self.installed = true; }
                     Ok(s) if s.starts_with("SETUP:") => { self.status = "Installing the update. Zest closes now and starts again when it is done.".into(); out = UpdateOut::Restart; }

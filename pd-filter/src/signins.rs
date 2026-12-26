@@ -20,13 +20,18 @@ fn edit(dir: &Path, store: &str, f: impl FnOnce(&mut Map<String, Value>)) {
     let mut one = all.get(store).and_then(|v| v.as_object().cloned()).unwrap_or_default();
     f(&mut one);
     all.insert(store.to_string(), Value::Object(one));
+    crate::status::changed();
     let tmp = dir.join(format!("{FILE}.tmp"));
     if std::fs::write(&tmp, Value::Object(all).to_string()).and_then(|_| std::fs::rename(&tmp, dir.join(FILE))).is_err() { crate::net::log("sign-ins: could not save sign_ins.json"); }
 }
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
 
 /// A new sign-in: what was known about the last one goes. `ends` = when its cookie runs out, if the sign-in window saw that.
-pub fn started(dir: &Path, store: &str, ends: Option<i64>) { edit(dir, store, |m| { m.clear(); if let Some(e) = ends { m.insert("ends".into(), json!(e)); } }); }
+pub fn started(dir: &Path, store: &str, ends: Option<i64>) { edit(dir, store, |m| { m.retain(|k, _| k == "told_ended"); if let Some(e) = ends { m.insert("ends".into(), json!(e)); } }); }
+/// The user signed in or out: an ended sign-in is answered. (Not part of `started`: an attempt that fails answers nothing.)
+pub fn settled(dir: &Path, store: &str) { edit(dir, store, |m| { m.remove("told_ended"); }); }
+/// The stores whose sign-in ended and has not been answered.
+pub fn ended(dir: &Path) -> Vec<String> { let mut v: Vec<String> = read(dir).iter().filter(|(_, v)| v["told_ended"] == true).map(|(k, _)| k.clone()).collect(); v.sort(); v }
 /// The site gave the sign-in a new end.
 pub fn set_ends(dir: &Path, store: &str, ends: i64) { edit(dir, store, |m| { m.insert("ends".into(), json!(ends)); }); }
 /// When the sign-in ends, as far as known (unix time).
@@ -164,7 +169,9 @@ mod tests {
         assert!(daily(&d, &all, NOW + 90_000).is_empty(), "told once");
         *a.answer.lock().unwrap() = Some(true); assert!(daily(&d, &all, NOW + 180_000).is_empty());
         *a.answer.lock().unwrap() = Some(false); assert_eq!(daily(&d, &all, NOW + 270_000), vec!["Signed out: Beta. Sign in again under Game Sources."], "it worked in between");
-        started(&d, "Alpha", None); assert_eq!(daily(&d, &all, NOW + 280_000), vec!["Signed out: Alpha. Sign in again under Game Sources."], "a new sign-in is a new one to tell about");
+        started(&d, "Alpha", None); assert_eq!(ended(&d), ["Alpha", "Beta"], "an attempt answers nothing");
+        settled(&d, "Alpha"); assert_eq!(ended(&d), ["Beta"]);
+        assert_eq!(daily(&d, &all, NOW + 360_000), vec!["Signed out: Alpha. Sign in again under Game Sources."], "a new sign-in is a new one to tell about");
     }
     #[test] fn a_sign_in_about_to_end_is_told_once_per_end() {
         let d = tmp("soon"); let s = shop("Shop", Some(true), Some(NOW + 20 * 86400)); let all: Vec<Arc<dyn LibrarySource>> = vec![s.clone()];

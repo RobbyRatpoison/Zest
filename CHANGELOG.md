@@ -2,6 +2,13 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
+## v2026.12.9
+See what needs your attention.
+
+### Notifications
+- A dot beside the menu button shows when something needs you, and dots inside the menu lead to it: a newer Zest, an expired sign-in, a failed store sync or BLAEO results.
+- An expired sign-in is fixed by signing in again or disconnecting.
+
 ## v2026.12.8
 Ubisoft without Ubisoft Connect, cloud saves, and better EA App support.
 

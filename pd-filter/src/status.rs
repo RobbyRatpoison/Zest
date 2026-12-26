@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SyncStatus {
@@ -17,6 +18,25 @@ pub struct SyncStatus {
 
 const FILE: &str = "zest_sync_status.json";
 
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Something the notification dots show has changed (a sync result, a sign-in).
+pub fn changed() { CHANGES.fetch_add(1, Ordering::Relaxed); }
+/// Moves on every change, so the window reads the files again only then.
+pub fn changes() -> u64 { CHANGES.load(Ordering::Relaxed) }
+
+fn read(dir: &Path) -> serde_json::Map<String, Value> { std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
+
+/// The stores whose last sync failed and has not been answered for (a cancel, a new sign-in or a sign-out answers it).
+pub fn failed(dir: &Path) -> Vec<String> { read(dir).iter().filter(|(_, v)| v.get("error").is_some_and(|e| e.is_string()) && v["dismissed"] != true).map(|(k, _)| k.clone()).collect() }
+
+/// The failure is no longer to be pointed at. The card keeps its "last sync failed" line; the next sync starts afresh.
+pub fn dismiss(dir: &Path, platform: &str) {
+    let mut all = read(dir);
+    let Some(one) = all.get_mut(platform).and_then(|v| v.as_object_mut()) else { return };
+    one.insert("dismissed".into(), json!(true));
+    if crate::account::write_json(&dir.join(FILE), &Value::Object(all)).is_ok() { changed(); }
+}
+
 pub fn load(dir: &Path) -> HashMap<String, SyncStatus> {
     let Some(Value::Object(o)) = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()) else { return HashMap::new() };
     o.iter().filter_map(|(k, v)| {
@@ -26,9 +46,11 @@ pub fn load(dir: &Path) -> HashMap<String, SyncStatus> {
 }
 
 pub fn record(dir: &Path, platform: &str, s: &SyncStatus) -> std::io::Result<()> {
-    let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut all = read(dir);
     all.insert(platform.to_string(), json!({"at": s.at, "found": s.found, "added": s.added, "updated": s.updated, "blocked": s.blocked, "error": s.error}));
-    crate::account::write_json(&dir.join(FILE), &Value::Object(all))
+    let r = crate::account::write_json(&dir.join(FILE), &Value::Object(all));
+    changed();
+    r
 }
 
 /// The line the Plugins dialog shows: what the sync found and did, or why it failed.
@@ -60,6 +82,15 @@ mod tests {
         assert_eq!(m["nintendo"].found, 42); assert_eq!(m["toy"].error.as_deref(), Some("Sign in first"));
         assert_eq!(describe(&m["nintendo"], 1030), "Last sync just now: 42 games listed, 0 new, 42 refreshed, 1 skipped (removed by you)");
         assert_eq!(describe(&m["toy"], 900 + 7200), "Last sync 2 h ago failed: Sign in first");
+    }
+    #[test] fn a_failure_is_pointed_at_until_dismissed_or_a_sync_works() {
+        let d = std::env::temp_dir().join(format!("zest_failed_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let bad = SyncStatus { at: 1, error: Some("x".into()), ..Default::default() };
+        record(&d, "gog", &bad).unwrap(); record(&d, "humble", &SyncStatus { at: 1, ..Default::default() }).unwrap();
+        assert_eq!(failed(&d), ["gog"]);
+        dismiss(&d, "gog"); assert!(failed(&d).is_empty()); assert_eq!(load(&d)["gog"].error.as_deref(), Some("x"), "the line stays");
+        record(&d, "gog", &bad).unwrap(); assert_eq!(failed(&d), ["gog"], "a new failure counts again");
+        record(&d, "gog", &SyncStatus { at: 2, ..Default::default() }).unwrap(); assert!(failed(&d).is_empty());
     }
     #[test] fn the_short_form_keeps_the_time_and_drops_the_counts() {
         let ok = SyncStatus { at: 1000, found: 42, added: 1, updated: 41, blocked: 0, error: None };

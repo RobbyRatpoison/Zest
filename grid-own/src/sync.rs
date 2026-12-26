@@ -365,6 +365,8 @@ fn run_plugin_sync(sources: &pd_filter::sources::Registry, platform: &str, db: &
         Ok(()) => pd_filter::net::log(&format!("sync {platform}: status saved in {}", root.display())),
         Err(e) => pd_filter::net::log(&format!("sync {platform}: the status could not be saved in {}: {e}", root.display())),
     }
+    // a sync the user cancelled is not something to point at
+    if cancel.is_set() { pd_filter::status::dismiss(root, platform); }
     if r.is_err() { c.failed = 1; cb(Event::Failed { appid: 0, total: 0 }); }
     let merged = if r.is_ok() { tidy_same_store(&mut conn, platform, root) } else { 0 };
     if merged > 0 { pd_filter::net::set_note(&format!("{merged} same-store duplicate{} merged", if merged == 1 { "" } else { "s" })); }

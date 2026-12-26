@@ -383,6 +383,19 @@ pub fn muted(text: impl Into<String>, size: f32) -> RichText { RichText::new(tex
 /// A menu row as the web's `.hamburger-item`: full width, hover fill, left-aligned text. Returns true when clicked.
 pub fn menu_item(ui: &mut Ui, text: &str, color: Color32, bold: bool, r: f32) -> bool { menu_item_f(ui, text, color, bold, r, false) }
 
+/// `menu_item` with the notification dot after its text when `dot` is set.
+pub fn menu_item_dot(ui: &mut Ui, text: &str, color: Color32, bold: bool, r: f32, dot: bool) -> bool {
+    let top = ui.cursor().min;
+    let clicked = menu_item(ui, text, color, bold, r);
+    if dot {
+        let size = 0.85 * r;
+        let font = if bold { crate::theme::bold(size) } else { FontId::proportional(size) };
+        let galley = ui.painter().layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+        crate::notices::dot(ui.painter(), Pos2::new(top.x + 1.0 * r + galley.size().x + 0.8 * r, top.y + (galley.size().y + 1.2 * r) / 2.0), r);
+    }
+    clicked
+}
+
 /// `focus` takes the keyboard / gamepad focus (a menu opened with the pad starts on its first item). The focused item looks hovered.
 pub fn menu_item_f(ui: &mut Ui, text: &str, color: Color32, bold: bool, r: f32, focus: bool) -> bool {
     let size = 0.85 * r;
@@ -479,7 +492,11 @@ pub const SOURCE_TABS: [(&str, &str); 3] = [("stores", "STORES"), ("emulators", 
 /// The tab row at the top of each Game Sources tab; `active` is that dialog's menu key.
 pub fn source_tabs(ui: &mut Ui, active: &str, r: f32) {
     ui.horizontal(|ui| {
-        for (key, name) in SOURCE_TABS { if pill(ui, name, key == active, accent(), 0.8 * r).clicked() && key != active { if let Ok(mut t) = SOURCE_TAB.lock() { *t = Some(key); } } }
+        for (key, name) in SOURCE_TABS {
+            let p = pill(ui, name, key == active, accent(), 0.8 * r);
+            if key == "stores" && key != active && crate::notices::get(ui.ctx()).stores() { crate::notices::corner(ui, p.rect); }
+            if p.clicked() && key != active { if let Ok(mut t) = SOURCE_TAB.lock() { *t = Some(key); } }
+        }
     });
     ui.add_space(0.5 * r);
 }

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 mod card_actions;
 mod machine;
+mod notices;
 mod pick_page;
 mod ui_kit;
 mod edit_dialog;
@@ -410,6 +411,7 @@ struct HomeState {
     companion_gen: u64,
     /// Messages from threads that watch a started game (it died at once); shown by the next frame.
     late_notices: Arc<std::sync::Mutex<Vec<String>>>,
+    notice_store: notices::Stored,
     /// A Fetch Dates run in progress: (games from other stores, Steam games), so the bar counts all of them from the start and keeps the finished store part in its total.
     dates_run: Option<(usize, usize)>,
     installed_scanned: bool,
@@ -970,7 +972,7 @@ impl HomeState {
             use pd_filter::companion::Event as E;
             self.companion_gen += 1;   // the Plugins dialog asks every source's sign-in status again
             match e {
-                E::Connected { platform, username } => { self.toast(format!("{} connected{}", self.sources.label(&platform), username.map(|u| format!(" as {u}")).unwrap_or_default())); self.dirty = true; }
+                E::Connected { platform, username } => { notices::settled(&self.data.root_dir(), &platform); self.toast(format!("{} connected{}", self.sources.label(&platform), username.map(|u| format!(" as {u}")).unwrap_or_default())); self.dirty = true; }
                 E::Refused { platform } => self.toast(format!("{} did not accept what the browser sent (see the browser tab)", self.sources.label(&platform))),
                 E::SteamGifts { message, .. } => { self.toast(message); self.data.refresh_info(); self.dirty = true; }
                 E::PurchaseDates { read, matched, set, .. } => { self.toast(format!("PlayStation purchase dates: {read} read, {matched} games matched, {set} dates set")); self.dirty = true; if set > 0 { self.data.library_changed(); } }
@@ -1063,6 +1065,22 @@ impl HomeState {
     }
 
     /// Drain a running job; when it ends, refresh what it changed.
+    /// What the last check for a newer Zest said, kept so the dot is still there after a restart.
+    fn update_found(&mut self, version: Option<&str>) {
+        if self.data.state_json().get("zest_update_found").and_then(|v| v.as_str()) != version { self.data.save_pref("zest_update_found", serde_json::json!(version)); }
+    }
+
+    /// Everything that needs attention right now.
+    fn pending_notices(&mut self, blaeo: bool) -> notices::Notices {
+        let root = self.data.root_dir();
+        let sources = self.sources.clone();
+        let (signed_out, failed) = self.notice_store.read(&root, &|id| sources.get(id).is_some());
+        let st = self.data.state_json();
+        let found = st.get("zest_update_found").and_then(|v| v.as_str()).filter(|v| pd_filter::updater::is_newer(v, pd_filter::updater::VERSION));
+        let update_new = found.is_some() && st.get("zest_update_seen").and_then(|v| v.as_str()) != found;
+        notices::Notices { update: found.is_some(), update_new, signed_out, failed, blaeo }
+    }
+
     fn sync_tick(&mut self) {
         self.companion_tick();
         self.startup_sync_tick();
@@ -1078,7 +1096,7 @@ impl HomeState {
                 std::thread::spawn(move || { let r = pd_filter::updater::check(&pd_filter::net::UreqHttp::new(), pd_filter::updater::REPOS, beta, &pd_filter::updater::failed_versions(&root)); let _ = tx.send(r); ctx.request_repaint(); });
             }
         }
-        if let Some(rx) = &self.update_rx { if let Ok(r) = rx.try_recv() { self.update_rx = None; if let Ok(Some(u)) = r { self.toast(format!("Zest {} is available. Menu > Check for Updates.", u.version)); } } }
+        if let Some(rx) = &self.update_rx { if let Ok(r) = rx.try_recv() { self.update_rx = None; if let Ok(found) = r { self.update_found(found.as_ref().map(|u| u.version.as_str())); if let Some(u) = found { self.toast(format!("Zest {} is available. Menu > Check for Updates.", u.version)); } } } }
         if self.populate_pending && self.sync.is_none() { if let Some(ctx) = self.companion_ctx.clone() { self.populate_pending = false; self.start_job(&ctx, sync::Kind::Populate, None, None, vec![0], "Adding new games", None); } }
         self.poll_late();
         // the Edit dialog's art change: done on its own, whatever else is running
@@ -2685,6 +2703,7 @@ impl Own {
     fn hamburger_menu(&mut self, ui: &mut egui::Ui, button: egui::Rect, bar_bottom: f32, accent: egui::Color32) {
         let r = ui_kit::rem(ui.ctx());
         let mut chosen = None;
+        let pending = notices::get(ui.ctx());
         let resp = egui::Area::new(egui::Id::new("hamburger_menu")).order(egui::Order::Foreground).fixed_pos(egui::pos2(button.min.x, bar_bottom + 4.0)).show(ui.ctx(), |ui| {
             egui::Frame::new().fill(ui_kit::PANEL()).stroke(egui::Stroke::new(1.0_f32, ui_kit::EDGE())).corner_radius(8)
                 .shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: egui::Color32::from_black_alpha(140) }).inner_margin(egui::Margin::symmetric(0, 4)).show(ui, |ui| {
@@ -2695,12 +2714,13 @@ impl Own {
                 egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 if ui_kit::menu_item_f(ui, "POPULATE ZEST", accent, true, r, std::mem::take(&mut self.pad_menu)) { chosen = Some("populate"); }
                 if let Some(n) = self.blaeo_parked.as_ref().and_then(|p| p.notice()) {
-                    if ui_kit::menu_item(ui, n, accent, true, r) { chosen = Some("blaeo_ready"); }
+                    if ui_kit::menu_item_dot(ui, n, accent, true, r, true) { chosen = Some("blaeo_ready"); }
                 } else if self.blaeo_parked.is_some() { ui.label(ui_kit::muted("  BLAEO sync running...", 0.8 * r)); }
                 ui_kit::menu_sep(ui, r);
                 if self.page == Page::Home && ui_kit::menu_item(ui, "Edit Home Page", ui_kit::TEXT(), false, r) { chosen = Some("edit_home"); }
                 for (i, (key, label)) in MENU.iter().enumerate() {
-                    if ui_kit::menu_item(ui, label, ui_kit::TEXT(), false, r) { chosen = Some(*key); }
+                    let marked = match *key { "game_sources" => pending.stores(), "community" => pending.blaeo, "update" => pending.update, _ => false };
+                    if ui_kit::menu_item_dot(ui, label, ui_kit::TEXT(), false, r, marked) { chosen = Some(*key); }
                     if matches!(i, 2 | 4) { ui_kit::menu_sep(ui, r); }
                 }
                 });
@@ -3143,6 +3163,15 @@ impl Own {
     }
 
     /// Open what the menu chose, and draw the open dialog.
+    /// What the top bar shows that needs the library (notification dots). Both kinds of page call it.
+    fn publish_bar(&mut self, h: &mut HomeState) {
+        let st = h.data.state_json();
+        let n = h.pending_notices(self.blaeo_parked.as_ref().and_then(|p| p.notice()).is_some());
+        // an update is announced on the menu button until the menu has been opened once; the menu's own entry keeps its dot
+        if self.menu_open && n.update_new { let v = h.data.state_json().get("zest_update_found").cloned().unwrap_or_default(); h.data.save_pref("zest_update_seen", v); }
+        notices::set(&self.ctx, n);
+    }
+
     fn modal_ui(&mut self, ui: &mut egui::Ui, hs: &mut HomeState) {
         // a Game Sources tab was pressed: that tab's dialog takes the window's place
         if let Some(k) = ui_kit::take_source_tab() { self.modal = None; self.menu_action = Some(k); }
@@ -3421,7 +3450,9 @@ impl Own {
                         }
                         ui.add_space(0.6 * r);
                         ui.label(egui::RichText::new("BLAEO").size(0.78 * r).color(ui_kit::MUTED()));
-                        if ui_kit::button(ui, "Sync BLAEO", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some("blaeo"); }
+                        let b = ui_kit::button(ui, "Sync BLAEO", ui_kit::Kind::Plain, accent, r);
+                        if notices::get(ui.ctx()).blaeo { notices::corner(ui, b.rect); }
+                        if b.clicked() { pick = Some("blaeo"); }
                         ui.add_space(0.6 * r);
                         ui.label(egui::RichText::new("STEAMGIFTS").size(0.78 * r).color(ui_kit::MUTED()));
                         if ui_kit::button(ui, "Sync SteamGifts Wins", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some("sg"); }
@@ -3468,6 +3499,7 @@ impl Own {
             }
             Modal::Update(mut d) => {
                 let accent = hs.accent;
+                if let Some(found) = d.checked.take() { hs.update_found(found.as_deref()); }
                 match d.show(&ctx, accent) {
                     update_dialog::UpdateOut::None => Some(Modal::Update(d)),
                     update_dialog::UpdateOut::Close => None,
@@ -3840,6 +3872,7 @@ impl Own {
         if self.pad_nav == Some(0) { self.pad_ring_draw(ui.ctx(), hb.shrink2(egui::vec2(4.0, bar_h * 0.12)), screen, false, 4.0); }
         let hcol = if hresp.hovered() || self.menu_open { col(t.accent) } else { col(t.text_secondary) };
         for k in 0..3 { let y = rect.center().y - font * 0.34 + k as f32 * font * 0.34; ui.painter().line_segment([egui::pos2(rect.left() + pad + 10.0, y), egui::pos2(rect.left() + pad + 10.0 + glyph_w, y)], egui::Stroke::new(1.3_f32, hcol)); }
+        if notices::get(ui.ctx()).any() { notices::dot(ui.painter(), egui::pos2(rect.left() + pad + 10.0 + glyph_w + 8.0, rect.center().y - font * 0.34), font); }
         if self.menu_open { self.hamburger_menu(ui, hb, rect.bottom(), col(t.accent)); }
         // The tabs are laid out by hand at positions fitted to PlayDate's real screenshot (its font renders them at 13.5px with 1px letter spacing,
         // origin 100.08px, 38.32px between tabs at a 1904px window; all of it scales with rem). egui's own button padding was part of the drift.
@@ -5023,6 +5056,7 @@ impl Own {
         if hs.companion_ctx.is_none() { hs.companion_ctx = Some(self.ctx.clone()); }   // the start-up sync and the update check need it, and a start on Home never reached the line that set it
         hs.steam_tick(&self.ctx);
         hs.sync_tick();
+        self.publish_bar(&mut hs);
         if std::mem::take(&mut hs.packs_stale) { self.packs_checked = false; self.list_icons.clear(); self.settle_until = Some(Instant::now() + Duration::from_secs(8)); }   // art changed: read the icons again
         let now = Instant::now();
         let t_frame = Instant::now();
@@ -5718,6 +5752,7 @@ impl Own {
         if let Some(h) = hs.as_mut() { if h.companion_ctx.is_none() { h.companion_ctx = Some(self.ctx.clone()); } h.steam_tick(&self.ctx); h.sync_tick(); if std::mem::take(&mut h.packs_stale) { self.settle_until = Some(Instant::now() + Duration::from_secs(8)); self.packs_checked = false; self.list_icons.clear(); } }
         if let Some(h) = hs.as_mut() { self.ensure_library(h); self.outlines = h.data.outlines.clone(); self.badges = h.data.badges.clone(); self.platforms = h.data.platforms.clone(); self.badge_cfg = h.data.badge_cfg.clone(); }
         if let Some(h) = hs.as_ref() { gamepad::apply_state(h.data.state_json()); }
+        if let Some(h) = hs.as_mut() { self.publish_bar(h); }
         self.rs_db = hs.as_ref().map(|h| h.data.db_path()); self.rs_sort = hs.as_ref().map(|h| h.data.view_values().0).unwrap_or_default();
         self.edit_corner = hs.as_ref().and_then(|h| {
             let eb = h.data.state_json().get("edit_button");
@@ -6530,7 +6565,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), notice_store: Default::default(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
