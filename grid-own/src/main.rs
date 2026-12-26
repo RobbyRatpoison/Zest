@@ -4228,7 +4228,7 @@ impl Own {
                         comp = Some(c.rect); main_ids.push(c.id);
                         let t = trailer_store.is_some().then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
                         if let Some(t) = &t { film = Some(t.rect); main_ids.push(t.id); }
-                        if asked_launcher { let rr = ui_kit::menu_row(ui, "\u{2699}", if gr.as_ref().is_some_and(|g| g.platform == "ubisoft") { "With or Without Ubisoft Connect" } else { "With or Without EA App" }, ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("launcher_choice".into()); } }
+                        if asked_launcher { let rr = ui_kit::menu_row(ui, "\u{2699}", if gr.as_ref().is_some_and(|g| g.platform == "ubisoft") { "With or Without Connect" } else { "With or Without EA App" }, ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("launcher_choice".into()); } }
                         if has_dlc { let rr = ui_kit::menu_row(ui, "\u{002B}", "Add DLC", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("dlc".into()); } }
                         // a rule above the two red rows, so a pad press one row too far does not land on them unnoticed
                         { ui.add_space(0.2 * r); let (rule, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover()); ui.painter().rect_filled(rule, 0.0, ui_kit::RULE()); ui.add_space(0.2 * r); }
