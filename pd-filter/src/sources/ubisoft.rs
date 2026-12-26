@@ -270,7 +270,6 @@ impl UbisoftSource {
         crate::wine::resolve_system()?;
         progress(&format!("{name}: asking Ubisoft for the download"), 0, 0);
         let (o, bytes, m, addresses, owned) = self.build_of(g)?;
-        if let Some(why) = install::unsupported(&m) { return Err(why.into()); }
         let dir = Self::native_game(g).map(|x| x.0).unwrap_or_else(|| super::folder::install_folder(&self.db, &self.native_dir(), g.appid, &g.name, &g.appname));
         crate::installdir::check_writable(&dir)?;
         let before = install::read_marker(&dir).and_then(|_| install::kept_manifest(&dir)); let fresh = before.is_none();
@@ -291,11 +290,30 @@ impl UbisoftSource {
             // nothing says it: the best guess, which the person can change (Set executable)
             _ => (super::folder::executable_in(&dir, g.executable.as_deref()).ok_or_else(|| format!("{name} was downloaded, but Zest found no program to start"))?, plan.args.clone()) };
         log(&format!("Ubisoft install: {name:?} starts with {exe:?}"));
+        if before.is_some() && install::read_marker(&dir).is_some_and(|old| old.build != o.manifest) { install::forget_connect(&dir); }
         install::finish(&dir, &install::Marker { product: o.product, uplay: o.uplay, build: o.manifest.clone(), exe: exe.clone(), args, folder: plan.folder, chunks: install::wanted_chunks(&m, &owned, install::LANGUAGE) }, &bytes)?;
         Ok(Installed { install_path: dir.to_string_lossy().to_string(), executable: Some(exe), note })
     }
+    fn choice_key(g: &GameRef) -> String { format!("with_connect_{}", g.platform_id.trim()) }
+    /// Playing through Ubisoft Connect: a process of Zest's own tells Connect where Zest put the game, then has it start it.
+    fn launch_with_connect(&self, g: &GameRef, dir: &Path, m: &install::Marker) -> Result<Launch, String> {
+        self.connect_prefix()?;
+        let found = self.launch_id(g.platform_id.trim()); let id = found.parse().unwrap_or(m.uplay);
+        let env = vec![(CONNECT_VAR.to_string(), Some(serde_json::json!({"dir": dir, "config": self.config_dir, "db": self.db, "id": id, "product": m.product}).to_string()))];
+        let spawn = Action::Spawn { program: super::own_program()?.to_string_lossy().to_string(), args: vec![CONNECT_ARG.into()], dir: None, env };
+        Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {} in Ubisoft Connect...", g.name)), spawn]), record: true })
+    }
+    /// Ubisoft Connect's prefix, when Connect is in it.
+    fn connect_prefix(&self) -> Result<PathBuf, String> {
+        self.prefix().ok_or_else(|| "Ubisoft Connect is not set up. Use START LAUNCHER on its card in Game Sources first".into())
+    }
     /// Starts a game Zest downloaded, through a process of Zest's own that answers the game while it runs (`ubisoft_play.rs`).
     fn native_launch(&self, g: &GameRef, dir: &Path) -> Result<Launch, String> {
+        let chosen = self.launcher_choice(g);
+        let marker = install::read_marker(dir).ok_or("This game's folder is missing what Zest wrote when it installed it")?;
+        let anticheat = install::kept_manifest(dir).is_some_and(|m| install::anticheat(&m));
+        if chosen == Some(true) { return self.launch_with_connect(g, dir, &marker); }
+        if anticheat && chosen.is_none() { return Ok(Launch { action: Action::AskLauncher { separate_saves: false }, record: false }); }
         let prefix = self.native_prefix(g.appid);
         if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
         crate::wine::resolve_system()?;
@@ -303,7 +321,8 @@ impl UbisoftSource {
         let order = crate::ubisoft_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), session };
         let me = super::own_program()?;
         let spawn = Action::Spawn { program: me.to_string_lossy().to_string(), args: vec!["--ubi-play".into()], dir: None, env: vec![(crate::ubisoft_play::ORDER_VAR.to_string(), Some(order.to_text()))] };
-        Ok(Launch { action: Action::Many(vec![Action::Message(format!("Starting {}...", g.name)), spawn]), record: true })
+        let note = match crate::ubisoft_play::anticheat_runtimes(dir).1 { Some(missing) => format!("Starting {}... {missing} (in Steam, under Tools) is not installed, so the anti-cheat may not start.", g.name), None => format!("Starting {}...", g.name) };
+        Ok(Launch { action: Action::Many(vec![Action::Message(note), spawn]), record: true })
     }
 
     fn prefix(&self) -> Option<PathBuf> { prefix_setting(&self.config_dir, "ubisoft") }
@@ -350,6 +369,24 @@ impl UbisoftSource {
     }
 }
 
+pub const CONNECT_ARG: &str = "--ubi-connect";
+pub const CONNECT_VAR: &str = "ZEST_UBI_CONNECT";
+/// `zest --ubi-connect`: writes where the game is into Ubisoft Connect's registry and has Connect start it. What to do is in `CONNECT_VAR`.
+pub fn play_with_connect(http: Arc<dyn Http>, order: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(order).map_err(|_| "nothing to start".to_string())?;
+    let path = |k: &str| PathBuf::from(v[k].as_str().unwrap_or_default());
+    let (dir, id, product) = (path("dir"), v["id"].as_u64().ok_or("nothing to start")?, v["product"].as_u64().ok_or("nothing to start")?);
+    let source = UbisoftSource::new(http, path("config"), path("db"));
+    let prefix = source.connect_prefix()?;
+    // this ends a Connect that is already open, so the registry can be written before it starts again
+    let mut action = source.send(format!("uplay://launch/{id}/0"))?;
+    install::for_connect(&dir, &install::read_marker(&dir).ok_or("This game's folder is missing what Zest wrote when it installed it")?)?;
+    crate::ubisoft_play::tell_connect(&prefix, &dir, &[id, product])?;
+    if let Action::Spawn { env, .. } = &mut action { env.extend(crate::ubisoft_play::anticheat_runtimes(&dir).0.into_iter().map(|(k, v)| (k, Some(v)))); }
+    crate::sources::ea_install::command(&action)?.spawn().map_err(|e| format!("Could not start Ubisoft Connect: {e}"))?.wait().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Ubisoft's own files, kept beside the games for every game's prefix.
 fn install_files(http: &dyn Http, games: &Path, prefix: &Path, cancel: &Cancel, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), String> { crate::ubisoft_play::place_runtime(http, &games.join(".prefixes/ubisoft-files"), prefix, cancel, progress) }
 
@@ -377,6 +414,11 @@ impl LibrarySource for UbisoftSource {
     fn native_install_choice(&self) -> Option<bool> { Self::NATIVE.then(|| self.native_on()) }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ubisoft", "native_install", on) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
+    fn launcher_choice(&self, g: &GameRef) -> Option<bool> { crate::installdir::plugin_flag(&self.config_dir, "ubisoft", &Self::choice_key(g)) }
+    fn choose_launcher(&self, g: &GameRef, with: bool) -> Result<(), String> {
+        if with { self.connect_prefix()?; }
+        crate::installdir::set_plugin_flag(&self.config_dir, "ubisoft", &Self::choice_key(g), with)
+    }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> { self.native_install(g, progress, cancel) }
     fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { let f = crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)); std::fs::write(&f, if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
     fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_game(g).map(|_| self.native_prefix(g.appid)) }

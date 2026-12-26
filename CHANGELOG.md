@@ -6,7 +6,7 @@ Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` secti
 Ubisoft without Ubisoft Connect, cloud saves, and better EA App support.
 
 ### New
-- Linux: play Ubisoft games without Ubisoft Connect, achievements included. Turn on "Download games with Zest". Denuvo games work too; anti-cheat games still need Connect.
+- Linux: play Ubisoft games without Ubisoft Connect, achievements included. Turn on "Download games with Zest". Denuvo games work too. Anti-cheat games ask whether to use Connect; without it, online features may be disabled.
 - Cloud saves for Epic and EA games played without their launchers (Linux and Mac), and Ubisoft (Linux).
 - Linux: EA games Zest downloads only earn achievements through the EA App. Zest now asks which way to play; change it in the game's menu. Progress may not carry over between the two.
 - Linux: Play and Uninstall now work for EA App games without clicking around in the app.

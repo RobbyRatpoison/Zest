@@ -33,6 +33,12 @@ fn library_roots(home: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The folder of an app (a game or a tool) in any of Steam's libraries.
+pub fn steam_app_dir(name: &str) -> Option<PathBuf> {
+    let home = crate::installdir::home();
+    STEAM_ROOTS.iter().map(|r| under(&home, r)).chain(library_roots(&home)).map(|r| r.join("steamapps/common").join(name)).find(|p| p.is_dir())
+}
+
 /// A name's parts for ordering: runs of digits compare as numbers, the rest as text, so `GE-Proton11-11` is newer than `GE-Proton11-5`.
 fn natural(name: &str) -> Vec<(u8, u64, String)> {
     let (mut out, mut cur, mut digits) = (vec![], String::new(), false);

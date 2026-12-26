@@ -238,12 +238,25 @@ pub fn finish(dir: &Path, m: &Marker, manifest: &[u8]) -> Result<(), String> {
     let j = serde_json::json!({"product": m.product, "uplay": m.uplay, "build": m.build, "exe": m.exe, "args": m.args, "folder": m.folder, "chunks": m.chunks});
     std::fs::write(dir.join(KEPT_MANIFEST), manifest).and_then(|_| std::fs::write(dir.join(MARKER), j.to_string())).map_err(|e| format!("Could not write to {}: {e}", dir.display()))
 }
+/// Ubisoft Connect's own record of an installed game, and its copy of the build's list of files.
+const CONNECT_STATE: &str = "uplay_install.state";
+const CONNECT_MANIFEST: &str = "uplay_install.manifest";
+/// Writes the two files Ubisoft Connect wants to see before it takes a folder for an installed game. What Connect wrote itself is left alone.
+pub fn for_connect(dir: &Path, m: &Marker) -> Result<(), String> {
+    if dir.join(CONNECT_STATE).exists() { return Ok(()); }
+    use crate::ubisoft_account::Out; let e = Out::default;
+    let mut state = e().text(1, &m.build).int(2, 0).text(3, LANGUAGE);
+    for &id in &m.chunks { state = state.msg(6, e().int(1, id).int(2, 1).int(3, 1)); }
+    std::fs::copy(dir.join(KEPT_MANIFEST), dir.join(CONNECT_MANIFEST)).and_then(|_| std::fs::write(dir.join(CONNECT_STATE), state.done())).map_err(|e| format!("Could not write to {}: {e}", dir.display()))
+}
+/// Takes Connect's record away when Zest changes the build, so it is written anew.
+pub fn forget_connect(dir: &Path) { for f in [CONNECT_STATE, CONNECT_MANIFEST] { let _ = std::fs::remove_file(dir.join(f)); } }
 pub fn kept_manifest(dir: &Path) -> Option<Manifest> { read_manifest(&std::fs::read(dir.join(KEPT_MANIFEST)).ok()?).ok() }
 /// The parts of a build to install, by number.
 pub fn wanted_chunks(m: &Manifest, owned: &[u64], language: &str) -> Vec<u64> { m.chunks.iter().filter(|c| takes(c, owned, language)).map(|c| c.id).collect() }
-/// Why a build cannot be played through Zest, seen before anything big is downloaded.
-pub fn unsupported(m: &Manifest) -> Option<&'static str> {
-    m.chunks.iter().flat_map(|c| &c.files).any(|f| { let l = f.path.to_lowercase(); l.contains("easyanticheat") || l.contains("battleye") || l.contains("beservice") }).then_some("This game's anti-cheat needs Ubisoft Connect. Install it with Ubisoft Connect instead.")
+/// Whether a build has anti-cheat. Its online features may only work under Ubisoft Connect, so the person is asked how to play it.
+pub fn anticheat(m: &Manifest) -> bool {
+    m.chunks.iter().flat_map(|c| &c.files).any(|f| { let l = f.path.to_lowercase(); l.contains("easyanticheat") || l.contains("battleye") || l.contains("beservice") })
 }
 
 /// How the launcher's YAML says a game is started.
@@ -364,7 +377,7 @@ mod tests {
         assert_eq!(plan(&y("      - path:\n          relative: conviction_game.exe\n"), &m).exe.as_deref(), Some("src/system/Conviction_game.exe"), "found by its name alone");
         let p = plan(&y("      - path:\n          register: HKEY_CURRENT_USER\\X\\Exe\n        arguments_register: HKEY_CURRENT_USER\\X\\Args\n        evil_updater:\n          arguments: -write_registry\n          path:\n            relative: bin\\Up.exe\n"), &with(&["bin/Up.exe"]));
         assert_eq!(p.asks, Some(("bin/Up.exe".into(), "-write_registry".into(), "HKEY_CURRENT_USER\\X\\Exe".into(), "HKEY_CURRENT_USER\\X\\Args".into())));
-        assert_eq!(plan("junk: [", &m), Plan::default()); assert!(unsupported(&m).is_none() && unsupported(&with(&["EasyAntiCheat\\Settings.json"])).is_some());
+        assert_eq!(plan("junk: [", &m), Plan::default()); assert!(!anticheat(&m) && anticheat(&with(&["EasyAntiCheat\\Settings.json"])));
         let mut m = with(&["s/vcredist_x86.exe", "s/DXSETUP.exe", "s/set_lang.bat", "s/FirewallInstall.exe"]); m.runs = ["$INSTALL_DIR/s/vcredist_x86.exe", "$INSTALL_DIR\\s\\DXSETUP.exe", "$INSTALL_DIR\\s\\set_lang.bat", "$INSTALL_DIR/s/FirewallInstall.exe", "$INSTALL_DIR/gone.bat"].map(|e| Run { exe: e.into(), args: "/q".into(), ..Default::default() }).to_vec();
         assert_eq!(setup_steps(&m).iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["s/vcredist_x86.exe", "s/set_lang.bat"]);
     }

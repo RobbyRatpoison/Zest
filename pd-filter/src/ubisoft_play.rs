@@ -127,6 +127,24 @@ pub fn own_registry(m: &crate::ubisoft_install::Manifest, dir: &Path, language: 
 }
 fn write(p: &Path, b: &[u8]) -> Result<(), String> { p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(p, b)).map_err(|e| format!("Could not prepare the game's Wine prefix: {e}")) }
 
+/// Has Ubisoft Connect (in `prefix`) see the game at `dir` as installed.
+pub fn tell_connect(prefix: &Path, dir: &Path, ids: &[u64]) -> Result<(), String> {
+    let mut t = String::from("Windows Registry Editor Version 5.00\r\n\r\n"); let root = root_of(dir).replace('\\', "\\\\").replace('"', "\\\"");
+    for view in ["SOFTWARE\\", "SOFTWARE\\WOW6432Node\\"] { for id in ids { t.push_str(&format!("[HKEY_LOCAL_MACHINE\\{view}Ubisoft\\Launcher\\Installs\\{id}]\r\n\"InstallDir\"=\"{root}\"\r\n\r\n")); } }
+    let at = prefix.join("zest-connect.reg"); write(&at, &[0xFFu8, 0xFE].into_iter().chain(t.encode_utf16().flat_map(|u| u.to_le_bytes())).collect::<Vec<u8>>())?;
+    run_batch(prefix, &[format!("regedit /S \"{}\"", bat_quote(&win_path(&at)))], Duration::from_secs(180)).map_err(|e| format!("Could not tell Ubisoft Connect where the game is: {e}"))
+}
+
+/// What Proton needs to run a game's anti-cheat: the variables naming Steam's runtimes for it, and the name of one the game needs that is not installed.
+pub fn anticheat_runtimes(dir: &Path) -> (Vec<(String, String)>, Option<&'static str>) {
+    let (mut env, mut missing) = (vec![], None);
+    for (folder, var, name) in [("BattlEye", "PROTON_BATTLEYE_RUNTIME", "Proton BattlEye Runtime"), ("EasyAntiCheat", "PROTON_EAC_RUNTIME", "Proton EasyAntiCheat Runtime")] {
+        if !dir.join(folder).is_dir() { continue; }
+        match crate::wine::steam_app_dir(name) { Some(p) => env.push((var.to_string(), p.to_string_lossy().to_string())), None => missing = Some(name) }
+    }
+    (env, missing)
+}
+
 /// Everything a game's prefix needs before its first start: the registry, the build's own setup steps, and the program to start when only the game itself can say.
 pub fn set_up(prefix: &Path, dir: &Path, product: u64, m: &crate::ubisoft_install::Manifest, plan: &crate::ubisoft_install::Plan) -> Result<Option<(String, String)>, String> {
     use crate::sources::ubisoft::{load_registry, registry_value};
@@ -228,7 +246,8 @@ pub fn run(s: Start) -> Result<(), String> {
     let desk = Arc::new(s.desk);
     { let desk = desk.clone(); std::thread::spawn(move || for c in l.incoming().flatten() { let d = desk.clone(); std::thread::spawn(move || d.serve(c, &k)); }); }
     let mut args = vec![format!("{}{}", win_path(dir), format!("\\{}", desk.exe).replace('/', "\\")), win_path(&dir.join(&desk.folder)).trim_end_matches('\\').to_string()]; if !s.args.is_empty() { args.push(s.args); }
-    let env = [("ZEST_UBI_PORT".to_string(), port.to_string()), ("ZEST_UBI_KEY".into(), key)];
+    let mut env = vec![("ZEST_UBI_PORT".to_string(), port.to_string()), ("ZEST_UBI_KEY".into(), key)];
+    env.extend(anticheat_runtimes(dir).0);
     // out of a Flatpak the environment would be on a command line every user of the PC can read
     let boxed = crate::sandbox::in_flatpak(); let mut a = crate::wine::launch_action_full(&helper, prefix, &args, Some(dir), if boxed { &[] } else { &env })?;
     if boxed { a = crate::sources::ea_play::with_env_file(a, &prefix.join("zest/env"), &env)?; }

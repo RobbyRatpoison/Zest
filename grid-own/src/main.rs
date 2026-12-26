@@ -1249,7 +1249,7 @@ impl HomeState {
             A::OpenUrl(u) => open_url(&u),
             A::Spawn { program, args, dir, env } => {
                 // Zest's own helper lives in the sandbox (and starts the game on the host itself)
-                let own = args.first().is_some_and(|a| a == "--ea-play" || a == pd_filter::sources::ea_app::APP_ARG || a == "--ubi-play" || a == pd_filter::epic_play::ARG);
+                let own = args.first().is_some_and(|a| a == "--ea-play" || a == pd_filter::sources::ea_app::APP_ARG || a == "--ubi-play" || a == pd_filter::sources::ubisoft::CONNECT_ARG || a == pd_filter::epic_play::ARG);
                 let sandboxed = pd_filter::sandbox::in_flatpak() && !own;
                 let (prog_run, args_run) = pd_filter::sandbox::wrap(&program, &args, dir.as_deref(), &env, sandboxed);
                 let mut cmd = std::process::Command::new(&prog_run);
@@ -4121,14 +4121,15 @@ impl Own {
         }
         if let Some((appid, name, separate)) = hs.launcher_ask.clone() {
             let accent = hs.accent; let mut pick: Option<bool> = None;
+            let ubisoft = hs.data.game_ref(appid).is_some_and(|g| g.platform == "ubisoft");
             let out = ui_kit::modal(ui.ctx(), "launcher_ask", "How do you want to play?", 30.0, |ui, r| {
                 ui.label(egui::RichText::new(&name).size(0.95 * r).strong().color(ui_kit::TEXT()));
-                ui.label(ui_kit::muted("This game has achievements. EA only counts them when you play through the EA App. Without it the game starts directly, but new achievements are not recorded.", 0.85 * r));
+                ui.label(ui_kit::muted(if ubisoft { "This game has anti-cheat. Without Ubisoft Connect it starts directly, but online features may be disabled." } else { "This game has achievements. EA only counts them when you play through the EA App. Without it the game starts directly, but new achievements are not recorded." }, 0.85 * r));
                 if separate { ui.label(ui_kit::muted("This game has no cloud saves, so your progress is not shared between the two.", 0.85 * r)); }
                 ui.label(ui_kit::muted("Zest remembers this for the game. You can change it in the game's menu.", 0.85 * r));
                 ui.add_space(0.4 * r);
                 ui.horizontal(|ui| {
-                    if ui_kit::button(ui, "WITH THE EA APP", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(true); }
+                    if ui_kit::button(ui, if ubisoft { "WITH UBISOFT CONNECT" } else { "WITH THE EA APP" }, ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(true); }
                     if ui_kit::button(ui, "WITHOUT IT", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(false); }
                 });
             });
@@ -4227,7 +4228,7 @@ impl Own {
                         comp = Some(c.rect); main_ids.push(c.id);
                         let t = trailer_store.is_some().then(|| ui_kit::menu_row(ui, "\u{25B7}", "Trailers", ui_kit::TEXT(), true, r));
                         if let Some(t) = &t { film = Some(t.rect); main_ids.push(t.id); }
-                        if asked_launcher { let rr = ui_kit::menu_row(ui, "\u{2699}", "With or Without EA App", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("launcher_choice".into()); } }
+                        if asked_launcher { let rr = ui_kit::menu_row(ui, "\u{2699}", if gr.as_ref().is_some_and(|g| g.platform == "ubisoft") { "With or Without Ubisoft Connect" } else { "With or Without EA App" }, ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("launcher_choice".into()); } }
                         if has_dlc { let rr = ui_kit::menu_row(ui, "\u{002B}", "Add DLC", ui_kit::TEXT(), false, r); main_ids.push(rr.id); if rr.clicked() { chosen = Some("dlc".into()); } }
                         // a rule above the two red rows, so a pad press one row too far does not land on them unnoticed
                         { ui.add_space(0.2 * r); let (rule, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover()); ui.painter().rect_filled(rule, 0.0, ui_kit::RULE()); ui.add_space(0.2 * r); }
@@ -6707,6 +6708,14 @@ fn main() {
         let order = std::env::var(pd_filter::sources::ea_app::APP_VAR).unwrap_or_default();
         std::env::remove_var(pd_filter::sources::ea_app::APP_VAR);
         if let Err(e) = pd_filter::sources::ea_app::play_with_app(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), &order) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
+        return;
+    }
+    // `zest --ubi-connect`: the same as `--ea-app`, for a Ubisoft game played through Ubisoft Connect
+    if std::env::args().nth(1).as_deref() == Some(pd_filter::sources::ubisoft::CONNECT_ARG) {
+        pd_filter::net::set_logger(|m| { use std::io::Write; let _ = writeln!(std::io::stderr(), "{m}"); });
+        let order = std::env::var(pd_filter::sources::ubisoft::CONNECT_VAR).unwrap_or_default();
+        std::env::remove_var(pd_filter::sources::ubisoft::CONNECT_VAR);
+        if let Err(e) = pd_filter::sources::ubisoft::play_with_connect(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), &order) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{EA_PLAY_FAILED}{e}"); std::process::exit(1); }
         return;
     }
     // `zest --ubi-play`: the same for a Ubisoft game (pd_filter::ubisoft_play)
