@@ -3998,7 +3998,7 @@ impl Own {
         if self.pad_nav == Some(0) { self.pad_ring_draw(ui.ctx(), hb.shrink2(egui::vec2(4.0, bar_h * 0.12)), screen, false, 4.0); }
         let hcol = if hresp.hovered() || self.menu_open { col(t.accent) } else { col(t.text_secondary) };
         for k in 0..3 { let y = rect.center().y - font * 0.34 + k as f32 * font * 0.34; ui.painter().line_segment([egui::pos2(rect.left() + pad + 10.0, y), egui::pos2(rect.left() + pad + 10.0 + glyph_w, y)], egui::Stroke::new(1.3_f32, hcol)); }
-        if notices::get(ui.ctx()).any() { notices::dot(ui.painter(), egui::pos2(rect.left() + pad + 10.0 + glyph_w + 8.0, rect.center().y - font * 0.34), font); }
+        if notices::get(ui.ctx()).any() { notices::dot(ui.painter(), egui::pos2(rect.left() + pad + 10.0 + glyph_w + 8.0, rect.center().y), font); }
         if self.menu_open { self.hamburger_menu(ui, hb, rect.bottom(), col(t.accent)); }
         // The tabs are laid out by hand at positions fitted to PlayDate's real screenshot (its font renders them at 13.5px with 1px letter spacing,
         // origin 100.08px, 38.32px between tabs at a 1904px window; all of it scales with rem). egui's own button padding was part of the drift.
