@@ -6,7 +6,8 @@ Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` secti
 Pin your favorite Library views to the top bar, and see what needs your attention.
 
 ### New
-- Pinned views: keep a filter, sort, grouping and layout as a tab beside Pick 6. Set up the Library, open View and press Pin this view.
+- Pinned views: keep a filter, sort, grouping and layout as a page beside Pick 6. Set up the Library, open View and press Pin this view.
+- LB and RB on a gamepad go through your pins too.
 - Right-click a pin (X on a gamepad) to rename, move, update or remove it.
 - Library Tools > Groups: make groups, add and remove games, rename, merge and delete them.
 - Renaming a group updates the filters and pins that use it. Before deleting one, Zest shows what changes.

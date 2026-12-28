@@ -23,7 +23,10 @@ pub struct Shelf { pub id: String, pub label: String, pub shuffle: bool, pub wid
     pub clock: ClockFmt, pub games: Vec<(i64, String)> }
 pub enum Row { Single(usize), Split { shelves: Vec<usize>, row_height: f32 } }
 pub struct HomeData { /// Goes up whenever a completion status may have changed, for whoever keeps a copy (List view).
-    pub status_rev: u64, pub shelves: Vec<Shelf>, pub rows: Vec<Row>, pub completion: BTreeMap<String, i64>, pub achievements: BTreeMap<String, i64>, conn: rusqlite::Connection, state: Value, info: HashMap<i64, GameInfo>, pub account_id: Option<String>, db: PathBuf, root: PathBuf, pub outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub pick_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub home_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, /** goes up each time the outline tables are made again (a cache of drawn cards compares it) */ pub outlines_gen: u64, pub badges: Arc<HashMap<i64, BadgeData>>, /** every game's store, whatever the badges show (the list view's stand-in icons) */ pub platforms: Arc<HashMap<i64, String>>, pub badge_cfg: Option<Arc<BadgeCfg>>, pub badge_cfg_home: Option<Arc<BadgeCfg>>, pub badge_cfg_pick: Option<Arc<BadgeCfg>>, pag_cache: std::sync::Mutex<Option<Option<Arc<pd_filter::pagywosg_filter::Spec>>>>, pag_live: std::sync::Mutex<Option<Arc<pd_filter::pagywosg_filter::Spec>>> }
+    pub status_rev: u64, pub shelves: Vec<Shelf>, pub rows: Vec<Row>, pub completion: BTreeMap<String, i64>, pub achievements: BTreeMap<String, i64>, conn: rusqlite::Connection, state: Value, info: HashMap<i64, GameInfo>, pub account_id: Option<String>, db: PathBuf, root: PathBuf, pub outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub pick_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, pub home_outlines: Arc<HashMap<i64, (u8, u8, u8)>>, /** goes up each time the outline tables are made again (a cache of drawn cards compares it) */ pub outlines_gen: u64, pub badges: Arc<HashMap<i64, BadgeData>>, /** every game's store, whatever the badges show (the list view's stand-in icons) */ pub platforms: Arc<HashMap<i64, String>>, pub badge_cfg: Option<Arc<BadgeCfg>>, pub badge_cfg_home: Option<Arc<BadgeCfg>>, pub badge_cfg_pick: Option<Arc<BadgeCfg>>, pag_cache: std::sync::Mutex<Option<Option<Arc<pd_filter::pagywosg_filter::Spec>>>>, pag_live: std::sync::Mutex<Option<Arc<pd_filter::pagywosg_filter::Spec>>>, /** the Library's own view while a pinned view is on screen (`show_pinned`) */ library_view: Option<serde_json::Map<String, Value>> }
+
+/// The keys that make up a Library view: what a pin stores.
+const VIEW_KEYS: [&str; 6] = ["filter_tree", "sort", "order", "group_by", "artwork_orientation", "hidden_platforms"];
 
 fn json_truthy(v: &Value) -> bool {
     match v { Value::Null => false, Value::Bool(b) => *b, Value::Number(n) => n.as_f64().map_or(true, |f| f != 0.0), Value::String(s) => !s.is_empty(), Value::Array(a) => !a.is_empty(), Value::Object(o) => !o.is_empty() }
@@ -546,10 +549,49 @@ impl HomeData {
         pd_filter::pick::status_counts(&self.conn, &self.state, use_filtered, &HashMap::new(), None).ok()
     }
 
+    /// Put a pinned view on screen. Until `show_library`, changes to the view stay in memory: the Library's own view in state.json is not touched.
+    pub fn show_pinned(&mut self, prefs: Vec<(&'static str, Value)>) {
+        *self.pag_cache.lock().unwrap() = None;
+        if self.library_view.is_none() { self.library_view = Some(VIEW_KEYS.iter().map(|k| (k.to_string(), self.state.get(*k).cloned().unwrap_or(Value::Null))).collect()); }
+        for (k, v) in prefs { self.state[k] = v; }
+    }
+
+    /// Back to the Library's own view; what was changed on the pinned one is dropped.
+    pub fn show_library(&mut self) {
+        *self.pag_cache.lock().unwrap() = None;
+        for (k, v) in self.library_view.take().into_iter().flatten() { self.state[k] = v; }
+    }
+
+    /// The state as it is with the Library's own view, whatever is on screen.
+    pub fn library_state(&self) -> Value {
+        let mut s = self.state.clone();
+        for (k, v) in self.library_view.iter().flatten() { s[k] = v.clone(); }
+        s
+    }
+
+    /// A rename or deletion reaches the Library's own view while a pinned one is on screen. Nothing to do otherwise: `save_pref` has it.
+    pub fn save_library_view(&mut self, key: &str, value: Value) {
+        let Some(view) = self.library_view.as_mut().filter(|_| VIEW_KEYS.contains(&key)) else { return };
+        view.insert(key.to_string(), value.clone());
+        self.write_pref(key, value);
+    }
+
+    /// The data was loaded again: keep showing what the old one showed.
+    pub fn keep_view_of(&mut self, old: &HomeData) {
+        if old.library_view.is_none() { return; }
+        let shown = VIEW_KEYS.iter().map(|k| (*k, old.state.get(*k).cloned().unwrap_or(Value::Null))).collect();
+        self.show_pinned(shown);
+    }
+
     /// Save one key into state.json (read fresh, written through a temp file so a crash can't leave half a file).
     pub fn save_pref(&mut self, key: &str, value: Value) {
         *self.pag_cache.lock().unwrap() = None;
         self.state[key] = value.clone();
+        if self.library_view.is_some() && VIEW_KEYS.contains(&key) { return; }
+        self.write_pref(key, value);
+    }
+
+    fn write_pref(&self, key: &str, value: Value) {
         let path = self.root.join("state.json");
         let mut cur: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Object(Default::default()));
         cur[key] = value;
@@ -967,7 +1009,7 @@ pub fn load(root: &Path) -> Result<HomeData, String> {
         HomeRow::Split { shelves: ids, row_height } => Row::Split { shelves: ids.iter().map(|i| index[i]).collect(), row_height: row_height.unwrap_or(30) as f32 },
     }).collect();
     let (completion, achievements) = widget_counts(&conn);
-    let mut d = HomeData { status_rev: 0, shelves, rows, completion, achievements, conn, state, info, account_id, db: db.clone(), root: root.to_path_buf(), outlines: Arc::new(HashMap::new()), pick_outlines: Arc::new(HashMap::new()), home_outlines: Arc::new(HashMap::new()), outlines_gen: 0, badges: Arc::new(HashMap::new()), platforms: Arc::new(HashMap::new()), badge_cfg: None, badge_cfg_home: None, badge_cfg_pick: None, pag_cache: Default::default(), pag_live: Default::default() };
+    let mut d = HomeData { status_rev: 0, shelves, rows, completion, achievements, conn, state, info, account_id, db: db.clone(), root: root.to_path_buf(), outlines: Arc::new(HashMap::new()), pick_outlines: Arc::new(HashMap::new()), home_outlines: Arc::new(HashMap::new()), outlines_gen: 0, badges: Arc::new(HashMap::new()), platforms: Arc::new(HashMap::new()), badge_cfg: None, badge_cfg_home: None, badge_cfg_pick: None, pag_cache: Default::default(), pag_live: Default::default(), library_view: None };
     d.compute_outlines();
     d.compute_badges();
     let linked = d.dup_examine_new();

@@ -232,7 +232,7 @@ impl GroupsDialog {
             Act::AskDelete => {
                 let View::Open { group, .. } = &self.view else { return false };
                 let group = group.clone();
-                match groups::deletion_effects(&conn, data.state_json(), &HashMap::new(), &group) {
+                match groups::deletion_effects(&conn, &data.library_state(), &HashMap::new(), &group) {
                     Ok(effects) => self.go(View::Delete { group, effects }),
                     Err(e) => self.note = Some(format!("Could not check what uses the group: {e}")),
                 }
@@ -254,7 +254,9 @@ impl GroupsDialog {
         let by_hand = groups::sql_users(data.state_json(), &old);
         if let Err(e) = groups::rename(conn, &mut sources, &old, Some(&new)) { self.note = Some(format!("Could not rename: {e}")); return false; }
         let _ = sources.save(path);
+        let library = groups::renamed_state(&data.library_state(), &old, &new);
         for (key, value) in groups::renamed_state(data.state_json(), &old, &new) { data.save_pref(&key, value); }
+        for (key, value) in library { data.save_library_view(&key, value); }
         self.reload(data);
         self.open(data, new);
         if !by_hand.is_empty() { self.note = Some(format!("Hand-written SQL still says \"{old}\". Change it yourself in: {}.", by_hand.join(", "))); }

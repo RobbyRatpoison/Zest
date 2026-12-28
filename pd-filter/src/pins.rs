@@ -1,5 +1,5 @@
 //! Pinned views: a Library view (filter, search words, sort, order, grouping, layout, hidden libraries) saved under a name and shown as a tab in the top bar.
-//! A pin stays as it was saved; only "update to current view" changes it. Kept in `state.json` (`pinned_views`).
+//! Each is a page of its own (changes on it are not kept, and the Library's view is not touched). A pin stays as it was saved; only "update to current view" changes it. Kept in `state.json` (`pinned_views`).
 use serde_json::{json, Value};
 
 pub const KEY: &str = "pinned_views";
@@ -40,12 +40,6 @@ impl Pin {
         vec![("filter_tree", self.filter_now(state)), ("sort", json!(self.sort)), ("order", json!(self.order)),
              ("group_by", if self.group_by.is_empty() { Value::Null } else { json!(self.group_by) }), ("artwork_orientation", json!(self.layout)), ("hidden_platforms", json!(self.hidden))]
     }
-    /// Is this what the Library shows?
-    pub fn matches(&self, state: &Value) -> bool {
-        let now = Pin::capture(state, &self.name);
-        // a random order has no direction
-        now.filter == self.filter_now(state) && now.sort == self.sort && (self.sort == "random" || now.order == self.order) && now.group_by == self.group_by && now.layout == self.layout && now.hidden == self.hidden
-    }
     fn to_value(&self) -> Value { json!({"name": self.name, "filter": self.filter, "copy": self.copy, "sort": self.sort, "order": self.order, "group_by": self.group_by, "layout": self.layout, "hidden": self.hidden}) }
 }
 
@@ -70,21 +64,18 @@ mod tests {
     use super::*;
     fn cond(col: &str, v: &str) -> Value { json!({"type": "group", "logic": "AND", "items": [{"type": "condition", "column": col, "operator": "=", "value": v}]}) }
 
-    #[test] fn a_pin_matches_what_it_was_made_from_and_stops_when_anything_changes() {
+    #[test] fn a_pin_brings_back_what_it_was_made_from() {
         let st = json!({"filter_tree": cond("installed", "1"), "sort": "playtime_forever", "order": "DESC", "hidden_platforms": ["gog", "ea_app"]});
         let p = Pin::capture(&st, " Tonight ");
-        assert_eq!(p.name, "Tonight"); assert!(p.matches(&st));
-        for (k, v) in [("sort", json!("name")), ("order", json!("ASC")), ("group_by", json!("platform")), ("artwork_orientation", json!("list")), ("hidden_platforms", json!([])), ("filter_tree", cond("installed", "0"))] {
-            let mut other = st.clone(); other[k] = v; assert!(!p.matches(&other), "{k}");
-        }
+        assert_eq!(p.name, "Tonight");
         let mut applied = json!({"sort": "name", "filter_tree": cond("name", "x")});
         for (k, v) in p.prefs(&applied) { applied[k] = v; }
-        assert!(p.matches(&applied));
+        assert_eq!(Pin::capture(&applied, "Tonight"), p);
         assert_eq!(read(&json!({KEY: to_value(&[p.clone()])})), [p]);
     }
     #[test] fn a_view_with_nothing_set_is_the_default_view() {
         let p = Pin::capture(&json!({}), "All");
-        assert!(p.matches(&json!({"sort": "name", "order": "ASC", "group_by": null, "artwork_orientation": "vertical", "filter_tree": empty()})));
+        assert_eq!((p.sort.as_str(), p.order.as_str(), p.layout.as_str(), p.filter), ("name", "ASC", "vertical", empty()));
     }
     #[test] fn a_pin_of_a_saved_filter_follows_it_and_outlives_it() {
         let mut st = json!({"saved_filters": {"Short": {"id": "1", "tree": cond("installed", "1")}}, "filter_tree": {"saved_filter": "Short"}});
