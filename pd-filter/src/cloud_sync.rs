@@ -27,6 +27,10 @@ pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() 
 fn sums(f: &Files) -> BTreeMap<String, String> { f.iter().map(|(k, b)| (k.clone(), hex(&sha1(b)))).collect() }
 #[derive(Default, Clone, PartialEq, Debug)] struct Known { set: String, files: BTreeMap<String, String> }
 
+/// What a launch helper writes, on a line of its own after the log line with the reason, when saves could not be brought down or sent up: the app pops it up.
+pub const NOT_FETCHED: &str = "zest-saves-not-fetched";
+pub const NOT_SENT: &str = "zest-saves-not-sent";
+
 pub struct Rules<'a> { /// The store's name, for the log.
     pub who: &'static str, pub place: &'a dyn Place, /// What was the same on both sides last time.
     pub state: PathBuf, pub copies: PathBuf, pub user: &'a str, /// Kept beside the state.

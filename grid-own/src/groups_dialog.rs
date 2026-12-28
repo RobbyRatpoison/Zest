@@ -128,9 +128,16 @@ impl GroupsDialog {
                     }
                     egui::ScrollArea::vertical().max_height(22.0 * r).show(ui, |ui| {
                         finder(ui, query, &mut act);
-                        line(ui, format!("In the group ({}). Choose games to remove them.", members.len()));
+                        line(ui, format!("In the group ({}). Tick games to remove them.", members.len()));
+                        let all = members.iter().all(|g| selected.contains(&g.appid));
+                        if ui_kit::button(ui, if all { "SELECT NONE" } else { "SELECT ALL" }, Kind::Plain, accent, r).clicked() {
+                            if all { selected.clear(); } else { selected.extend(members.iter().map(|g| g.appid)); }
+                        }
                         for g in members.iter() {
-                            if row(ui, title_of(g), r, selected.contains(&g.appid)) && !selected.remove(&g.appid) { selected.insert(g.appid); }
+                            let mut on = selected.contains(&g.appid);
+                            if ui.checkbox(&mut on, egui::RichText::new(title_of(g)).size(0.88 * r)).changed() {
+                                if on { selected.insert(g.appid); } else { selected.remove(&g.appid); }
+                            }
                         }
                     });
                     ui.horizontal(|ui| {

@@ -6,17 +6,24 @@ Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` secti
 Pin your favorite Library views to the top bar, and see what needs your attention.
 
 ### New
-- Pinned views: keep a filter, sort, grouping and layout as a page beside Pick 6. Set up the Library, open View and press Pin this view.
+- Pinned views: keep up to three filters, with their sort, grouping and layout, as pages beside Pick 6. Set up the Library, open View and press Pin this view.
 - LB and RB on a gamepad go through your pins too.
 - Right-click a pin (X on a gamepad) to rename, move, update or remove it.
 - Library Tools > Groups: make groups, add and remove games, rename, merge and delete them.
 - Renaming a group updates the filters and pins that use it. Before deleting one, Zest shows what changes.
 
 ### Notifications
-- A dot beside the menu button shows when something needs you, and dots inside the menu lead to it: a newer Zest, an expired sign-in, a failed store sync or BLAEO results.
+- Messages moved from the top bar into the menu, where the newest one shows for a few seconds.
+- Installs, games that fail to start and cloud saves that fail also show in the bottom right corner.
+- While something is running the menu button spins; its progress and Cancel are in the menu.
+- A dot beside the menu button shows when something needs you, and dots inside the menu lead to it.
 - An expired sign-in is fixed by signing in again or disconnecting.
 - In an emergency, a message from the developer can show when Zest starts.
-- Check for Updates lists what is new in every version you skipped, not only the newest.
+- Check for Updates shows the headline of every version you skipped, not only the newest.
+
+### Fixed
+- Some newer Epic games failed to download with "HTTP 403".
+- The outline of a hovered game card was cut off in the top row.
 
 ## v2026.12.8
 Ubisoft without Ubisoft Connect, cloud saves, and better EA App support.

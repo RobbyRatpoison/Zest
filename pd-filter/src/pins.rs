@@ -3,6 +3,8 @@
 use serde_json::{json, Value};
 
 pub const KEY: &str = "pinned_views";
+/// How many the top bar holds (Rob, 2026-12-28: three, no overflow menu).
+pub const MAX: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pin {
@@ -43,9 +45,9 @@ impl Pin {
     fn to_value(&self) -> Value { json!({"name": self.name, "filter": self.filter, "copy": self.copy, "sort": self.sort, "order": self.order, "group_by": self.group_by, "layout": self.layout, "hidden": self.hidden}) }
 }
 
-/// The pins in their order. An entry without a name is skipped.
+/// The pins in their order, at most `MAX`. An entry without a name is skipped.
 pub fn read(state: &Value) -> Vec<Pin> {
-    state.get(KEY).and_then(|a| a.as_array()).map(|a| a.iter().filter(|p| p["name"].as_str().is_some_and(|n| !n.is_empty())).map(|p| Pin {
+    state.get(KEY).and_then(|a| a.as_array()).map(|a| a.iter().filter(|p| p["name"].as_str().is_some_and(|n| !n.is_empty())).take(MAX).map(|p| Pin {
         name: text(p, "name", ""), filter: p.get("filter").filter(|f| f.is_object()).cloned().unwrap_or_else(empty), copy: p.get("copy").filter(|f| f.is_object()).cloned().unwrap_or_else(empty),
         sort: text(p, "sort", "name"), order: text(p, "order", "ASC"), group_by: text(p, "group_by", ""), layout: text(p, "layout", "vertical"), hidden: hidden_of(p, "hidden") }).collect()).unwrap_or_default()
 }

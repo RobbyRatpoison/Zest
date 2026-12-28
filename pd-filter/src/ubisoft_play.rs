@@ -214,14 +214,14 @@ pub fn play(o: Order) -> Result<Option<crate::ubisoft_cloud::Differ>, String> {
     // saves: what goes wrong here never keeps a game from starting
     let (http, prefix) = (crate::net::UreqHttp::new(), PathBuf::from(&o.prefix)); let saves = crate::ubisoft_cloud::Saves::of(&prefix, &o.session.user_id, k.product); let mut cloud = crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product);
     let choice = std::fs::read_to_string(choice_file(&prefix)).ok().map(|t| t == "here"); let _ = std::fs::remove_file(choice_file(&prefix));
-    match saves.before(&mut cloud, choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => log(&format!("Ubisoft saves: {e}")) }
+    match saves.before(&mut cloud, choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => { log(&format!("Ubisoft saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) } }
     let activation = crate::ubisoft_denuvo::Activation::of(&o.session, k.product, Path::new(&o.prefix)); let desk = Desk { activation: Some(activation.clone()), ..desk };
     let registry = own_registry(&m, &dir, crate::ubisoft_install::LANGUAGE);
     run(Start { desk, prefix: PathBuf::from(&o.prefix), dir, args: k.args, registry })?;
     if let Some(a) = &earned { a.sync(); }   // waits for one being sent, and sends what is left
     // a connection opened before the game started has long been closed
     let mut later = crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product); later.has_cloud_saves = crate::ubisoft_cloud::has_cloud_saves(&g.config);
-    if let Err(e) = saves.after(&mut later) { log(&format!("Ubisoft saves: not sent: {e}")); }
+    if let Err(e) = saves.after(&mut later) { log(&format!("Ubisoft saves: not sent: {e}")); log(crate::cloud_sync::NOT_SENT); }
     if let Some(why) = activation.failed() { return Err(why.text().into()); }
     Ok(None)
 }

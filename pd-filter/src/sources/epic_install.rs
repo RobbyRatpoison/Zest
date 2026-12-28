@@ -32,7 +32,9 @@ pub fn parse_guid_hex(s: &str) -> Option<Guid> {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct ChunkInfo { pub guid: Guid, pub hash: u64, pub sha1: [u8; 20], pub group: u8, pub window_size: u32, pub file_size: i64 }
+pub struct ChunkInfo { pub guid: Guid, pub hash: u64, pub sha1: [u8; 20], pub group: u8, pub window_size: u32, pub file_size: i64,
+    /// Manifests from version 22: the key a chunk is encrypted with; all zero when it is not.
+    pub secret: Guid }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChunkPart { pub guid: Guid, pub offset: u32, pub size: u32 }
@@ -69,11 +71,17 @@ impl Manifest {
     }
     /// The CDN folder chunks are in, by the manifest's feature level.
     pub fn chunk_dir(&self) -> &'static str {
-        match self.feature_level { l if l >= 15 => "ChunksV4", l if l >= 6 => "ChunksV3", l if l >= 3 => "ChunksV2", _ => "Chunks" }
+        match self.feature_level { l if l >= 22 => "ChunksV5", l if l >= 15 => "ChunksV4", l if l >= 6 => "ChunksV3", l if l >= 3 => "ChunksV2", _ => "Chunks" }
     }
     /// A chunk's address under `base` (the folder the manifest came from, no trailing slash).
     pub fn chunk_url(&self, base: &str, c: &ChunkInfo) -> String {
-        format!("{}/{}/{:02}/{:016X}_{}.chunk", base.trim_end_matches('/'), self.chunk_dir(), c.group, c.hash, guid_hex(&c.guid))
+        let (base, dir) = (base.trim_end_matches('/'), self.chunk_dir());
+        // version 22 writes the hash and GUID as URL-safe base64 of their bytes, under a folder for chunks that are not encrypted (those are refused when reading)
+        if self.feature_level >= 22 {
+            let guid: Vec<u8> = c.guid.iter().flat_map(|x| x.to_le_bytes()).collect();
+            return format!("{base}/{dir}/plain/{:02}/{}_{}.chunk", c.group, base64url(&c.hash.to_le_bytes()), base64url(&guid));
+        }
+        format!("{base}/{dir}/{:02}/{:016X}_{}.chunk", c.group, c.hash, guid_hex(&c.guid))
     }
 }
 
@@ -127,6 +135,16 @@ impl<'a> Rd<'a> {
 }
 
 fn sha1(b: &[u8]) -> [u8; 20] { digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().try_into().unwrap() }
+/// URL-safe base64 without padding.
+fn base64url(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for part in b.chunks(3) {
+        let n = part.iter().enumerate().fold(0u32, |n, (i, x)| n | (*x as u32) << (16 - 8 * i));
+        for i in 0..=part.len() { out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char); }
+    }
+    out
+}
 pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
 fn inflate(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
@@ -184,6 +202,10 @@ pub fn parse_binary_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     for c in list.iter_mut() { c.group = r.u8()?; }
     for c in list.iter_mut() { c.window_size = r.u32()?; }
     for c in list.iter_mut() { c.file_size = r.i64()?; }
+    if m.feature_level >= 22 {
+        for c in list.iter_mut() { c.secret = r.guid()?; }
+        if list.iter().any(|c| c.secret != [0; 4]) { return Err("This game's download is encrypted, which Zest cannot read yet".into()); }
+    }
     m.chunks = list.into_iter().map(|c| (c.guid, c)).collect();
     r.p = end;
 
@@ -577,7 +599,7 @@ pub mod tests {
         let guids: Vec<Guid> = (0..windows.len()).map(|i| [0x1000 + i as u32, 0xABCD, 0x42, i as u32 * 7]).collect();
         let mut chunk_files = HashMap::new();
         let infos: Vec<ChunkInfo> = windows.iter().enumerate().map(|(i, w)| {
-            let mut c = ChunkInfo { guid: guids[i], hash: 0x1234_5678_9ABC_0000 + i as u64, sha1: sha1(w), group: (i % 100) as u8, window_size: window as u32, file_size: 0 };
+            let mut c = ChunkInfo { guid: guids[i], hash: 0x1234_5678_9ABC_0000 + i as u64, sha1: sha1(w), group: (i % 100) as u8, window_size: window as u32, file_size: 0, secret: [0; 4] };
             let stored = if compress { zlib(w) } else { w.to_vec() };
             let mut ch = W::default();
             ch.u32(CHUNK_MAGIC).u32(3).u32(66).u32(stored.len() as u32).guid(&c.guid).u64(c.hash).u8(if compress { 1 } else { 0 });
@@ -644,6 +666,11 @@ pub mod tests {
         assert!(chunks.contains_key(m.chunk_url("", c).trim_start_matches('/')));
     }
 
+    #[test] fn version_22_chunks_are_under_their_new_names() {
+        let m = Manifest { feature_level: 24, ..Default::default() };
+        let c = ChunkInfo { guid: [1, 2, 3, 4], hash: 0x0123_4567_89AB_CDEF, group: 5, ..Default::default() };
+        assert_eq!(m.chunk_url("https://cdn/x/", &c), "https://cdn/x/ChunksV5/plain/05/782riWdFIwE_AQAAAAIAAAADAAAABAAAAA.chunk");
+    }
     #[test] fn damaged_manifests_are_refused_with_a_reason_and_never_panic() {
         let f = files();
         let refs: Vec<(&str, &[u8], u8)> = f.iter().map(|(n, b, fl)| (*n, b.as_slice(), *fl)).collect();

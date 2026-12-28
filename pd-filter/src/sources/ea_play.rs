@@ -325,7 +325,7 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
     if let Some(s) = &saves {
         let file = crate::ubisoft_play::choice_file(&prefix); let choice = std::fs::read_to_string(&file).ok().map(|t| t == "here"); let _ = std::fs::remove_file(&file);
         // what goes wrong with saves never keeps a game from starting
-        match s.rules().before(&mut s.online(&*http, &o.token), choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => log(&format!("EA saves: {e}")) }
+        match s.rules().before(&mut s.online(&*http, &o.token), choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => { log(&format!("EA saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) } }
     }
     place_stub(&prefix)?;
     super::ea_install::physx(&*http, &prefix, &exe)?;
@@ -373,7 +373,7 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
     if let Some(s) = &saves {
         // a game can go on after the program that started it
         while crate::wine::prefix_in_use(&prefix) { std::thread::sleep(Duration::from_secs(2)); }
-        if let Err(e) = super::ea_app::play_token(http.clone(), &o).and_then(|t| s.rules().after(&mut s.online(&*http, &t))) { log(&format!("EA saves: not sent: {e}")); }
+        if let Err(e) = super::ea_app::play_token(http.clone(), &o).and_then(|t| s.rules().after(&mut s.online(&*http, &t))) { log(&format!("EA saves: not sent: {e}")); log(crate::cloud_sync::NOT_SENT); }
     }
     if act.is_some() && !licence_dir(&prefix).join(format!("{}.dlf", m.content)).is_file() { return Err(format!("{} did not accept its license. Start it again to get a new one.", m.title)); }
     Ok(None)

@@ -342,6 +342,8 @@ struct HomeState {
     home_scroll: f32, home_scroll_target: f32, scroll_at: Instant,
     /// Messages from what the user did or started. They stay until clicked away: a result that vanishes after a moment is a result nobody can check.
     notices: Vec<(String, Instant)>,
+    /// The latest message that also pops up in the corner: a finished or failed install, or a failed launch (Rob). The rest wait in the menu.
+    alert: Option<(String, Instant)>,
     sync_status: std::collections::HashMap<String, pd_filter::status::SyncStatus>,
     menu: Option<(i64, egui::Pos2)>,
     menu_rect: Option<egui::Rect>,
@@ -888,7 +890,7 @@ impl HomeState {
         self.poll_dlc();
         self.poll_update_check();
         let late: Vec<String> = self.late_notices.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
-        for m in late { self.toast(m); }
+        for m in late { match m.strip_prefix(POP_UP) { Some(m) => self.fail(m), None => self.toast(m) } }
         // new dates change what Home's date-sorted shelves show, not just the Library's order: the shelves are asked again too
         if let Some(m) = self.steam_dates.as_ref().and_then(|sd| sd.tick()) { self.toast(m); self.dirty = true; self.data.library_changed(); }
         if !self.dates_pending.is_empty() { self.start_pending_dates(); }
@@ -1190,7 +1192,7 @@ impl HomeState {
         // a Nexus sync says what Nexus listed and what changed (it used to end on a bare "Synced 1 game")
         if label == "Reading your owned Xbox games" { let n = pd_filter::net::take_note(); self.toast(if n.is_empty() { if c.failed > 0 { "Nexus sync failed (see the log)".to_string() } else { "Nexus sync: done".to_string() } } else { n }); return; }
         if label.starts_with("Installing ") {
-            self.dirty = true; let n = pd_filter::net::take_note(); self.toast(if n.is_empty() { format!("{label}: done") } else { n });
+            self.dirty = true; let n = pd_filter::net::take_note(); self.alert(if n.is_empty() { format!("{label}: done") } else { n });
             self.install_target = None;
             return;
         }
@@ -1213,10 +1215,10 @@ impl HomeState {
         // another job running: the install waits its turn instead of being dropped (it starts when the running job ends, ahead of the jobs already waiting)
         if self.sync.is_some() {
             // the same install running or waiting: one is enough
-            if self.sync.as_ref().map_or(false, |j| j.label == label) { self.toast(format!("{name} is already installing")); return; }
-            if self.job_queue.has(sync::Kind::PluginInstall, Some(platform), &[appid]) { self.toast(format!("{name} is already waiting to install")); return; }
+            if self.sync.as_ref().map_or(false, |j| j.label == label) { self.alert(format!("{name} is already installing")); return; }
+            if self.job_queue.has(sync::Kind::PluginInstall, Some(platform), &[appid]) { self.alert(format!("{name} is already waiting to install")); return; }
             self.job_queue.push_front_install(ctx, platform.to_string(), appid, label);
-            self.toast(format!("{name} will install when the current job ends"));
+            self.alert(format!("{name} will install when the current job ends"));
             return;
         }
         self.install_target = Some(appid);
@@ -1276,7 +1278,13 @@ impl HomeState {
     }
 
     /// A notice about something that did not start.
-    fn fail(&mut self, msg: impl Into<String>) { sfx::want(sfx::Sound::Error); self.toast(msg); }
+    fn fail(&mut self, msg: impl Into<String>) { sfx::want(sfx::Sound::Error); self.alert(msg); }
+
+    fn alert(&mut self, msg: impl Into<String>) {
+        let m: String = msg.into();
+        self.alert = Some((m.clone(), Instant::now()));
+        self.toast(m);
+    }
 
     fn toast(&mut self, msg: impl Into<String>) {
         let m: String = msg.into();
@@ -1310,14 +1318,16 @@ impl HomeState {
                             if let Some(e) = child.stderr.take() { use std::io::BufRead; for l in std::io::BufReader::new(e).split(b'\n').map_while(Result::ok) {
                                 let l = String::from_utf8_lossy(&l).to_string();
                                 if let (Some(id), Some((h, c))) = (appid, l.strip_prefix(SAVES_DIFFER).and_then(|t| t.split_once(' ')).and_then(|(h, c)| Some((h.parse().ok()?, c.trim().parse().ok()?)))) { if let Ok(mut s) = saves.lock() { *s = Some((id, h, c)); } if let Some(c) = &wake { c.request_repaint(); } continue; }
-                                match l.strip_prefix(EA_PLAY_FAILED) { Some(why) => { pd_filter::net::log(&format!("the game did not start: {why}")); if let Ok(mut v) = q.lock() { v.push(why.to_string()); } if let Some(c) = &wake { c.request_repaint(); } } None => pd_filter::net::log(&l) }
+                                let saves_failed = if l == pd_filter::cloud_sync::NOT_FETCHED { Some("Could not get your cloud saves (see the log)") } else if l == pd_filter::cloud_sync::NOT_SENT { Some("Your saves were not sent to the cloud (see the log)") } else { None };
+                                if let Some(m) = saves_failed { if let Ok(mut v) = q.lock() { v.push(format!("{POP_UP}{m}")); } if let Some(c) = &wake { c.request_repaint(); } continue; }
+                                match l.strip_prefix(EA_PLAY_FAILED) { Some(why) => { pd_filter::net::log(&format!("the game did not start: {why}")); if let Ok(mut v) = q.lock() { v.push(format!("{POP_UP}{why}")); } if let Some(c) = &wake { c.request_repaint(); } } None => pd_filter::net::log(&l) }
                             } }
                             let _ = child.wait(); }); return; }
                         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1000));
                             match child.try_wait() {
                                 Ok(Some(st)) => { if !st.success() {
                                     let mut err = String::new(); if let Some(mut e) = child.stderr.take() { use std::io::Read; let mut b = vec![0u8; 400]; let n = e.read(&mut b).unwrap_or(0); err = String::from_utf8_lossy(&b[..n]).trim().to_string(); }
-                                    if let Ok(mut v) = q.lock() { v.push(format!("{name} exited at once (code {}){}", st.code().map_or("?".to_string(), |c| c.to_string()), if err.is_empty() { String::new() } else { format!(": {err}") })); } if let Some(c) = &wake { c.request_repaint(); } } }
+                                    if let Ok(mut v) = q.lock() { v.push(format!("{POP_UP}{name} exited at once (code {}){}", st.code().map_or("?".to_string(), |c| c.to_string()), if err.is_empty() { String::new() } else { format!(": {err}") })); } if let Some(c) = &wake { c.request_repaint(); } } }
                                 // still running: its error output must keep being read until it ends. Dropping the pipe here made the program's next log line fail (SIGPIPE), and umu-run, which logs a lot, died a moment after Zest started it
                                 Ok(None) => { if let Some(mut e) = child.stderr.take() { use std::io::Read; let mut b = [0u8; 4096]; while matches!(e.read(&mut b), Ok(n) if n > 0) {} } let _ = child.wait(); }
                                 Err(_) => {}
@@ -1527,7 +1537,7 @@ impl pd_filter::pop_sync::Groups for PopGroups<'_> {
 }
 
 /// An open dialog. Only the Blacklist manager has real content so far; the rest say so.
-enum Modal { Message(Box<pd_filter::messages::Message>), Groups(Box<groups_dialog::GroupsDialog>), PinEdit { index: Option<usize>, name: String }, PinList { first: usize }, SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
+enum Modal { Message(Box<pd_filter::messages::Message>), Groups(Box<groups_dialog::GroupsDialog>), PinEdit { index: Option<usize>, name: String }, SendLog(Box<sendlog_dialog::SendLogDialog>), Tutorial(Box<tutorial_dialog::TutorialDialog>), Update(Box<update_dialog::UpdateDialog>), Hltb(Box<hltb_dialog::HltbDialog>), Data(Box<data_dialog::DataDialog>), Playnite(Box<playnite_dialog::PlayniteDialog>), HomeEdit(Box<home_edit_ui::HomeEditor>), AddGame(Box<add_game_dialog::AddGameDialog>), Junk(Box<junk_dialog::JunkDialog>), Emulators(Box<emulators_dialog::EmulatorsDialog>), Community, LibraryTools, Help, Settings(Box<settings_dialog::SettingsDialog>), Plugins(Box<plugins_dialog::PluginsDialog>), PluginManager(Box<plugin_manager_dialog::PluginManager>), Placeholder(&'static str), WhatsNew { sections: Vec<pd_filter::whats_new::Section>, all: bool }, RolledBack(pd_filter::rollback_marker::RolledBack), KeyringChoice, Blacklist { entries: Vec<home::BlEntry>, query: String }, Duplicates { items: Vec<(pd_filter::dupes::Suggestion, bool)>, tab: u8, order: Vec<String>, hide: bool, status: Option<String> } }
 
 
 /// The hamburger menu below POPULATE ZEST. Entries ending in › open a window of further choices (Game Sources' tabs, the Library Tools, Community Tools and Help lists, Settings).
@@ -1567,7 +1577,6 @@ struct Own {
     want_pin: Option<pins_ui::Want>,
     /// The pinned views for the top bar (name, is it what the Library shows), and how many of them it had room for.
     pin_tabs: Vec<String>,
-    pins_shown: usize,
     /// The pinned view that is the page on screen (its place and name); `page` is Library then.
     pin: Option<(usize, String)>,
     /// The pin to show when the page asked for arrives.
@@ -1648,6 +1657,11 @@ struct Own {
     shape_job: Option<(Arc<std::sync::atomic::AtomicBool>, String)>,   // a view being prepared before the switch to it
     status: Option<(String, bool, String)>,   // the top bar's status line (text, is a running job, tooltip), prepared each frame from the home state
     status_clicked: bool,
+    // a new message shows in the bottom right corner (text, when it was said, when it was last kept alive, is the mouse on it); the menu button spins while a job runs
+    notes: Vec<(String, Instant)>,
+    note_hidden: Option<Instant>,
+    alert: Option<(String, Instant)>,
+    note_shown: Option<(String, Instant, Instant, bool)>,
     /// The update-rollback handshake was answered (the first page was drawn).
     healthy_marked: bool,
     selftest: Option<(u8, Instant)>,   // --selftest-clear: clear the first card's cover and report what the grid shows (a regression check, not a feature)
@@ -1940,7 +1954,9 @@ impl Own {
                     let k = 1.0 + 0.05 * (t * (2.0 - t));   // ease-out
                     let card = rel.translate(rect.min.to_vec2());
                     let big = egui::Rect::from_center_size(card.center(), card.size() * k);
-                    let zp = ui.painter().with_clip_rect(rect.expand2(egui::vec2(12.0, 0.0)));
+                    let mut clip = rect.expand2(egui::vec2(12.0, 0.0));
+                    if card.min.y >= rect.min.y - 0.5 { clip.min.y = clip.min.y.min(big.min.y - OUTLINE_W as f32 * k - 2.0); }   // a whole card at the top grows over the line above, not under it
+                    let zp = ui.painter().with_clip_rect(clip);
                     let cover = if self.outlines.contains_key(&a) { big } else { big.expand(OUTLINE_W as f32 * k) };
                     zp.image(tex.id(), cover, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                     // a card with no cover shows its name, drawn over the grid; the grown card is opaque and covers that one, so it carries the name itself
@@ -2753,6 +2769,18 @@ impl Own {
                 ui.set_max_height(room);   // the area hands its content only about 390 points; the scroll area can use no more than that
                 egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 if ui_kit::menu_item_f(ui, "POPULATE ZEST", accent, true, r, std::mem::take(&mut self.pad_menu)) { chosen = Some("populate"); }
+                let note = |ui: &mut egui::Ui, text: &str| { egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 3)).show(ui, |ui| { ui.add(egui::Label::new(egui::RichText::new(text).size(0.82 * r).color(ui_kit::TEXT())).wrap()); }); };
+                if let Some((text, true, _)) = &self.status {
+                    ui_kit::menu_sep(ui, r);
+                    note(ui, text);
+                    if ui_kit::menu_item(ui, "Cancel", ui_kit::text_danger(), false, r) { self.status_clicked = true; }
+                }
+                // what just happened, for a few seconds: nothing is kept (Rob)
+                if let Some((text, _)) = self.notes.last().filter(|n| n.1.elapsed() < NOTICE_SHOWN) {
+                    ui_kit::menu_sep(ui, r);
+                    note(ui, text);   // the newest only: it takes the place of the one before
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
                 if let Some(n) = self.blaeo_parked.as_ref().and_then(|p| p.notice()) {
                     if ui_kit::menu_item_dot(ui, n, accent, true, r, true) { chosen = Some("blaeo_ready"); }
                 } else if self.blaeo_parked.is_some() { ui.label(ui_kit::muted("  BLAEO sync running...", 0.8 * r)); }
@@ -3215,6 +3243,8 @@ impl Own {
     /// What the top bar shows that needs the library (notification dots, pinned views), and what was pressed there. Both kinds of page call it.
     fn publish_bar(&mut self, h: &mut HomeState) {
         if let Some(w) = self.want_pin.take() { self.pin_act(h, w); }
+        self.notes = h.notices.clone();
+        self.alert = h.alert.clone();
         let st = h.data.state_json();
         self.pin_tabs = pd_filter::pins::read(st).into_iter().map(|p| p.name).collect();
         let n = h.pending_notices(self.blaeo_parked.as_ref().and_then(|p| p.notice()).is_some());
@@ -3234,7 +3264,6 @@ impl Own {
                 self.modal = Some(Modal::PinEdit { index: None, name: saved.unwrap_or_else(|| format!("View {}", pins.len() + 1)) });
             }
             W::Options(i) => if let Some(p) = pins.get(i) { self.modal = Some(Modal::PinEdit { index: Some(i), name: p.name.clone() }); },
-            W::Overflow => self.modal = Some(Modal::PinList { first: self.pins_shown }),
             W::Open(i) => {
                 if i >= pins.len() { return; }
                 self.modal = None;
@@ -3521,13 +3550,20 @@ impl Own {
             Modal::PinEdit { index, mut name } => {
                 use pd_filter::pins;
                 let mut list = pins::read(hs.data.state_json());
-                let count = list.len();
-                let out = pins_ui::edit(&ctx, index, count, &mut name);
+                let out = pins_ui::edit(&ctx, index, &list.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), &mut name);
                 let mut changed = false;
                 let keep = match out {
                     pins_ui::EditOut::None => true,
                     pins_ui::EditOut::Close => false,
-                    pins_ui::EditOut::Save(n) if n.trim().is_empty() => true,
+                    pins_ui::EditOut::Save(n) | pins_ui::EditOut::Replace(_, n) if n.trim().is_empty() => true,
+                    pins_ui::EditOut::Replace(at, n) => {
+                        if let Some(p) = list.get_mut(at) {
+                            *p = pins::Pin::capture(hs.data.state_json(), &n); changed = true;
+                            // the pin on screen was replaced: on to the Library
+                            if self.pin.as_ref().is_some_and(|p| p.0 == at) { self.want_page = Some(Page::Library); }
+                        }
+                        false
+                    }
                     pins_ui::EditOut::Save(n) => {
                         match index.and_then(|i| list.get_mut(i)) { Some(p) => p.name = n.trim().to_string(), None => list.push(pins::Pin::capture(hs.data.state_json(), &n)) }
                         if let Some((i, name)) = &mut self.pin { if index == Some(*i) { *name = n.trim().to_string(); } }
@@ -3543,10 +3579,6 @@ impl Own {
                 };
                 if changed { hs.data.save_pref(pins::KEY, pins::to_value(&list)); ctx.request_repaint(); }
                 keep.then_some(Modal::PinEdit { index, name })
-            }
-            Modal::PinList { first } => {
-                let (closed, want) = pins_ui::overflow(&ctx, &pd_filter::pins::read(hs.data.state_json()), first);
-                if want.is_some() { self.want_pin = want; ctx.request_repaint(); None } else { (!closed).then_some(Modal::PinList { first }) }
             }
             Modal::Groups(mut d) => {
                 let out = d.show(&ctx, &mut hs.data);
@@ -4021,7 +4053,7 @@ impl Own {
     /// The top bar: menu, page tabs, EXIT. Takes the bar's height out of the layout. Sizes follow the web CSS (rem = clamp(11px, 0.625vw, 20px),
     /// links clamp(0.5rem, 1.5vw, 1.2rem) bold with 1px letter spacing).
     fn nav(&mut self, ui: &mut egui::Ui) {
-        use egui::{Color32, RichText};
+        use egui::Color32;
         let col = |c: theme::Rgb| Color32::from_rgb(c.0, c.1, c.2);
         let t = self.theme.clone();
         let screen = ui.ctx().content_rect();
@@ -4042,7 +4074,17 @@ impl Own {
         if self.pad_nav == Some(0) { self.pad_ring_draw(ui.ctx(), hb.shrink2(egui::vec2(4.0, bar_h * 0.12)), screen, false, 4.0); }
         let hcol = if hresp.hovered() || self.menu_open { col(t.accent) } else { col(t.text_secondary) };
         for k in 0..3 { let y = rect.center().y - font * 0.34 + k as f32 * font * 0.34; ui.painter().line_segment([egui::pos2(rect.left() + pad + 10.0, y), egui::pos2(rect.left() + pad + 10.0 + glyph_w, y)], egui::Stroke::new(1.3_f32, hcol)); }
-        if notices::get(ui.ctx()).any() { notices::dot(ui.painter(), egui::pos2(rect.left() + pad + 10.0 + glyph_w + 8.0, rect.center().y), font); }
+        {
+            let at = egui::pos2(rect.left() + pad + 10.0 + glyph_w + 12.0, rect.center().y);
+            if notices::get(ui.ctx()).any() { notices::dot(ui.painter(), at, font); }
+            if self.status.as_ref().is_some_and(|s| s.1 || !pd_filter::net::activity().is_empty()) {
+                let turn = (ui.input(|i| i.time) * 5.0) as f32;
+                let ring = (0.27 * font).max(3.0) + 4.0;
+                let arc: Vec<egui::Pos2> = (0..=20).map(|i| at + ring * egui::Vec2::angled(turn + i as f32 / 20.0 * 4.4)).collect();
+                ui.painter().add(egui::Shape::line(arc, egui::Stroke::new(2.0_f32, col(t.accent))));
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+        }
         if self.menu_open { self.hamburger_menu(ui, hb, rect.bottom(), col(t.accent)); }
         // The tabs are laid out by hand at positions fitted to PlayDate's real screenshot (its font renders them at 13.5px with 1px letter spacing,
         // origin 100.08px, 38.32px between tabs at a 1904px window; all of it scales with rem). egui's own button padding was part of the drift.
@@ -4069,49 +4111,51 @@ impl Own {
             if resp.clicked() { if let Some(p) = page { self.want_page = Some(p); } }
             x += galley.size().x + 38.7 * sc;
         }
-        // pinned views, as many as leave the status line its room; the rest are behind MORE
+        // pinned views (at most `pins::MAX`), each as wide as its name; only a window too narrow for them cuts the names short
         let pins = self.pin_tabs.clone();
-        let limit = rect.right() - pad - (9.0 + if self.status.is_some() { 14.0 } else { 0.0 }) * rem;
+        // where the fullscreen button starts (EXIT and it are laid out from the right below)
+        let exit_w = ui.painter().layout_no_wrap("EXIT".into(), theme::bold((screen.width() * 0.011).clamp(0.5 * rem, rem)), Color32::WHITE).size().x + 4.0 + 2.0 * screen.width() * 0.012;
+        let buttons_w = exit_w + (2.25 * rem).max(2.0 * 0.625 * rem + rem) + 8.0 + 14.0 + 2.0 * ui.spacing().item_spacing.x;
+        let limit = rect.right() - pad - buttons_w - 14.0;
         let lay = |text: &str, color: Color32| { let mut job = egui::text::LayoutJob::default();
             job.append(text, 0.0, egui::text::TextFormat { font_id: theme::bold(tab_font), color, extra_letter_spacing: 1.15 * sc, ..Default::default() });
             ui.painter().layout_job(job) };
-        let labels: Vec<String> = pins.iter().map(|n| if n.chars().count() > 22 { format!("{}\u{2026}", n.chars().take(21).collect::<String>()) } else { n.clone() }.to_uppercase()).collect();
-        let widths: Vec<f32> = labels.iter().map(|l| lay(l, Color32::WHITE).size().x).collect();
-        let more_w = lay("MORE", Color32::WHITE).size().x;
+        let mut labels: Vec<String> = pins.iter().map(|n| n.to_uppercase()).collect();
         let gap = 38.7 * sc;
-        let all_end = x + widths.iter().map(|w| w + gap).sum::<f32>() - gap;
-        let mut shown = pins.len();
-        if all_end > limit {
-            let (mut end, mut n) = (x, 0);
-            while n < pins.len() && end + widths[n] + gap + more_w <= limit { end += widths[n] + gap; n += 1; }
-            shown = n;
+        let room = limit - x - gap * labels.len().saturating_sub(1) as f32;
+        let wide: Vec<f32> = labels.iter().map(|l| lay(l, Color32::WHITE).size().x).collect();
+        if wide.iter().sum::<f32>() > room {
+            // the longest names give up room first: find the width they are all cut to
+            let mut sorted = wide.clone();
+            sorted.sort_by(f32::total_cmp);
+            let (mut left, mut cap) = (room, 0.0);
+            for (i, w) in sorted.iter().enumerate() { let share = left / (sorted.len() - i) as f32; if *w > share { cap = share.max(0.0); break; } left -= w; }
+            for (l, w) in labels.iter_mut().zip(&wide) {
+                if *w <= cap { continue; }
+                let mut t = l.clone();
+                while !t.is_empty() && lay(&format!("{t}\u{2026}"), Color32::WHITE).size().x > cap { t.pop(); }
+                *l = format!("{}\u{2026}", t.trim_end());
+            }
         }
-        self.pins_shown = shown;
-        let extra = usize::from(shown < pins.len());
-        for k in 0..shown + extra {
-            let (label, on) = if k < shown { (labels[k].as_str(), lit == Some(k)) } else { ("MORE", lit.is_some_and(|i| i >= shown)) };
+        for (k, label) in labels.iter().enumerate() {
             let size = lay(label, Color32::WHITE).size();
             let tab = egui::Rect::from_min_size(egui::pos2(x, cy - size.y / 2.0), size);
             let resp = ui.interact(tab.expand2(egui::vec2(6.0, 8.0)), ui.id().with(("pin", k)), egui::Sense::click());
             if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             self.pad_nav_rects.push(resp.rect);
             if self.pad_nav == Some(k + 4) { self.pad_ring_draw(ui.ctx(), resp.rect, screen, false, 4.0); }
-            let ink = if on { col(t.text_heading) } else if resp.hovered() { col(t.accent) } else { col(t.text_secondary) };
+            let ink = if lit == Some(k) { col(t.text_heading) } else if resp.hovered() { col(t.accent) } else { col(t.text_secondary) };
             ui.painter().galley(tab.min, lay(label, ink), Color32::PLACEHOLDER);
-            if resp.clicked() { self.want_pin = Some(if k < shown { pins_ui::Want::Open(k) } else { pins_ui::Want::Overflow }); ui.ctx().request_repaint(); }
-            if k < shown && resp.secondary_clicked() { self.want_pin = Some(pins_ui::Want::Options(k)); ui.ctx().request_repaint(); }
+            if resp.clicked() { self.want_pin = Some(pins_ui::Want::Open(k)); ui.ctx().request_repaint(); }
+            if resp.secondary_clicked() { self.want_pin = Some(pins_ui::Want::Options(k)); ui.ctx().request_repaint(); }
             x += size.x + gap;
         }
-        let bar_tabs = shown + extra;
+        let bar_tabs = labels.len();
         // .nav-btn: bg-surface fill, 1px 20% white border, 0.375rem radius, height 3.2vh, semi-bold uppercase text with 0.5px letter spacing
         let btn_h = screen.height() * 0.032;
         let radius = egui::CornerRadius::same((0.375 * rem).round() as u8);
         let btn_font = (screen.width() * 0.011).clamp(0.5 * rem, rem);
         // the status line: the running job (click to cancel) or the latest message (click to clear); it lives here, in the bar, never as a popup
-        let status: Option<(String, bool, String)> = self.status.clone();
-        let tabs_end = x;
-        let mut status_clicked = false;
-        if status.as_ref().map_or(false, |s| s.1) { ui.ctx().request_repaint_after(Duration::from_millis(400)); }
         let (want_fs, want_exit) = (&mut self.want_fullscreen, &mut false);
         let mut exit = false;
         let (mut fs_rect, mut exit_rect) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
@@ -4152,26 +4196,50 @@ impl Own {
             if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if resp.clicked() { *want_fs = true; }
             fs_rect = r;
-            ui.add_space(14.0);
-            if let Some((text, job, tip)) = &status {
-                let room = (ui.available_width() - (tabs_end - rect.left() - pad) - 24.0).max(0.0);
-                if room > 40.0 {
-                    ui.allocate_ui_with_layout(egui::vec2(room, btn_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // over a running job the line says what a click does: CANCEL, in the danger color (last frame's hover: the text is chosen before it is laid out;
-                        // it only grows, to the left, so the pointer stays on it)
-                        let hover_id = egui::Id::new("status_line_hover");
-                        let cancel_look = *job && ui.ctx().data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
-                        let ink = if cancel_look { danger } else if *job { col(t.accent) } else { col(t.text_secondary) };
-                        let shown = if cancel_look { format!("CANCEL: {text}") } else { text.clone() };
-                        let l = ui.add(egui::Label::new(RichText::new(shown).size(btn_font * 1.05).color(ink)).truncate().selectable(false).sense(egui::Sense::click()));
-                        ui.ctx().data_mut(|d| d.insert_temp(hover_id, l.hovered()));
-                        if l.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); if *job != cancel_look { ui.ctx().request_repaint(); } }
-                        if l.clone().on_hover_text(tip).clicked() { status_clicked = true; }
-                    });
-                }
-            }
         });
-        if status_clicked { self.status_clicked = true; }
+        // a new message shows in the bottom right corner, covering no controls. It stays 8 seconds, and as long as the mouse is on it (the 8 then start over)
+        if let Some((text, at)) = &self.alert {
+            if self.note_hidden != Some(*at) && self.note_shown.as_ref().map_or(true, |n| n.1 != *at && !(n.3 && n.2.elapsed() < Duration::from_secs(1))) && at.elapsed() < NOTICE_SHOWN { self.note_shown = Some((text.clone(), *at, *at, false)); }
+        }
+        let note = self.note_shown.clone().filter(|n| n.2.elapsed() < NOTICE_SHOWN);
+        if note.is_some() && !self.menu_open {
+            let mut close_note = false;
+            let mut note_rect = egui::Rect::NOTHING;
+            // the text, only as wide as it needs, with an X right after it
+            let card = |ui: &mut egui::Ui, text: &str, closed: &mut bool| {
+                egui::Frame::new().fill(col(t.bg_surface)).stroke(egui::Stroke::new(1.0_f32, col(t.accent))).corner_radius(radius).inner_margin(egui::Margin::symmetric(14, 10))
+                    .shadow(egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(160) })
+                    .show(ui, |ui| {
+                        let galley = ui.painter().layout(text.to_string(), egui::FontId::proportional(btn_font * 1.05), col(t.text_heading), screen.width() * 0.3);
+                        let x = btn_font * 1.4;
+                        let (area, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + 12.0 + x, galley.size().y.max(x)), egui::Sense::hover());
+                        ui.painter().galley(egui::pos2(area.left(), area.center().y - galley.size().y / 2.0), galley, col(t.text_heading));
+                        let r = egui::Rect::from_min_size(egui::pos2(area.right() - x, area.top()), egui::Vec2::splat(x));
+                        let resp = ui.interact(r, ui.id().with("close_note"), egui::Sense::click());
+                        let ink = if resp.hovered() { col(t.accent) } else { col(t.text_secondary) };
+                        let (c, s) = (r.center(), btn_font * 0.32);
+                        for d in [egui::vec2(s, s), egui::vec2(s, -s)] { ui.painter().line_segment([c - d, c + d], egui::Stroke::new(2.0_f32, ink)); }
+                        if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                        *closed = resp.clicked();
+                    }).response.rect
+            };
+            egui::Area::new(egui::Id::new("note_corner")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-rem, -rem)).show(ui.ctx(), |ui| {
+                if let Some(n) = &note {
+                    note_rect = card(ui, &n.0, &mut close_note);
+                    // how long it has left, as a line along the bottom that runs out (full while the mouse holds it)
+                    let left = if n.3 { 1.0 } else { 1.0 - (n.2.elapsed().as_secs_f32() / NOTICE_SHOWN.as_secs_f32()).min(1.0) };
+                    let inner = note_rect.shrink2(egui::vec2(8.0, 0.0));
+                    let y = note_rect.bottom() - 3.0;
+                    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(inner.left(), y - 1.0), egui::pos2(inner.left() + inner.width() * left, y + 1.0)), 1.0, col(t.accent));
+                }
+            });
+            if let Some((text, at, alive, _)) = note {
+                let over = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| note_rect.contains(p));
+                if close_note { self.note_hidden = Some(at); self.note_shown = None; }
+                else { self.note_shown = Some((text, at, if over { Instant::now() } else { alive }, over)); }
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(33));   // smooth enough for the line
+        }
         let _ = want_exit;
         if exit { self.want_exit = true; }
         // the pad reaches the fullscreen and EXIT buttons too: the last two, after the menu button, the three tabs and the pins
@@ -5018,11 +5086,11 @@ impl Own {
                                 let n = self.pad_nav_rects.len();
                                 match i { 0 => { self.menu_open = true; self.pad_menu = true; } 1..=3 => { self.want_page = Some(PAGES[i - 1]); if self.pin.is_none() { self.pad_cur = None; } }
                                     _ if i + 2 == n => self.want_fullscreen = true, _ if i + 1 == n => self.want_exit = true,
-                                    _ => self.want_pin = Some(if i - 4 < self.pins_shown { pins_ui::Want::Open(i - 4) } else { pins_ui::Want::Overflow }) }
+                                    _ => self.want_pin = Some(pins_ui::Want::Open(i - 4)) }
                                 self.pad_nav = None;
                             }
                             // X on a pin: its options, as right-click
-                            Nav::Menu if i >= 4 && i - 4 < self.pins_shown => { self.want_pin = Some(pins_ui::Want::Options(i - 4)); self.pad_nav = None; }
+                            Nav::Menu if i >= 4 && i - 4 < self.pin_tabs.len() => { self.want_pin = Some(pins_ui::Want::Options(i - 4)); self.pad_nav = None; }
                             _ => {}
                         }
                     }
@@ -5155,7 +5223,7 @@ impl Own {
         padnav::column_step(xywh(cur.rect), &rects, xywh(area), n).map(|i| others[i].id)
     }
 
-    fn page_nav_index(&self) -> usize { match (&self.pin, self.page) { (Some((i, _)), _) => 4 + (*i).min(self.pins_shown), (None, Page::Home) => 1, (None, Page::Library) => 2, (None, Page::Pick) => 3 } }
+    fn page_nav_index(&self) -> usize { match (&self.pin, self.page) { (Some((i, _)), _) => 4 + (*i).min(self.pin_tabs.len()), (None, Page::Home) => 1, (None, Page::Library) => 2, (None, Page::Pick) => 3 } }
 
     /// The cursor ring: the theme accent, drawn above the page but under nothing (it is hidden whenever a dialog is open).
     /// Inside a dialog the pad moves egui's focus; whichever widget has it gets the cursor ring, whatever it is (most dialog controls are painted by hand and draw
@@ -6782,7 +6850,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), notice_store: Default::default(), messages_asked: false, messages_rx: None, messages: Vec::new(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), notice_store: Default::default(), messages_asked: false, messages_rx: None, messages: Vec::new(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), alert: None, sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
@@ -6826,10 +6894,10 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let mut app = Own {
         window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None, trailer: None, behind: Default::default(), sfx: Default::default(),
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, want_pin: None, pin_tabs: Vec::new(), pins_shown: 0, pin: None, go_pin: None, views: Default::default(), home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: true, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status_at: None, list_status: Default::default(), list_edit: None, details: details_page::DetailsPage::new(&root), details_out: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, platforms: Default::default(), badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, want_pin: None, pin_tabs: Vec::new(), pin: None, go_pin: None, views: Default::default(), home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: true, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status_at: None, list_status: Default::default(), list_edit: None, details: details_page::DetailsPage::new(&root), details_out: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, platforms: Default::default(), badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
-        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
+        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, notes: Vec::new(), note_hidden: None, note_shown: None, alert: None, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
     };
     if open_view { app.view_open = true; }
     if args.iter().any(|a| a == "--menu-open") { app.menu_open = true; app.pad_menu = true; app.pad_show = true; }   // test hook: as if opened with the pad
@@ -6923,6 +6991,8 @@ impl ApplicationHandler for Shell {
 }
 
 /// How the `--ea-play` and `--ubi-play` processes say why a game did not start.
+/// Marks a line in `late_notices` that pops up as well as going into the menu.
+const POP_UP: &str = "\u{1}";
 const EA_PLAY_FAILED: &str = "zest-error: ";
 /// How `--ubi-play` says that the person has to choose between two sets of saves first: when each was made (Unix time).
 const SAVES_DIFFER: &str = "zest-saves: ";

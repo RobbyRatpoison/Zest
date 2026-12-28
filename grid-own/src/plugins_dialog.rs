@@ -201,7 +201,7 @@ impl PluginsDialog {
                         }
                         ui.horizontal(|ui| {
                             if caps.auth {
-                                if row.connected == Some(true) {
+                                if row.connected == Some(true) || expired {   // an ended sign-in can be dropped too, which clears its dot
                                     if p.sign_in_hint().is_none() && ui_kit::button(ui, "DISCONNECT", Kind::Plain, accent, r).clicked() && !row.busy {   // a store signed in inside its launcher has nothing to disconnect here
                                         row.busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
                                         let root = root0.clone();
@@ -323,7 +323,7 @@ impl PluginsDialog {
                             ui.label(ui_kit::muted(state, 0.8 * r));
                             if let Some(e) = &row.account_error { ui.label(egui::RichText::new(e).size(0.8 * r).color(crate::ui_kit::text_danger())); }
                             ui.horizontal(|ui| {
-                                if matches!(row.account, Some((true, _))) {
+                                if matches!(row.account, Some((true, _))) || expired {
                                     if ui_kit::button(ui, "DISCONNECT ACCOUNT", Kind::Plain, accent, r).clicked() && !row.account_busy {
                                         row.account_busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
                                         let root = root0.clone();
