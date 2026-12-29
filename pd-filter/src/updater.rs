@@ -7,8 +7,9 @@ use crate::net::{Cancel, Http};
 use serde_json::Value;
 use std::time::Duration;
 
-/// This build's version. CI stamps it from the tag (`ZEST_BUILD_VERSION`); a local build says it is a beta of the first native release.
-pub const VERSION: &str = match option_env!("ZEST_BUILD_VERSION") { Some(v) => v, None => "2026.11.1-dev" };
+/// This build's version. CI stamps it from the tag (`ZEST_BUILD_VERSION`). `build-dev.sh` sets `ZEST_DEV_VERSION`, a beta of the release after the newest tag (a separate
+/// name, so the build stays a dev one: its window id goes by `ZEST_BUILD_VERSION`). Any other local build says it is a beta of the first native release.
+pub const VERSION: &str = match (option_env!("ZEST_BUILD_VERSION"), option_env!("ZEST_DEV_VERSION")) { (Some(v), _) => v, (None, Some(v)) => v, _ => "2026.11.1-dev" };
 /// The repositories the check asks, first answer wins.
 pub const REPOS: &[&str] = &["RobbyRatpoison/Zest", "RobbyRatpoison/zest-library-manager"];   // the old name redirects; kept as a fallback
 pub const TAG_PREFIX: &str = "v";

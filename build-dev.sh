@@ -13,6 +13,9 @@ if [ -d "$CARGO_TARGET_DIR" ]; then
     USED_GB=$(($(du -sk "$CARGO_TARGET_DIR" | cut -f1) / 1048576))
     if [ "$USED_GB" -ge "$LIMIT_GB" ]; then echo "build folder is ${USED_GB} GB (limit ${LIMIT_GB}), clearing it: this build starts from scratch"; cargo clean; fi
 fi
+# the dev build calls itself a beta of the release after the newest tag, so it is not offered the release it was built from
+TAG=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//; s/-.*//')
+if [ -n "$TAG" ]; then export ZEST_DEV_VERSION="${TAG%.*}.$((${TAG##*.} + 1))-dev"; echo "version $ZEST_DEV_VERSION"; fi
 cargo build --profile "$PROFILE" -p grid-own -p zest-login
 DIR="$CARGO_TARGET_DIR/$PROFILE"; [ "$PROFILE" = release ] && DIR="$CARGO_TARGET_DIR/release"
 cp "$DIR/grid-own" "$HOME/.local/share/zest-dev/zest.new" && mv "$HOME/.local/share/zest-dev/zest.new" "$HOME/.local/share/zest-dev/zest"
