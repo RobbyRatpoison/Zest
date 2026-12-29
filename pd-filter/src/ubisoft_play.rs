@@ -345,7 +345,8 @@ mod tests {
         let m = crate::ubisoft_install::Manifest { registry: [("HKEY_LOCAL_MACHINE\\SOFTWARE\\Ubisoft\\G\\Dir", Some("$INSTALL_DIR"), None, ""), ("HKEY_LOCAL_MACHINE\\SOFTWARE\\Ubisoft\\G\\Lang", None, Some(3), "de-DE"), ("HKEY_LOCAL_MACHINE\\SOFTWARE\\Ubisoft\\G\\Lang", None, Some(9), "en-US")]
             .map(|(k, t, n, l)| crate::ubisoft_install::Reg { key: k.into(), text: t.map(String::from), number: n, language: l.into() }).to_vec(), ..Default::default() };
         let b = registry_file(5, "Z:/g/", &own_registry(&m, Path::new("/g"), "en-US")); let t = String::from_utf16(&b[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
-        for want in ["\"InstallDir\"=\"C:\\\\Program Files (x86)\\\\Ubisoft\\\\Ubisoft Game Launcher\\\\\"", "WOW6432Node\\Ubisoft\\Launcher\\Installs\\5]\r\n\"InstallDir\"=\"Z:/g/\"", "\"Dir\"=\"Z:\\\\g\"", "\"Lang\"=dword:00000009"] { assert!(t.contains(want), "{want} in {t}"); }
+        let dir = format!("\"Dir\"=\"{}\"", crate::sources::ea_install::win_path(Path::new("/g")).replace('\\', "\\\\"));
+        for want in ["\"InstallDir\"=\"C:\\\\Program Files (x86)\\\\Ubisoft\\\\Ubisoft Game Launcher\\\\\"", "WOW6432Node\\Ubisoft\\Launcher\\Installs\\5]\r\n\"InstallDir\"=\"Z:/g/\"", dir.as_str(), "\"Lang\"=dword:00000009"] { assert!(t.contains(want), "{want} in {t}"); }
         assert!(!t.contains("dword:00000003"));
     }
     /// Starts a game `real_ubisoft_download` fetched: ZEST_UBI_PRODUCT, ZEST_UBI_DIR, ZEST_UBI_EXE, ZEST_UBI_PREFIX, and ZEST_UBI_RUNTIME (a folder with Ubisoft's own files, copied into the prefix).

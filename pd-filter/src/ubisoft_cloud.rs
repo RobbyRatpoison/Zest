@@ -212,7 +212,8 @@ mod tests {
         fn put(&mut self, s: &str, b: &[u8]) -> Result<(), String> { self.files.insert(s.into(), b.to_vec()); Ok(()) }
     }
     fn save(c: u8) -> Vec<u8> { let mut b = vec![0; 600]; b[..4].copy_from_slice(&548u32.to_le_bytes()); b[599] = c; b }
-    fn place(tag: &str) -> (PathBuf, Saves) { let d = std::env::temp_dir().join(format!("zest_ubi_cloud_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let s = Saves::of(&d.join(".prefixes/-1"), "U", 54); std::fs::create_dir_all(&s.dir).unwrap(); (d, s) }
+    fn place(tag: &str) -> (PathBuf, Saves) { let d = std::env::temp_dir().join(format!("zest_ubi_cloud_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let mut s = Saves::of(&d.join(".prefixes/-1"), "U", 54); s.dir = d.join("saves");   // on Windows the real place is one folder of the real C:, which tests would share
+        std::fs::create_dir_all(&s.dir).unwrap(); (d, s) }
     fn cloud_with(l: &[(&str, u8)]) -> Fake { Fake { creates: false, files: l.iter().map(|(s, c)| (s.to_string(), save(*c))).collect(), refuse: false, entity: Some(json!({"entityId": "e-1", "revision": 1, "name": "n", "obj": {"timestamp": "1482565627", "slots": l.iter().map(|(s, _)| json!({"id": s.parse::<u64>().unwrap(), "size": 600})).collect::<Vec<_>>()}})) } }
     #[test] fn saves_go_both_ways_and_the_replaced_ones_are_kept() {
         let (d, s) = place("ways"); let mut c = cloud_with(&[("1", 7), ("2", 8)]); let write = |n: &str, b: u8| std::fs::write(s.dir.join(format!("{n}.save")), save(b)).unwrap(); let last = |n: &str| local(&s.dir).unwrap()[n][599];

@@ -600,7 +600,7 @@ mod tests {
         let s = read_setup(NEW.as_bytes(), "[X\\Y]other.exe", "").unwrap();
         assert_eq!((s.exe.as_str(), s.args.as_str(), s.version.as_str()), ("bin/Game.exe", "-conf \"..\\a.conf\"", "1.0.3.1"));
         assert_eq!(s.registry, Some(("EA Games\\Some Game".into(), "Install Dir".into())));
-        assert_eq!(touchup_args(&s.touchup.unwrap().1, Path::new("/g/Some Game")), "install -locale en_US -installPath \"Z:\\g\\Some Game\" -autologging");
+        assert_eq!(touchup_args(&s.touchup.unwrap().1, Path::new("/g/Some Game")), format!("install -locale en_US -installPath \"{}\" -autologging", win_path(Path::new("/g/Some Game"))));
         let old = "<game gameVersion=\"1.2\"><metadata/></game>";
         let s = read_setup(old.as_bytes(), "[HKEY_LOCAL_MACHINE\\SOFTWARE\\PopCap\\Peggle\\InstallDir]\\Peggle.exe", " -x ").unwrap();
         assert_eq!((s.exe.as_str(), s.args.as_str(), s.version.as_str(), s.touchup.is_none()), ("Peggle.exe", "-x", "1.2", true));
@@ -610,7 +610,9 @@ mod tests {
         let m = Marker { content: "123".into(), title: "Some \"Game\"".into(), ..Default::default() };
         let b = registry_file(&m, Path::new("/g/Some Game"), Some(&("EA Games\\Some Game".into(), "Install Dir".into())));
         let t = String::from_utf16(&b[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
-        for k in ["[HKEY_LOCAL_MACHINE\\SOFTWARE\\EA Games\\Some Game]", "[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\EA Games\\Some Game]", "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Origin Games\\123]", "\"ClientPath\"=\"C:\\\\Program Files (x86)\\\\Origin\\\\Origin.exe\"", "\"Install Dir\"=\"Z:\\\\g\\\\Some Game\\\\\"", "\"DisplayName\"=\"Some \\\"Game\\\"\""] { assert!(t.contains(k), "{k}"); }
+        // the folder as this system writes it (Wine's `Z:`, nothing on Windows), with a registry file's doubled backslashes
+        let folder = format!("\"Install Dir\"=\"{}\\\\\"", win_path(Path::new("/g/Some Game")).replace('\\', "\\\\"));
+        for k in ["[HKEY_LOCAL_MACHINE\\SOFTWARE\\EA Games\\Some Game]", "[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\EA Games\\Some Game]", "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Origin Games\\123]", "\"ClientPath\"=\"C:\\\\Program Files (x86)\\\\Origin\\\\Origin.exe\"", folder.as_str(), "\"DisplayName\"=\"Some \\\"Game\\\"\""] { assert!(t.contains(k), "{k}"); }
     }
     #[test] fn physx_is_wanted_only_by_a_game_that_loads_it_and_does_not_bring_it() {
         let d = tmpdir("physx"); std::fs::create_dir_all(&d).unwrap(); let exe = d.join("game.exe");
