@@ -12,7 +12,9 @@ Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` secti
 - Windows: EA games can be downloaded and played without the EA App, and Ubisoft games without Ubisoft Connect, on a PC that does not have that launcher. Windows asks for permission when a game is set up.
 - Playing Epic, EA and Ubisoft games without their launchers is now something you choose: Zest tells you the risk to your account and asks you to accept it. If you already use it, it asks before your next download. Games you have installed keep working.
 - Downloading Epic games with Zest is no longer on by itself. It stays on if you have a game Zest downloaded.
-- Windows: signing in to a store works on PCs that were missing Microsoft's WebView2 runtime. Zest installs it the first time you need it.
+- Windows: signing in to a store works on PCs that were missing Microsoft's WebView2 runtime. Zest installs it the first time you need it, which can take a few minutes; it says so while you wait.
+- Battle.net: Zest ticks Blizzard's hidden "Keep me logged in" box when you sign in, so the sign-in may last longer.
+- Game Sources no longer opens wide and then shrinks.
 
 ### Pick 6
 - Why a game was picked now reads "Matches your taste", which stays true when you have pinned tags yourself.

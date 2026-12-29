@@ -114,13 +114,18 @@ fn fetch_webview2(http: &dyn Http, work: &Path) -> Result<PathBuf, String> {
     if !signed { let _ = std::fs::remove_file(&file); return Err("the download is not signed by Microsoft".into()); }
     Ok(file)
 }
+static INSTALLING_WEBVIEW2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The download and install below is running (it takes minutes): what a waiting sign-in button says instead of nothing.
+pub fn webview2_progress() -> Option<&'static str> { INSTALLING_WEBVIEW2.load(std::sync::atomic::Ordering::Relaxed).then_some("Downloading Microsoft's browser component for the sign-in window. This can take a few minutes.") }
 /// Installs the runtime when the PC lacks it. Without administrator rights Microsoft's installer puts it in for this user, so nothing is asked.
 pub fn ensure_webview2(http: &dyn Http) -> Result<(), String> {
     if webview2_installed() { return Ok(()); }
     let work = std::env::temp_dir().join(format!("zest-webview2-{}", std::process::id()));
     log("sign-in window: the WebView2 runtime is missing, installing it from Microsoft");
+    INSTALLING_WEBVIEW2.store(true, std::sync::atomic::Ordering::Relaxed);
     let done = fetch_webview2(http, &work).and_then(|f| quiet(&f.to_string_lossy()).args(["/silent", "/install"]).status().map_err(|e| e.to_string()));
     let _ = std::fs::remove_dir_all(&work);
+    INSTALLING_WEBVIEW2.store(false, std::sync::atomic::Ordering::Relaxed);
     match done {
         _ if webview2_installed() => { log("sign-in window: WebView2 installed"); Ok(()) }
         Ok(s) => Err(format!("its installer ended with {s}")),

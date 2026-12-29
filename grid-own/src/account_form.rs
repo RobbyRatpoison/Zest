@@ -73,6 +73,7 @@ impl AccountForm {
                     let _ = tx.send(r); c.request_repaint();
                 });
             }
+            if let Some(m) = pd_filter::winruntime::webview2_progress() { ui.label(ui_kit::muted(m, 0.8 * r)); }
         } else { ui.label(ui_kit::muted("The sign-in window is not installed; type the SteamID and key below.", 0.8 * r)); }
         if busy { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
         ui.add_space(0.25 * r);

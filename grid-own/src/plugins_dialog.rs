@@ -111,7 +111,8 @@ impl PluginsDialog {
                 let label = if checking { "CHECKING SIGN-INS..." } else { "SYNC ALL" };
                 let b = ui_kit::button(ui, label, Kind::Primary, accent, r).on_hover_text("Sync Steam and every signed-in store, one after another");
                 if b.clicked() && !checking { if all.is_empty() { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("psn_busy_note"), "No store is signed in yet.".to_string())); } else { out = PluginsOut::SyncAll(all); } }
-                ui.label(ui_kit::muted("Library sources: the stores built into Zest, and any plugins that add more (Library Tools > Plugins).", 0.85 * r));
+                // wrapped: on one line it pushed the dialog wider while the button read CHECKING, and the dialog shrank when the checks ended
+                ui.add(egui::Label::new(ui_kit::muted("Library sources: the stores built into Zest, and any plugins that add more (Library Tools > Plugins).", 0.85 * r)).wrap());
             });
             ui.add_space(0.3 * r);
             if let Some((label, total, done, wait)) = &working {
@@ -282,7 +283,7 @@ impl PluginsDialog {
                                 && ui_kit::button(ui, "GET NEXUS", Kind::Plain, accent, r).on_hover_text("Optional: Nexus Launcher (Xodus Nexus) lets Zest list the games your account owns or has through Game Pass, not only the ones you played. Install it, open it once, sign in and let it finish setting up, then sync again.").clicked() {
                                 out = PluginsOut::OpenUrl("https://github.com/domsvoboda/nexus-launcher".to_string());
                             }
-                            if row.busy { ui.label(ui_kit::muted("working...", 0.75 * r)); }
+                            if row.busy { ui.label(ui_kit::muted(pd_filter::winruntime::webview2_progress().unwrap_or("working..."), 0.75 * r)); }
                         });
                         // a store that reads its games from a launcher's own files: which folder (Wine prefix) that is, to change or forget
                         // Mac: the launcher runs through Wine, and on the one Mac tried (an Intel MacBook, macOS 12) none worked: Ubisoft Connect never drew its window, EA's
@@ -344,7 +345,7 @@ impl PluginsDialog {
                                         }
                                     }
                                 }
-                                if row.account_busy { ui.label(ui_kit::muted("working...", 0.75 * r)); }
+                                if row.account_busy { ui.label(ui_kit::muted(pd_filter::winruntime::webview2_progress().unwrap_or("working..."), 0.75 * r)); }
                             });
                         }
                         if p.id() == "xbox" && cfg!(target_os = "linux") && pd_filter::xbox_owned::backend_binary(&pd_filter::installdir::home()).is_some() {

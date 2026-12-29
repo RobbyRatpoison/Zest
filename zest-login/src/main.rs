@@ -216,11 +216,19 @@ fn main() {
         (function () {{ if (location.origin !== {}) return; var last = '';
             setInterval(function () {{ try {{ var a = []; for (var i = 0; i < localStorage.length; i++) a.push(localStorage.getItem(localStorage.key(i)) || ''); var t = JSON.stringify(a);
                 if (t !== last) {{ last = t; window.ipc.postMessage(JSON.stringify({{ storage: t }})); }} }} catch (e) {{}} }}, 700); }})();"#, serde_json::json!(origin)) } else { String::new() };
+    // `done.tick` names a "keep me signed in" box on the store's page, ticked so the sign-in lasts (Battle.net keeps its box hidden and unticked)
+    let tick = match serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|v| v["done"]["tick"].as_str().map(String::from)) { Some(name) => format!(r#"
+        (function () {{ var want = {}, said = false; setInterval(function () {{ try {{
+            var b = document.querySelector('input[type=checkbox][name="' + want + '"], input[type=checkbox]#' + want);
+            if (!b) return;
+            if (!b.checked) {{ b.checked = true; b.dispatchEvent(new Event('change', {{ bubbles: true }})); }}
+            if (!said) {{ said = true; window.ipc.postMessage(JSON.stringify({{ dbg: 'ticked ' + want }})); }}
+        }} catch (e) {{}} }}, 300); }})();"#, serde_json::json!(name)), None => String::new() };
     let (p1, p2, done_nav) = (proxy.clone(), proxy.clone(), spec.done.clone());
     let mut builder = WebViewBuilder::new()
         .with_url(&spec.url)
         .with_incognito(true)
-        .with_initialization_script(&format!("{}{report}{cancel}{storage}", match &spec.done { Done::Body { click: Some(t), url_contains, .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(url_contains)), Done::Cookies { click: Some(t), click_on: Some(u), .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(u)), _ => String::new() }))
+        .with_initialization_script(&format!("{}{report}{cancel}{storage}{tick}", match &spec.done { Done::Body { click: Some(t), url_contains, .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(url_contains)), Done::Cookies { click: Some(t), click_on: Some(u), .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(u)), _ => String::new() }))
         .with_navigation_handler(move |url| { if let Done::Url { .. } = &done_nav { if page_done(&done_nav, &url, "").is_some() { let _ = p1.send_event(Ev::Url(url.clone())); } } true })
         .with_ipc_handler(move |req| {
             let body = req.body();

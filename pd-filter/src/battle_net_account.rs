@@ -18,7 +18,7 @@ const HOPS: usize = 8;
 /// What the sign-in window waits for: the address back at the bare account root (the login form lives on `us.account.battle.net`, the start page `/api/logout` is on the root
 /// too, hence the exclusion) and the session cookie (`BA-...`), not the anonymous ones every visitor has.
 pub fn login_done() -> serde_json::Value {
-    serde_json::json!({ "kind": "cookies", "url": format!("{BASE}/"), "names": ["*"], "url_contains": "://account.battle.net/", "url_not_contains": "/api/|/callback", "probe_contains": "\"authenticated\":true" })
+    serde_json::json!({ "kind": "cookies", "url": format!("{BASE}/"), "names": ["*"], "url_contains": "://account.battle.net/", "url_not_contains": "/api/|/callback", "probe_contains": "\"authenticated\":true", "tick": "persistLogin" })
 }
 /// The address the sign-in window opens: it clears any stale session so the next page is Blizzard's real login.
 pub fn login_url() -> String { format!("{BASE}/api/logout") }
