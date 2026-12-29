@@ -231,7 +231,9 @@ impl HomeEditor {
             // under 2 px past the bottom is not a scroll on the page (`max_scroll`), so it is not one here either
             let over = (content_vh - 100.0) * vh_px >= 2.0;
             let avail_w = ui.available_width() - 14.0;
-            let max_h = (ctx.content_rect().height() * 0.42).max(20.0 * r);
+            // the map gives way when a large UI scale leaves the text and buttons around it little room
+            let h = ctx.content_rect().height();
+            let max_h = (h * 0.42).min(h - 26.0 * r).max(h * 0.2);
             let s = (avail_w / sw_px as f32).min(max_h / sh_px as f32);
             let (map_w, frame_h) = (sw_px as f32 * s, sh_px as f32 * s);
             let canvas_h = if over { frame_h.max(content_vh * vh_px * s) } else { frame_h };

@@ -53,8 +53,16 @@ pub fn accent() -> Color32 { pal().accent }
 pub fn surface() -> Color32 { pal().surface }
 
 static UI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
-/// The UI scale in percent (Settings > Appearance), 75 to 150.
-pub fn set_scale(pct: u32) { UI_SCALE.store(pct.clamp(75, 150), std::sync::atomic::Ordering::Relaxed); }
+/// The UI scale in percent (Settings > Appearance), 75 to 200.
+pub fn set_scale(pct: u32) { UI_SCALE.store(pct.clamp(75, 200), std::sync::atomic::Ordering::Relaxed); }
+/// Text given no size of its own (text boxes, mostly) follows the UI scale too. Called each frame; it only writes when the scale changed.
+pub fn scale_text(ctx: &egui::Context) {
+    let k = UI_SCALE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0;
+    let base = egui::Style::default().text_styles;
+    let body = egui::TextStyle::Body;
+    if (ctx.global_style().text_styles[&body].size - base[&body].size * k).abs() < 0.01 { return; }
+    ctx.all_styles_mut(|s| for (name, font) in &base { s.text_styles.insert(name.clone(), egui::FontId::new(font.size * k, font.family.clone())); });
+}
 pub fn rem(ctx: &egui::Context) -> f32 { (ctx.content_rect().width() * 0.00625).clamp(11.0, 20.0) * UI_SCALE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0 }
 
 /// Set just before a dialog that has no footer (PlayDate's Settings dialogs): the rule and padding of the empty footer strip are left out. Taken by the next dialog drawn.

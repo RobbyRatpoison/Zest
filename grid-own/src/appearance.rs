@@ -10,7 +10,7 @@ pub enum AppearanceOut { None, /// theme.json changed (colors or opacity)
     Theme, /// the Theme Editor's draft, to show live (nothing is saved)
     Live(Vec<(String, String)>), /// the Background dialog opened: get the picture ready for dragging the opacity
     Prewarm, /// the background picture changed
-    Background, /// the scale in percent (75 to 150), to save in state.json
+    Background, /// the scale in percent (75 to 200), to save in state.json
     Scale(u32), /// the Theme Editor's PREVIEW: play this startup intro now
     PreviewIntro(crate::intro::Choice), /// the Theme Editor's TURN ON: switch the startup intro on
     IntroOn }
@@ -88,7 +88,7 @@ pub enum Part { Theme, Editor, Background, Scale }
 impl Appearance {
     pub fn new(root: PathBuf, scale: u32) -> Appearance {
         let vars = theme::read_vars(&root);
-        Appearance { vars: vars.clone(), applied: vars, saved_cols: theme::saved_names(&root).iter().map(|n| theme::saved_vars(&root, n).and_then(|v| theme::swatch(&v))).collect(), saved: theme::saved_names(&root), root, name: String::new(), scale: scale.clamp(75, 150) as f64, status: None, done: false, confirm_del: None, adv_open: std::env::var_os("ZEST_ADV_OPEN").is_some(), opacity_pending: false, prewarmed: false, last_live: None, last_change: None, tab: std::env::var("ZEST_PREVIEW_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0), hex_buf: Default::default(), rx: None, intro_on: false, intro_rx: None }
+        Appearance { vars: vars.clone(), applied: vars, saved_cols: theme::saved_names(&root).iter().map(|n| theme::saved_vars(&root, n).and_then(|v| theme::swatch(&v))).collect(), saved: theme::saved_names(&root), root, name: String::new(), scale: scale.clamp(75, 200) as f64, status: None, done: false, confirm_del: None, adv_open: std::env::var_os("ZEST_ADV_OPEN").is_some(), opacity_pending: false, prewarmed: false, last_live: None, last_change: None, tab: std::env::var("ZEST_PREVIEW_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0), hex_buf: Default::default(), rx: None, intro_on: false, intro_rx: None }
     }
     fn set(&mut self, key: &str, v: String) { if let Some(e) = self.vars.iter_mut().find(|(k, _)| k == key) { e.1 = v; } }
     fn get(&self, key: &str) -> &str { self.vars.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str()) }
@@ -407,7 +407,7 @@ impl Appearance {
         }
         if part == Part::Scale {
         ui.horizontal(|ui| {
-            let resp = ui_kit::add_slider(ui, &mut self.scale, 75.0..=150.0, |s| s.step_by(5.0));
+            let resp = ui_kit::add_slider(ui, &mut self.scale, 75.0..=200.0, |s| s.step_by(5.0));
             ui_kit::slider_value(ui, format!("{}%", self.scale.round() as i64), 0.88 * r);
             if resp.changed() && !resp.dragged() || resp.drag_stopped() { out = AppearanceOut::Scale(self.scale.round() as u32); }
             if ui_kit::pill(ui, "RESET", false, accent, 0.75 * r).clicked() { self.scale = 100.0; out = AppearanceOut::Scale(100); }   // the size of the Home / Library / Pick 6 buttons above it

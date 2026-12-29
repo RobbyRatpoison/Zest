@@ -5643,6 +5643,7 @@ impl Own {
                         let rect = egui::Rect::from_center_size(rect.center(), rect.size() * (0.95 + 0.05 * (g * (2.0 - g))));
                         let inst = hs.data.info(appid).map_or(false, |g| g.installed); let pc = clips.get(&appid).map_or(painter.clone(), |c| painter.with_clip_rect(*c)); self.paint_badges(ui, &pc, rect, &cfg, appid, inst);
                     }
+        ui_kit::scale_text(&self.ctx);
                 }
             }
             let (p, a) = Self::home_popups(ui, &mut hs); pick = p; answer = a;
@@ -6298,6 +6299,7 @@ impl Own {
             if let Some(id) = self.edit_click.take() { h.open_edit = Some(id); }
             let mut new_orientation: Option<String> = None;
             for (k, v) in std::mem::take(&mut self.view_changes) {
+        ui_kit::scale_text(&ctx);
                 if k == "artwork_orientation" { new_orientation = v.as_str().map(String::from); }
                 h.data.save_pref(k, v);
                 if k != "card_height" { h.dirty = true; }
