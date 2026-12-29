@@ -14,6 +14,10 @@ Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` secti
 - Downloading Epic games with Zest is no longer on by itself. It stays on if you have a game Zest downloaded.
 - Windows: signing in to a store works on PCs that were missing Microsoft's WebView2 runtime. Zest installs it the first time you need it.
 
+### Pick 6
+- Why a game was picked now reads "Matches your taste", which stays true when you have pinned tags yourself.
+- Smart mode links straight to Tag Similarity, where you adjust those tags.
+
 ### Other
 - A stopped EA or Ubisoft download goes on where it was, half-finished files included.
 - While a game installs, the menu shows one short line: what it is downloading and how far along it is.

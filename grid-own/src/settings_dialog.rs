@@ -186,6 +186,8 @@ impl SettingsDialog {
     }
     /// Opens straight on Account (Game Sources' Steam row: its account settings).
     pub fn show_account(&mut self) { self.group = Some(Group::Account); self.tab = Tab::Accounts; }
+    /// Opens straight on Pick 6 Tuning > Tag Similarity (the link under Pick 6's Smart mode).
+    pub fn show_tags(&mut self) { self.group = Some(Group::Tuning); self.tab = Tab::Tuning; self.tune_sec = SECTIONS.iter().position(|s| s.id == "tags"); }
     pub fn open(dir: PathBuf, state: &Value) -> Self {
         let a = account::load_account(&dir).unwrap_or_default();
         let dir_for_accts = dir.clone();

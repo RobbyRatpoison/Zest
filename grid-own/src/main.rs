@@ -2859,6 +2859,7 @@ impl Own {
     /// The Filters dialog: open it from the toolbar or the Pick 6 link, draw it, and carry out what it returns.
     fn filter_ui(&mut self, ui: &mut egui::Ui, hs: &mut HomeState) {
         if hs.pick.take_filters_request() { self.filter_open = true; }
+        if hs.pick.take_tags_request() { self.menu_action = Some("settings_tags"); }
         if std::mem::take(&mut self.filter_open) && self.filter.is_none() {
             let st = hs.data.state_json();
             let tree = st.get("filter_tree").cloned().filter(|t| t.is_object());
@@ -3402,7 +3403,8 @@ impl Own {
                 "groups" => self.modal = Some(Modal::Groups(Box::new(groups_dialog::GroupsDialog::new(&hs.data)))),
                 "duplicates" => self.modal = Some(Modal::Duplicates { items: hs.data.dup_suggestions().into_iter().map(|s| (s, false)).collect(), tab: 0, order: hs.data.priority_platforms(), hide: hs.data.state_bool("hide_duplicates", true), status: None }),
                 "populate" => { let ctx = ui.ctx().clone(); hs.start_sync(&ctx, sync::Kind::Populate, vec![0], "Adding new games", None); }
-                "settings" | "settings_account" => { self.modal = Some(Modal::Settings(Box::new(settings_dialog::SettingsDialog::open(hs.data.root_dir(), hs.data.state_json()).with_db(hs.data.db_path()).with_art_platforms(hs.data.priority_platforms().into_iter().map(|p| { let l = hs.sources.label(&p); let st = p != "steam" && hs.sources.caps(&p).art; (p, l, st) }).collect())))); if a == "settings_account" { if let Some(Modal::Settings(d)) = &mut self.modal { d.show_account(); } } }
+                "settings" | "settings_account" | "settings_tags" => { self.modal = Some(Modal::Settings(Box::new(settings_dialog::SettingsDialog::open(hs.data.root_dir(), hs.data.state_json()).with_db(hs.data.db_path()).with_art_platforms(hs.data.priority_platforms().into_iter().map(|p| { let l = hs.sources.label(&p); let st = p != "steam" && hs.sources.caps(&p).art; (p, l, st) }).collect())))); if a == "settings_account" { if let Some(Modal::Settings(d)) = &mut self.modal { d.show_account(); } }
+                    if a == "settings_tags" { if let Some(Modal::Settings(d)) = &mut self.modal { d.show_tags(); } } }
                 "plugins" => {
                     let root = hs.data.root_dir();
                     let dir = root.join("plugins");
@@ -7003,7 +7005,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         let l = (0..18).map(|i| pd_filter::sources::DlcOffer { key: i.to_string(), name: if i == 4 { "A Very Long Name of a DLC Pack That Does Not Fit on One Line of This Window (Part One, Part Two, Part Three)".into() } else { format!("Sample DLC {}", i + 1) }, bytes: 1_400_000 * (i + 1) * (i + 1) * (i + 1), installed: adding && i % 5 == 1, sign_in: adding && i < 6 }).collect();
         hs.dlc_pick = Some(dlc_dialog::DlcDialog::new(0, "Sample Game".into(), l, adding));
     }
-    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "groups", "help", "duplicates", "community", "whats_new", "changelog"].into_iter().find(|k| *k == m); }
+    if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "settings_tags", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "groups", "help", "duplicates", "community", "whats_new", "changelog"].into_iter().find(|k| *k == m); }
     // test hook: a store's risk dialog over Game Sources
     if arg("--modal").as_deref() == Some("risk") { if let Some(hs) = app.home.as_mut() { hs.risk_ask = Some(("ubisoft".into(), None)); } app.menu_action = Some("stores"); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }

@@ -20,7 +20,7 @@ Zest is the successor to [PlayDate](https://github.com/RobbyRatpoison/PlayDate-L
 
 - **Library**: grid and list views, live search, sorting, and filters (simple dropdowns or nested AND/OR groups). Bulk edit any field across a selection of games.
 - **Home page**: shelves built from any saved filter or preset, side-by-side shelves, widgets and a clock.
-- **Pick 6**: find something to play, either at random or scored against the games you have finished.
+- **Pick 6**: find something to play, either at random or scored against your taste in games.
 - **Other stores**: GOG, Epic Games, EA App, Ubisoft Connect, Battle.net, Humble Bundle, IndieGala, itch.io, Amazon Games, Rockstar, Legacy Games, Xbox, PlayStation and Nintendo eShop games appear next to your Steam games.
 - **Emulators**: point Zest at your ROM folders and it adds them to your library with cover art.
 - **Metadata**: Steam tags, reviews, achievements, release dates and HowLongToBeat times. Playtime and last played stay in sync with your local Steam files.

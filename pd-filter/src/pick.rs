@@ -114,7 +114,7 @@ pub struct Pick { pub appid: i64, pub reason: Option<String>, pub bounds_relaxed
 pub struct PickResult { pub picks: Vec<Pick>, pub pool_size: usize, pub bounded_pool_size: usize, pub bounds_relaxed: bool }
 
 /// The tag-profile inputs: (tags, playtime) of the liked pool, tags of the whole Steam library, and whether the liked pool is the
-/// most-played fallback (used for the wording of the reason).
+/// most-played fallback. The reason's wording does not say where a tag came from: the person can pin tags in Tag Similarity.
 pub struct Profile<'a> { pub liked: &'a [(Option<String>, Value)], pub library_tags: &'a [Option<String>], pub using_fallback: bool }
 
 /// `database.apply_tag_overrides`
@@ -325,7 +325,6 @@ pub fn pick_games(games: &[Value], profile: &Profile, state: &Value, p: &PickPar
             game = g; matched = m;
         }
         let rev = Scorer::review_score(game);
-        let profile_desc = if profile.using_fallback { "your most-played games" } else { "games you've beaten" };
         let order: Vec<(&str, f64)> = if p.mode == "weighted" {
             let mut v = vec![("tags", p.w_tags), ("review", p.w_review), ("staleness", p.w_staleness), ("recency", p.w_recency), ("hltb", p.w_hltb)];
             v.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
@@ -335,7 +334,7 @@ pub fn pick_games(games: &[Value], profile: &Profile, state: &Value, p: &PickPar
         for (key, w) in order {
             if w == 0.0 || phrases.len() >= 3 { continue; }
             let ph: Option<String> = match key {
-                "tags" => if w > 0.0 && !matched.is_empty() { Some(format!("matches {profile_desc} on {}", matched.iter().take(3).cloned().collect::<Vec<_>>().join(", "))) } else { None },
+                "tags" => if w > 0.0 && !matched.is_empty() { Some(format!("matches your taste: {}", matched.iter().take(3).cloned().collect::<Vec<_>>().join(", "))) } else { None },
                 "review" => rev.map(|r| { let pct = (r * 100.0) as i64; if w > 0.0 { format!("well reviewed ({pct}%)") } else { format!("low-reviewed ({pct}%)") } }),
                 "staleness" => {
                     let lp = field(game, "last_played");

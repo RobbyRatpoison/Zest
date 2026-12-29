@@ -45,6 +45,7 @@ pub struct PickState {
     pub art_h: u32,
     pub toast: Option<String>,
     pub want_filters: bool,   // the filter link was clicked: the app opens the Filters dialog
+    pub want_tags: bool,      // the Tag Similarity link was clicked: the app opens that part of Settings
     /// The six cards stay hidden after a pick until their covers are decoded (or a short timeout), so no card ever appears as an empty box.
     revealed: bool,
     /// A re-roll waits here, with its covers decoding, while the previous six stay on screen; it replaces them in one step.
@@ -65,7 +66,7 @@ impl PickState {
         let has_filters = ft.map_or(false, |f| f.get("saved_filter").is_some() || f.get("custom_sql").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
             || f.get("items").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty()));
         PickState { mode: Mode::Random, w: [65, 35, 0, 0, 0], bound: ["70".into(), "365".into(), "2020".into(), "3".into()], use_filtered: has_filters, statuses, weights_open: true,
-            results: Vec::new(), pool: 0, relaxed: false, error: None, counts: None, filter_name, has_filters, rects: Vec::new(), pad_items: Vec::new(), art: Vec::new(), art_w: 0, art_h: 0, toast: None, want_filters: false, revealed: true, pending: None, hold_until: None, wants_redraw: false }
+            results: Vec::new(), pool: 0, relaxed: false, error: None, counts: None, filter_name, has_filters, rects: Vec::new(), pad_items: Vec::new(), art: Vec::new(), art_w: 0, art_h: 0, toast: None, want_filters: false, want_tags: false, revealed: true, pending: None, hold_until: None, wants_redraw: false }
     }
 
     fn active_statuses(&self) -> Vec<String> { STATUSES.iter().zip(self.statuses).filter(|(_, on)| *on).map(|(n, _)| n.to_string()).collect() }
@@ -92,6 +93,7 @@ impl PickState {
     pub fn is_revealed(&self) -> bool { (self.revealed && self.pending.is_none()) || self.art.is_empty() }
     pub fn take_redraw(&mut self) -> bool { std::mem::take(&mut self.wants_redraw) }
 
+    pub fn take_tags_request(&mut self) -> bool { std::mem::take(&mut self.want_tags) }
     pub fn take_filters_request(&mut self) -> bool { std::mem::take(&mut self.want_filters) }
 
     /// The filter changed (the Filters dialog): the link under the pool toggle and the pool setting follow it.
@@ -244,14 +246,25 @@ pub fn show(ui: &mut Ui, ps: &mut PickState, data: &mut HomeData, t: &Theme, hov
         });
         let desc = match ps.mode {
             Mode::Random => "Picks any game with equal probability.",
-            Mode::Smart => "Uses your completion history and tags to surface games you'll likely enjoy.",
+            Mode::Smart => "Leans toward your favorite tags, learned from games you've beaten and adjustable in",
             Mode::Weighted => "You control how much each factor influences the picks.",
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(6.875 * rem + ui.spacing().item_spacing.x);
             ui.label(RichText::new(desc).size(0.8 * rem).italics().color(MUTED()));
-            if ps.mode == Mode::Smart { ui.label(RichText::new(format!("Auto-filter: review \u{2265} {:.0}%", pd_filter::pick::smart_min_review(&data.state_json()))).size(0.78 * rem).italics().color(MUTED())); }
+            if ps.mode == Mode::Smart {
+                let link = ui.add(egui::Label::new(RichText::new("Tag Similarity \u{2192}").size(0.8 * rem).color(accent)).selectable(false).sense(Sense::click()));
+                ps.pad_items.push(link.rect);
+                if link.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                if link.clicked() { ps.want_tags = true; }
+            }
         });
+        if ps.mode == Mode::Smart {
+            ui.horizontal(|ui| {
+                ui.add_space(6.875 * rem + ui.spacing().item_spacing.x);
+                ui.label(RichText::new(format!("Auto-filter: review \u{2265} {:.0}%", pd_filter::pick::smart_min_review(&data.state_json()))).size(0.78 * rem).italics().color(MUTED()));
+            });
+        }
 
         if ps.mode == Mode::Weighted {
             ui.add_space(0.5 * rem);

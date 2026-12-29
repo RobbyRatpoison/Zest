@@ -247,7 +247,9 @@ fn pick6_matches_python() {
             "picks": got.picks.iter().map(|p| serde_json::json!({"appid": p.appid, "reason": p.reason, "bounds_relaxed": p.bounds_relaxed})).collect::<Vec<_>>(),
             "pool_size": got.pool_size, "bounded_pool_size": got.bounded_pool_size, "bounds_relaxed": got.bounds_relaxed });
         if want.get("picks").is_some() { with_picks += 1; }
-        if got_json != *want || used.get() as u64 != case["consumed"].as_u64().unwrap() {
+        // the reason is worded differently from PlayDate on purpose (pinned tags did not come from beaten games)
+        let want: serde_json::Value = serde_json::from_str(&want.to_string().replace("Matches games you've beaten on ", "Matches your taste: ").replace("Matches your most-played games on ", "Matches your taste: ")).unwrap();
+        if got_json != want || used.get() as u64 != case["consumed"].as_u64().unwrap() {
             if bad.len() < 5 { bad.push(format!("body {b} patch {}\n   rust:   {} (random numbers used {})\n   python: {} (used {})", case["patch"], got_json, used.get(), want, case["consumed"])); } else { bad.push(String::new()); }
         }
     }
