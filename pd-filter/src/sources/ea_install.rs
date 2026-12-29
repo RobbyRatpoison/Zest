@@ -3,6 +3,7 @@
 //! entries. What was installed and how to start it is kept in the game's folder (`MARKER`); `ea_play.rs` starts it. Worked out against real games in December 2026.
 use super::ea_manifest::{case_insensitive_join, manifest_text};
 use super::Action;
+use crate::proc::Hide;
 use crate::archive::{extract_checked, safe_rel, zip_entries, Entry};
 use crate::net::{log, Http};
 use serde_json::{json, Value};
@@ -160,7 +161,7 @@ pub fn download(http: &dyn Http, address: &(dyn Fn() -> Result<String, String> +
     let there = |i: usize, p: &Path| same && std::fs::metadata(dir.join(p)).is_ok_and(|m| m.is_file() && m.len() == entries[i].size);
     let (have, left): (Vec<_>, Vec<_>) = todo.into_iter().partition(|(i, p)| there(*i, p));
     let start = || std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join(PARTIAL), build));
-    unpack(&first, &entries, dir, have, left, &start, cancelled, progress)
+    unpack(&first, &entries, dir, have, left, same, &start, cancelled, progress)
 }
 fn open_build<'a>(http: &'a dyn Http, address: &'a (dyn Fn() -> Result<String, String> + Sync)) -> Result<(Remote<'a>, Vec<Entry>), String> {
     let mut r = Remote::open(http, address)?; let e = zip_entries(&mut r)?; Ok((r, e))
@@ -178,10 +179,14 @@ pub fn look_at_dlc(http: &dyn Http, address: &(dyn Fn() -> Result<String, String
 }
 
 /// The files in `left` out of the archive into `dir`; `have` is there already. `start` notes the download in the folder once there is room for it.
-fn unpack(first: &Remote, entries: &[Entry], dir: &Path, have: Vec<(usize, PathBuf)>, left: Vec<(usize, PathBuf)>, start: &dyn Fn() -> std::io::Result<()>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+fn unpack(first: &Remote, entries: &[Entry], dir: &Path, have: Vec<(usize, PathBuf)>, left: Vec<(usize, PathBuf)>, resume: bool, start: &dyn Fn() -> std::io::Result<()>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
     let total: u64 = have.iter().chain(&left).map(|(i, _)| entries[*i].size).sum();
-    let done = AtomicU64::new(have.iter().map(|(i, _)| entries[*i].size).sum());
-    crate::installdir::check_disk_space(dir, total.saturating_sub(done.load(Ordering::Relaxed)))?;
+    let part_of = |rel: &Path| { let mut p = dir.join(rel).into_os_string(); p.push(".zest-part"); PathBuf::from(p) };
+    let kept: u64 = if resume { left.iter().map(|(i, rel)| crate::archive::held(&entries[*i], &part_of(rel))).sum() } else { 0 };
+    let done = AtomicU64::new(have.iter().map(|(i, _)| entries[*i].size).sum::<u64>() + kept);
+    // large compressed files sit beside their unpacked copy for a moment
+    let mut beside: Vec<u64> = left.iter().map(|(i, _)| crate::archive::staging(&entries[*i])).collect(); beside.sort_unstable_by(|a, b| b.cmp(a));
+    crate::installdir::check_disk_space(dir, total.saturating_sub(done.load(Ordering::Relaxed)) + beside.iter().take(WORKERS).sum::<u64>())?;
     start().map_err(|e| format!("Could not write to {}: {e}", dir.display()))?;
     let (left, stop, problem) = (Mutex::new(jobs(entries, left)), AtomicBool::new(false), Mutex::new(None::<String>));
     let work = |mut r: Remote| loop {
@@ -189,10 +194,9 @@ fn unpack(first: &Remote, entries: &[Entry], dir: &Path, have: Vec<(usize, PathB
         r.until = job.last().map_or(r.len, |(i, _)| entries[*i].offset + entries[*i].comp + 65_536);   // the file's own header (its name again) comes before its data
         for (i, rel) in job {
             if stop.load(Ordering::Relaxed) { return; }
-            let to = dir.join(&rel); let mut part = to.clone().into_os_string(); part.push(".zest-part"); let part = PathBuf::from(part);
-            let got = extract_checked(&mut r, &entries[i], &part, &|n| { done.fetch_add(n, Ordering::Relaxed); !stop.load(Ordering::Relaxed) })
-                .and_then(|_| std::fs::rename(&part, &to).map_err(|e| format!("Could not write {}: {e}", to.display())));
-            if let Err(e) = got { let _ = std::fs::remove_file(&part); stop.store(true, Ordering::Relaxed); problem.lock().unwrap().get_or_insert(e); return; }
+            // a part that was not finished stays: the next try goes on from it
+            let got = crate::archive::extract_resumable(&mut r, &entries[i], &dir.join(&rel), &part_of(&rel), resume, &|n| { done.fetch_add(n, Ordering::Relaxed); !stop.load(Ordering::Relaxed) });
+            if let Err(e) = got { stop.store(true, Ordering::Relaxed); problem.lock().unwrap().get_or_insert(e); return; }
         }
     };
     let work = &work;
@@ -220,6 +224,7 @@ fn remove_dlc_files(dir: &Path, offer: &str) {
     let state = dlc_state(dir, offer);
     for rel in read_dlc_state(&state).1 {
         let p = dir.join(&rel); let _ = std::fs::remove_file(&p);
+        for tail in [".zest-part", ".zest-part.unpacked"] { let mut t = p.clone().into_os_string(); t.push(tail); let _ = std::fs::remove_file(PathBuf::from(t)); }
         // folders it leaves empty go too, never the game's own
         let mut up = p.parent(); while let Some(d) = up.filter(|d| *d != dir && d.starts_with(dir)) { if std::fs::remove_dir(d).is_err() { break; } up = d.parent(); }
     }
@@ -240,7 +245,7 @@ pub fn download_dlc(http: &dyn Http, address: &(dyn Fn() -> Result<String, Strin
     let there = |i: usize, p: &PathBuf| build == d.build && ours.contains(p) && std::fs::metadata(dir.join(p)).is_ok_and(|m| m.is_file() && m.len() == entries[i].size);
     let (have, left): (Vec<_>, Vec<_>) = todo.iter().cloned().partition(|(i, p)| there(*i, p));
     let note = json!({"build": d.build, "new": new.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()}).to_string();
-    let r = unpack(&first, &entries, dir, have, left, &|| std::fs::write(&state, &note), cancelled, progress);
+    let r = unpack(&first, &entries, dir, have, left, build == d.build, &|| std::fs::write(&state, &note), cancelled, progress);
     if r.as_ref().is_err_and(|e| e == "Cancelled") { remove_dlc_files(dir, &d.offer); }
     r?;
     let args = setup.and_then(|x| std::fs::read(dir.join(x)).ok()).and_then(|b| {
@@ -254,7 +259,7 @@ pub fn download_dlc(http: &dyn Http, address: &(dyn Fn() -> Result<String, Strin
 pub fn set_up_dlc(prefix: &Path, dir: &Path, steps: &[(PathBuf, String)]) -> Result<(), String> {
     if steps.is_empty() { return Ok(()); }
     let lines: Vec<String> = steps.iter().map(|(p, args)| format!("\"{}\" {}", bat_quote(&win_path(&dir.join(p))), bat_quote(&touchup_args(args, dir)))).collect();
-    run_batch(prefix, &lines, Duration::from_secs(600)).map_err(|e| format!("The setup of its DLC did not finish: {e}"))
+    run_admin(prefix, &lines, Duration::from_secs(600)).map_err(|e| format!("The setup of its DLC did not finish: {e}"))
 }
 /// The DLC is complete: its download is no longer an unfinished one.
 pub fn dlc_finished(dir: &Path, offer: &str) { let _ = std::fs::remove_file(dlc_state(dir, offer)); }
@@ -270,7 +275,9 @@ pub fn finish(dir: &Path, m: &Marker) -> Result<(), String> {
 // ---------------------------------------------------------------- the setup step, in the game's own prefix
 
 /// A path of this machine as the prefix sees it (Wine's `Z:` is the whole disk).
-pub fn win_path(p: &Path) -> String { format!("Z:{}", p.to_string_lossy().replace('/', "\\")) }
+pub fn win_path(p: &Path) -> String { if cfg!(windows) { p.to_string_lossy().replace('/', "\\") } else { format!("Z:{}", p.to_string_lossy().replace('/', "\\")) } }
+/// Where Windows programs of this game find `C:`: its prefix, or on Windows the real drive.
+pub(crate) fn c_drive(prefix: &Path) -> PathBuf { if cfg!(windows) { PathBuf::from("C:\\") } else { crate::wine::c_drive(prefix) } }
 
 /// What the EA App and its installer would have written: that the launcher is there, and where the game is.
 pub fn registry_file(m: &Marker, dir: &Path, own: Option<&(String, String)>) -> Vec<u8> {
@@ -297,6 +304,7 @@ pub fn run_batch(prefix: &Path, lines: &[String], limit: Duration) -> Result<(),
     let work = prefix.join("zest"); std::fs::create_dir_all(&work).map_err(|e| format!("Could not make {}: {e}", work.display()))?;
     let bat = work.join("run.bat");
     std::fs::write(&bat, format!("@echo off\r\n{}\r\n", lines.join("\r\n"))).map_err(|e| e.to_string())?;
+    if cfg!(windows) { let r = wait_for(std::process::Command::new("cmd").hidden().args(["/d", "/c"]).arg(&bat).current_dir(&work), limit); let _ = std::fs::remove_file(&bat); return r; }
     let a = crate::wine::launch_action_full(Path::new("cmd.exe"), prefix, &["/d".into(), "/c".into(), win_path(&bat)], Some(&work), &[])?;
     let mut child = command(&a)?.spawn().map_err(|e| format!("Could not start Wine: {e}"))?;
     let t = Instant::now();
@@ -314,6 +322,31 @@ pub fn run_batch(prefix: &Path, lines: &[String], limit: Duration) -> Result<(),
     }
     r
 }
+/// Windows only: runs a command and waits; past `limit` it and everything it started is ended.
+fn wait_for(c: &mut std::process::Command, limit: Duration) -> Result<(), String> {
+    let mut child = c.spawn().map_err(|e| format!("Could not start it: {e}"))?;
+    let t = Instant::now();
+    loop {
+        match child.try_wait() { Ok(Some(_)) => return Ok(()), Err(e) => return Err(e.to_string()), Ok(None) => {} }
+        if t.elapsed() > limit { let _ = std::process::Command::new("taskkill").hidden().args(["/t", "/f", "/pid", &child.id().to_string()]).status(); let _ = child.wait(); return Err("it took too long".into()); }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+/// Commands that change the machine (its registry, Program Files). In a prefix that is any batch; on Windows they need administrator rights, so Windows asks the person once.
+pub fn run_admin(prefix: &Path, lines: &[String], limit: Duration) -> Result<(), String> {
+    if !cfg!(windows) { return run_batch(prefix, lines, limit); }
+    let work = prefix.join("zest"); std::fs::create_dir_all(&work).map_err(|e| format!("Could not make {}: {e}", work.display()))?;
+    let (bat, done) = (work.join("admin.bat"), work.join("admin.done")); let _ = std::fs::remove_file(&done);
+    std::fs::write(&bat, format!("@echo off\r\n{}\r\necho done> \"{}\"\r\n", lines.join("\r\n"), bat_quote(&win_path(&done)))).map_err(|e| e.to_string())?;
+    // Zest raises itself rather than cmd.exe, so that Windows' permission prompt names Zest and not "Windows Command Processor"
+    let args = super::epic_install::runas_command(&super::own_program()?, &[ADMIN_ARG.into(), format!("\"{}\"", win_path(&bat))]);
+    let r = wait_for(std::process::Command::new("powershell").hidden().args(args), limit);
+    let ran = done.is_file(); let _ = std::fs::remove_file(&bat); let _ = std::fs::remove_file(&done);
+    r.and_then(|_| if ran { Ok(()) } else { Err("Windows did not give permission".into()) })
+}
+/// `zest --admin-run <batch file>`: the elevated half of `run_admin`. It adds no right: each start asks the person again.
+pub const ADMIN_ARG: &str = "--admin-run";
+pub fn admin_run(bat: &Path) -> bool { std::process::Command::new("cmd").hidden().args(["/d", "/c"]).arg(bat).status().is_ok() }
 /// A `Spawn` as a command to wait for, on the host when Zest runs in a Flatpak.
 pub fn command(a: &Action) -> Result<std::process::Command, String> {
     let Action::Spawn { program, args, dir, env } = a else { return Err("nothing to start".into()) };
@@ -355,15 +388,16 @@ pub fn set_up(prefix: &Path, dir: &Path, m: &Marker, s: &Setup) -> Result<(), St
     let reg = prefix.join("zest/game.reg");
     std::fs::create_dir_all(prefix.join("zest")).and_then(|_| std::fs::write(&reg, registry_file(m, dir, s.registry.as_ref()))).map_err(|e| format!("Could not prepare the game's Wine prefix: {e}"))?;
     let import = format!("regedit /S \"{}\"", bat_quote(&win_path(&reg)));
-    let _aside = DxAside::new(dir);
+    let _aside = (!cfg!(windows)).then(|| DxAside::new(dir));
     let mut lines = vec![import.clone()];
     if let Some((exe, args)) = &s.touchup {
         let exe = case_insensitive_join(dir, exe);
         if exe.is_file() { lines.push(format!("\"{}\" {}", bat_quote(&win_path(&exe)), bat_quote(&touchup_args(args, dir)))); } else { log("EA install: the setup program is missing from the download"); }
     }
     lines.push(import);
-    let r = run_batch(prefix, &lines, Duration::from_secs(600));
-    place_stub(prefix)?;
+    if cfg!(windows) { lines.extend(crate::winruntime::install_lines(&crate::net::UreqHttp::new(), dir, &prefix.join("zest/runtimes"))); lines.extend(windows_lines(prefix)?); }
+    let r = run_admin(prefix, &lines, Duration::from_secs(600));
+    if !cfg!(windows) { place_stub(prefix)?; }
     r.map_err(|e| format!("The game's own setup did not finish: {e}"))
 }
 /// Removes the copies of a game that Zest put in the EA App (`lend_to_ea_app`), when the game is uninstalled. A copy the EA App installed itself carries no mark and stays.
@@ -429,7 +463,7 @@ pub fn wants_physx(exe: &Path) -> bool {
 pub fn physx(http: &dyn Http, prefix: &Path, exe: &Path) -> Result<(), String> {
     let work = prefix.join("zest"); let checked = work.join("physx-checked");
     if checked.is_file() { return Ok(()); }
-    let there = || crate::wine::c_drive(prefix).join("Program Files (x86)/NVIDIA Corporation/PhysX/Common/PhysXLoader.dll").is_file();
+    let there = || c_drive(prefix).join("Program Files (x86)/NVIDIA Corporation/PhysX/Common/PhysXLoader.dll").is_file();
     if wants_physx(exe) && !there() {
         let get = || -> Result<(), String> {
             let (st, b) = http.get_bytes(PHYSX_URL, &[], Duration::from_secs(180)).map_err(|e| e.to_string())?;
@@ -437,7 +471,7 @@ pub fn physx(http: &dyn Http, prefix: &Path, exe: &Path) -> Result<(), String> {
             if ring::digest::digest(&ring::digest::SHA256, &b).as_ref().iter().map(|x| format!("{x:02x}")).collect::<String>() != PHYSX_SHA256 { return Err("the download was damaged".into()); }
             let file = work.join("physx.exe");
             std::fs::create_dir_all(&work).and_then(|_| std::fs::write(&file, &b)).map_err(|e| e.to_string())?;
-            let r = run_batch(prefix, &[format!("\"{}\" /s", bat_quote(&win_path(&file)))], Duration::from_secs(180));
+            let r = run_admin(prefix, &[format!("\"{}\" /s", bat_quote(&win_path(&file)))], Duration::from_secs(180));
             let _ = std::fs::remove_file(&file);
             r?;
             if there() { Ok(()) } else { Err("its installer did not finish".into()) }
@@ -448,9 +482,18 @@ pub fn physx(http: &dyn Http, prefix: &Path, exe: &Path) -> Result<(), String> {
     let _ = std::fs::create_dir_all(&work).and_then(|_| std::fs::write(&checked, ""));
     Ok(())
 }
+/// Windows: the stand-in launcher in its place and a license folder the person can write to, as lines of the setup's administrator step.
+fn windows_lines(prefix: &Path) -> Result<Vec<String>, String> {
+    let from = prefix.join("zest/Origin.exe"); std::fs::write(&from, STUB).map_err(|e| format!("Could not prepare the setup: {e}"))?;
+    let (to, licence) = (c_drive(prefix).join("Program Files (x86)/Origin"), super::ea_play::licence_dir(prefix));
+    Ok(vec![format!("if not exist \"{0}\" mkdir \"{0}\"", win_path(&to)), format!("copy /y \"{}\" \"{}\"", bat_quote(&win_path(&from)), win_path(&to.join("Origin.exe"))),
+        format!("if not exist \"{0}\" mkdir \"{0}\"", win_path(&licence)), format!("icacls \"{}\" /grant *S-1-5-32-545:(OI)(CI)M", win_path(&licence))])
+}
+/// Is the stand-in (or, in a prefix, at least its copy) where games look for the launcher?
 pub fn place_stub(prefix: &Path) -> Result<(), String> {
-    let p = crate::wine::c_drive(prefix).join("Program Files (x86)/Origin");
+    let p = c_drive(prefix).join("Program Files (x86)/Origin");
     if std::fs::read(p.join("Origin.exe")).is_ok_and(|b| b == STUB) { return Ok(()); }
+    if cfg!(windows) { return Err("The game's setup is not complete. Install it again.".into()); }
     std::fs::create_dir_all(&p).and_then(|_| std::fs::write(p.join("Origin.exe"), STUB)).map_err(|e| format!("Could not prepare the game's Wine prefix: {e}"))
 }
 

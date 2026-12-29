@@ -307,8 +307,8 @@ impl EaSource {
         }
         short.to_string()
     }
-    /// Where Zest can download EA games itself: not on Windows, where the EA App runs as it should.
-    const NATIVE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+    /// Where Zest can download EA games itself.
+    const NATIVE: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
     /// Does it? Only when chosen.
     fn native_on(&self) -> bool { Self::NATIVE && crate::installdir::plugin_flag(&self.config_dir, "ea_app", "native_install").unwrap_or(false) }
     fn native_dir(&self) -> PathBuf { crate::installdir::games_dir(&self.config_dir, "ea_app", crate::installdir::default_dir("EA Games", "EA Games")) }
@@ -364,7 +364,7 @@ impl EaSource {
         let name = g.name.clone();
         let dlc = super::take_dlc_choice(g.appid);
         if let (Some(keys), Some((dir, mut m))) = (&dlc, Self::native_game(g).and_then(|d| ei::read_marker(&d).map(|m| (d, m)))) {
-            if crate::wine::prefix_in_use(&self.native_prefix(g.appid)) { return Err(format!("{name} is running. Close it to add DLC.")); }
+            if crate::wine::prefix_in_use(&self.native_prefix(g.appid)) || (cfg!(windows) && super::ea_play::running_under(&dir)) { return Err(format!("{name} is running. Close it to add DLC.")); }
             crate::installdir::check_writable(&dir)?;
             let before = m.dlc.len();
             let problem = self.add_dlc(&token, g, &dir, &mut m, keys, progress, cancel);
@@ -375,6 +375,8 @@ impl EaSource {
         }
         // a Mac without Wine gets the build Zest offers for launchers too, before anything big is downloaded
         if cfg!(target_os = "macos") && crate::wine::resolve_system().is_err() { crate::macwine::install(&*self.http, cancel, &mut |_, detail| progress(&format!("{name}: {detail}"), 0, 0))?; }
+        // the setup step writes the registry entries the EA App keeps for itself
+        if cfg!(windows) && native_launcher().is_some() { return Err(format!("The EA App is installed on this PC. Install {name} with it, or remove it to use Zest's download.")); }
         progress(&format!("{name}: asking EA for the download"), 0, 0);
         let id = g.platform_id.as_str();
         let d = self.juno(&token, "query q($offerIds: [String!]!) { legacyOffers(offerIds: $offerIds, locale: \"DEFAULT\") { contentId displayName executePathOverride executeParameters } }", json!({"offerIds": [id]}))?;
@@ -423,12 +425,14 @@ impl EaSource {
         let chosen = self.launcher_choice(g);
         if chosen == Some(true) { return self.launch_with_app(g, dir); }
         let prefix = self.native_prefix(g.appid);
-        if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
-        crate::wine::resolve_system()?;
+        if if cfg!(windows) { super::ea_play::running_under(dir) } else { crate::wine::prefix_in_use(&prefix) } { return Err(format!("{} is already running.", g.name)); }
+        if !cfg!(windows) { crate::wine::resolve_system()?; }
         let token = self.token().ok_or("Connect your EA account (Game Sources) to play EA games Zest downloaded")?;
         let user = self.get("pid").unwrap_or_default();
         // offline or no answer: what was noted last time
         let (saves, achievements) = match ei::read_marker(dir).ok_or(()).and_then(|m| self.extras_of(&token, &m.offer).map_err(|e| log(&format!("EA saves and achievements: {e}")))) { Ok(s) => s, Err(()) => (crate::ea_cloud::Saves::noted(&prefix, dir, &user).map(|s| s.spec), None) };
+        // cloud saves on Windows are not done yet: the paths are a prefix's
+        let saves = saves.filter(|_| !cfg!(windows));
         // there is no EA App for Mac, so nothing to ask there
         if cfg!(target_os = "linux") && chosen.is_none() && achievements.is_some() { return Ok(Launch { action: Action::AskLauncher { separate_saves: saves.is_none() }, record: false }); }
         let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: user, name: self.get("display_name").unwrap_or_default(), config: self.config_dir.to_string_lossy().into(), db: self.db.to_string_lossy().into(), saves, achievements };
@@ -497,8 +501,8 @@ impl EaSource {
             return Ok(Action::Many(vec![Action::Message(say), Action::Spawn { program: exe.to_string_lossy().to_string(), args: vec![], dir: None, env: vec![] }]));
         }
         if cfg!(target_os = "macos") { return Err(if self.native_on() { format!("\"{name}\" was not installed by Zest") } else { "There is no EA App for Mac. Turn on \"Download games with Zest\" for the EA App in Game Sources to play EA games here.".into() }); }
-        let prefix = self.prefix().ok_or("EA App not configured. Set up its Wine prefix in Game Sources.")?;
-        let exe = wine_launcher(&prefix).ok_or("EA App not installed in the Wine prefix")?;
+        let prefix = self.prefix().ok_or("EA App not configured. In Game Sources, set up its Wine prefix or turn on \"Download games with Zest\".")?;
+        let exe = wine_launcher(&prefix).ok_or("The EA App is not installed. In Game Sources, install it or turn on \"Download games with Zest\".")?;
         if app_running(&crate::wine::prefix_processes(&prefix)) { return Ok(Action::Message(format!("EA App is already open: {} \"{name}\" there.", verb.to_lowercase()))); }
         let env = app_env();
         let spawn = crate::wine::launch_action_full(&exe, &prefix, &["-ls=Launcher".to_string()], None, &env)?;
@@ -524,6 +528,9 @@ impl LibrarySource for EaSource {
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, art: true, store_page: true, purchase_dates: true, launch: true, uninstall: true, installed_scan: true, install: self.native_on(), ..Default::default() } }
     fn native_install_choice(&self) -> Option<bool> { Self::NATIVE.then(|| self.native_on()) }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ea_app", "native_install", on) }
+    fn risk_note(&self) -> Option<&'static str> { Some("EA has not approved Zest, and its terms allow it to suspend or close accounts that use unauthorized programs. You could lose your games. Use this at your own risk.") }
+    fn risk_accepted(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "ea_app", "risk_accepted") == Some(true) }
+    fn accept_risk(&self) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ea_app", "risk_accepted", true) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
     fn has_dlc(&self, g: &GameRef) -> bool { self.native_on() && (!g.installed || Self::native_game(g).is_some()) }
     fn dlc_offers(&self, g: &GameRef) -> Result<Vec<DlcOffer>, String> {
@@ -689,7 +696,7 @@ impl LibrarySource for EaSource {
     }
     fn uninstall(&self, g: &GameRef) -> Result<Action, String> {
         if let Some(dir) = Self::native_game(g) {
-            let prefix = self.native_prefix(g.appid); if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is running. Close it first.", g.name)); }
+            let prefix = self.native_prefix(g.appid); if crate::wine::prefix_in_use(&prefix) || (cfg!(windows) && super::ea_play::running_under(&dir)) { return Err(format!("{} is running. Close it first.", g.name)); }
             if let (Some(app), Some(m)) = (self.prefix(), ei::read_marker(&dir)) { ei::take_back(&app, &m.content)?; }
             let (delete, at) = (crate::installdir::is_inside(&dir, &self.native_dir()), dir.to_string_lossy().to_string()); let remove = Action::RemoveInstall { delete, dir: at.clone() };
             // the game's prefix goes only when its saves are in EA's cloud, as for Epic
@@ -708,6 +715,7 @@ impl LibrarySource for EaSource {
         self.open_app("Uninstall", &g.name)
     }
     fn uninstall_question(&self, g: &GameRef) -> Option<String> {
+        if cfg!(windows) && Self::native_game(g).is_some() { return Some("This removes the game's folder. Some older games keep their saves inside it, and those are deleted too.".to_string()); }
         self.own_uninstaller(g).map(|_| "EA's uninstaller removes the game. Some older games keep saves in their own folder: Zest first copies the ones EA's cloud settings name, but any others there may be lost.".to_string())
     }
 }

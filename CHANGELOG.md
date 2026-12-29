@@ -2,6 +2,24 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
+## v2026.12.10
+
+### New
+- While a game is starting, the menu button spins and the menu says what it is doing. Pressing Play again tells you it is already starting.
+
+### Stores
+- Windows: if a downloaded EA or Ubisoft game needs a Microsoft Visual C++ runtime your PC does not have, Zest installs it during the game's setup.
+- Windows: EA games can be downloaded and played without the EA App, and Ubisoft games without Ubisoft Connect, on a PC that does not have that launcher. Windows asks for permission when a game is set up.
+- Playing Epic, EA and Ubisoft games without their launchers is now something you choose: Zest tells you the risk to your account and asks you to accept it. If you already use it, it asks before your next download. Games you have installed keep working.
+- Downloading Epic games with Zest is no longer on by itself. It stays on if you have a game Zest downloaded.
+- Windows: signing in to a store works on PCs that were missing Microsoft's WebView2 runtime. Zest installs it the first time you need it.
+
+### Other
+- A stopped EA or Ubisoft download goes on where it was, half-finished files included.
+- While a game installs, the menu shows one short line: what it is downloading and how far along it is.
+- The UI scale goes up to 200%, and text boxes follow it.
+- Cancelling a sync keeps its progress: the next sync of that store finishes the rest, and a Bulk Ops job run again on the same games does only what was left.
+
 ## v2026.12.9
 Pin your favorite Library views to the top bar, and see what needs your attention.
 

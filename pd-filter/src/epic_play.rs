@@ -28,7 +28,7 @@ impl Order {
 pub fn play(o: Order) -> Result<Option<Differ>, String> {
     let http = UreqHttp::new(); let prefix = PathBuf::from(&o.prefix);
     // a prefix that was never used has no folders yet
-    if !crate::wine::c_drive(&prefix).join("users").is_dir() { if let Err(e) = crate::sources::ea_install::run_batch(&prefix, &["ver".into()], Duration::from_secs(180)) { log(&format!("Epic saves: the prefix is not ready: {e}")); } }
+    if !crate::wine::c_drive(&prefix).join("users").is_dir() { log(&format!("{}setting up for the first time", crate::cloud_sync::STEP)); if let Err(e) = crate::sources::ea_install::run_batch(&prefix, &["ver".into()], Duration::from_secs(180)) { log(&format!("Epic saves: the prefix is not ready: {e}")); } }
     play_with(&o, &mut |first| {
         let token = if first || crate::signins::now() < o.until { o.token.clone() } else {
             // a long session: renewed as the app does it, and kept for it
@@ -43,7 +43,9 @@ fn play_with(o: &Order, open: &mut Open) -> Result<Option<Differ>, String> {
     let prefix = Path::new(&o.prefix); let file = crate::ubisoft_play::choice_file(prefix); let choice = std::fs::read_to_string(&file).ok().map(|t| t == "here"); let _ = std::fs::remove_file(&file);
     // what goes wrong with saves never keeps a game from starting
     let saves = Saves::of(o.spec.clone(), prefix, Path::new(&o.dir), &o.user, (&o.namespace, &o.catalog, &o.app)).map_err(|e| { log(&format!("Epic saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) }).ok();
+    if saves.is_some() { log(&format!("{}getting cloud saves", crate::cloud_sync::STEP)); }
     if let Some(s) = &saves { match open(true).and_then(|mut c| s.before(c.as_mut(), choice)) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => { log(&format!("Epic saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) } } }
+    log(crate::cloud_sync::STARTED);
     let t = Instant::now(); let st = crate::sources::ea_install::command(&o.start)?.spawn().and_then(|mut c| c.wait()).map_err(|e| format!("Could not start {}: {e}", o.name))?;
     log(&format!("Epic play: {} ended ({:?})", o.name, st.code())); if !st.success() && t.elapsed() < Duration::from_millis(1500) { return Err(format!("{} exited at once (code {})", o.name, st.code().map_or("?".into(), |c| c.to_string()))); }
     // a game can go on after the program that started it

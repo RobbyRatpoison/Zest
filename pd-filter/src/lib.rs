@@ -48,6 +48,7 @@ pub mod sds;
 pub mod xbox_owned;
 pub mod proc;
 pub mod winuninstall;
+pub mod winruntime;
 pub mod windpapi;
 pub mod macwine;
 pub mod companion;

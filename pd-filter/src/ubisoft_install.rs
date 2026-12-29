@@ -152,6 +152,16 @@ fn fetch(http: &dyn Http, ask: Ask, flat: &AtomicBool, s: &Slice, address: Optio
     }
     Err(why)
 }
+/// How many of a file's pieces, from the start, an unfinished `part` already holds. A piece without a checksum of its own is fetched again.
+fn whole_pieces(part: &Path, slices: &[Slice]) -> usize {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(part) else { return 0 };
+    let mut buf = vec![];
+    slices.iter().take_while(|s| {
+        let Some(want) = s.sha1 else { return false };
+        buf.clear(); (&mut f).take(s.size).read_to_end(&mut buf).is_ok() && buf.len() as u64 == s.size && sha1(&buf) == want
+    }).count()
+}
 /// Downloads `files` into `dir`. An unfinished download of the same build goes on where it stopped (whole files are kept); the caller writes its own marker after this.
 /// `before` = the build that is installed there now, for an update: files that are the same in both stay.
 #[allow(clippy::too_many_arguments)]
@@ -188,9 +198,16 @@ pub fn download(http: &dyn Http, ask: Ask, dir: &Path, build: &str, files: &[&Fi
         if let Some(d) = to.parent() { std::fs::create_dir_all(d).map_err(|e| write(d, e))?; }
         let mut part = to.as_os_str().to_owned(); part.push(".zest-part"); let part = PathBuf::from(part);
         let mut ready = ready;
-        let r = (|| { let mut out = std::fs::File::create(&part).map_err(|e| write(&part, e))?;
-            for b in f.slices.chunks(BATCH) {
+        // pieces an earlier try left in the part, each checked by what it unpacks to, are not fetched again
+        let whole = whole_pieces(&part, &f.slices);
+        let kept: u64 = f.slices[..whole].iter().map(|s| s.size).sum();
+        if whole > 0 { done.fetch_add(kept, Ordering::Relaxed); ready = ready.map(|u| u.into_iter().skip(whole).collect()); }
+        let r = (|| { use std::io::Seek;
+            let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| write(&part, e))?;
+            out.set_len(kept).and_then(|_| out.seek(std::io::SeekFrom::Start(kept))).map_err(|e| write(&part, e))?;
+            for b in f.slices[whole..].chunks(BATCH) {
                 if stop.load(Ordering::Relaxed) { return Err("Cancelled".to_string()); }
+                // `ready` covers the whole file; a part's later batches are asked for
                 let urls = match ready.take() { Some(u) => u, None => ask(&names(b))? };
                 for (s, u) in b.iter().zip(urls) {
                     if stop.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
@@ -198,7 +215,8 @@ pub fn download(http: &dyn Http, ask: Ask, dir: &Path, build: &str, files: &[&Fi
                 }
             }
             drop(out); std::fs::rename(&part, to).map_err(|e| write(to, e)) })();
-        if r.is_err() { let _ = std::fs::remove_file(&part); }
+        // what arrived stays for the next try (a cancelled new install removes the whole folder)
+        if r.is_err() && std::fs::metadata(&part).is_ok_and(|m| m.len() == 0) { let _ = std::fs::remove_file(&part); }
         r
     };
     std::thread::scope(|sc| {
@@ -342,6 +360,10 @@ mod tests {
         std::fs::write(dir.join(PARTIAL), "older").unwrap(); download(&cdn, &ask, &dir, "B1", &files, None, &|| false, &mut |_, _| {}).unwrap();
         let g = std::fs::read(dir.join("bin/game.exe")).unwrap(); assert!(g[..5000].iter().all(|b| *b == 7) && &g[5000..] == b"second piece" && dir.join("data/empty").exists() && !dir.join(PARTIAL).exists());
         assert_eq!(download(&cdn, &ask, &dir, "B2", &files, None, &|| true, &mut |_, _| {}).unwrap_err(), "Cancelled");
+        // a part left by a stop: its checked first piece is kept, only the second is fetched
+        let _ = std::fs::remove_file(dir.join("bin/game.exe")); std::fs::write(dir.join("bin/game.exe.zest-part"), [vec![7u8; 5000], b"junk".to_vec()].concat()).unwrap();
+        let cdn = Cdn(cdn.0, AtomicU64::new(0)); download(&cdn, &ask, &dir, "B1", &files, None, &|| false, &mut |_, _| {}).unwrap();
+        let g = std::fs::read(dir.join("bin/game.exe")).unwrap(); assert!(g.len() == 5012 && &g[5000..] == b"second piece" && cdn.1.load(Ordering::Relaxed) <= 2);
         let out = File { path: "../x".into(), ..Default::default() }; assert!(download(&cdn, &ask, &dir, "B", &[&out], None, &|| false, &mut |_, _| {}).unwrap_err().contains("outside"));
         // an older build's pieces are in the flat folder: found, and asked for there from then on
         let old: HashMap<_, _> = pieces.iter().map(|(k, v)| (format!("slices/{}", k.rsplit('/').next().unwrap()), v.clone())).collect(); let _ = std::fs::remove_dir_all(&dir);

@@ -140,7 +140,7 @@ impl Saves {
     /// `prefix` is `<games folder>/.prefixes/<game>`; copies of replaced saves go to `<games folder>/.saves/<product>`.
     pub fn of(prefix: &Path, user: &str, product: u64) -> Saves {
         let games = prefix.parent().and_then(|p| p.parent()).unwrap_or(prefix);
-        Saves { dir: crate::wine::c_drive(prefix).join(crate::ubisoft_play::LAUNCHER_DIR).join("savegames").join(user).join(product.to_string()), state: prefix.join("zest/cloud.json"), copies: games.join(".saves").join(product.to_string()), user: user.into() }
+        Saves { dir: crate::sources::ea_install::c_drive(prefix).join(crate::ubisoft_play::LAUNCHER_DIR).join("savegames").join(user).join(product.to_string()), state: prefix.join("zest/cloud.json"), copies: games.join(".saves").join(product.to_string()), user: user.into() }
     }
     fn known(&self) -> Known {
         let v = std::fs::read_to_string(&self.state).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v["user"] == self.user.as_str()).unwrap_or_default();

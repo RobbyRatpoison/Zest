@@ -19,6 +19,12 @@ pub fn run(helper: &std::path::Path, title: &str, url: &str, done: &serde_json::
 pub fn run_as(helper: &std::path::Path, title: &str, url: &str, done: &serde_json::Value, timeout_secs: u64, user_agent: Option<&str>) -> Result<String, String> { run_ends(helper, title, url, done, timeout_secs, user_agent).map(|(v, _)| v) }
 /// `run_as`, with the moment the sign-in's cookie runs out when the window was asked for one cookie and that cookie has an end.
 pub fn run_ends(helper: &std::path::Path, title: &str, url: &str, done: &serde_json::Value, timeout_secs: u64, user_agent: Option<&str>) -> Result<(String, Option<i64>), String> {
+    // Windows draws the window with Microsoft's WebView2 runtime, which not every Windows 10 PC has
+    #[cfg(windows)]
+    if let Err(e) = crate::winruntime::ensure_webview2(&crate::net::UreqHttp::new()) {
+        crate::net::log(&format!("sign-in window: WebView2 could not be installed: {e}"));
+        return Err("The sign-in window needs Microsoft's WebView2 runtime, which could not be installed. Get it from microsoft.com/edge/webview2, or use Sign in in browser.".into());
+    }
     let mut spec = serde_json::json!({ "title": title, "url": url, "timeout_secs": timeout_secs, "done": done });
     if let Some(ua) = user_agent { spec["user_agent"] = serde_json::json!(ua); }
     let spec = spec.to_string();

@@ -105,6 +105,70 @@ pub(crate) fn extract_checked<R: Read + Seek>(f: &mut R, e: &Entry, dest: &Path,
     Ok(())
 }
 
+/// Compressed files this large are kept as they arrive and unpacked afterwards, so that a stopped download can go on; smaller ones are cheap to fetch again.
+const STAGE: u64 = 32 << 20;
+/// How much room beyond the finished files `extract_resumable` may need for one entry.
+pub(crate) fn staging(e: &Entry) -> u64 { if e.method == 8 && e.comp > STAGE { e.comp } else { 0 } }
+/// The bytes `extract_resumable` already holds in `part`, in unpacked terms (for a progress bar).
+pub(crate) fn held(e: &Entry, part: &Path) -> u64 {
+    if e.method != 0 && staging(e) == 0 { return 0; }
+    let have = std::fs::metadata(part).map_or(0, |m| m.len()); if have > e.comp || e.comp == 0 { 0 } else { (have as u128 * e.size as u128 / e.comp as u128) as u64 }
+}
+/// `extract_checked` for a slow source: what arrived before a stop stays in `part` and is not fetched again (`resume`: it is of the same zip). Stored files, and large
+/// compressed ones, keep the entry's own bytes there. `on` gets the new bytes, unpacked terms, beyond what `held` said; false = stop.
+pub(crate) fn extract_resumable<R: Read + Seek>(f: &mut R, e: &Entry, dest: &Path, part: &Path, resume: bool, on: &dyn Fn(u64) -> bool) -> Result<(), String> {
+    let io = |x: std::io::Error| format!("Could not write {}: {x}", dest.display());
+    if e.method != 0 && staging(e) == 0 { extract_checked(f, e, part, on)?; return std::fs::rename(part, dest).map_err(io); }
+    if e.flags & 1 != 0 { return Err("This zip archive is password protected".into()); }
+    let read = |x: std::io::Error| format!("Could not download {}: {x}", e.name);
+    let mut resume = resume;
+    loop {
+        if let Some(d) = part.parent() { std::fs::create_dir_all(d).map_err(io)?; }
+        let had = if resume { std::fs::metadata(part).map_or(0, |m| m.len()) } else { 0 }; let had = if had > e.comp { 0 } else { had };
+        let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(had == 0).open(part).map_err(io)?; out.seek(SeekFrom::Start(had)).map_err(io)?;
+        if had < e.comp {
+            f.seek(SeekFrom::Start(e.offset)).map_err(read)?;
+            let mut lh = [0u8; 30]; f.read_exact(&mut lh).map_err(read)?;
+            if lh[..4] != [0x50, 0x4b, 0x03, 0x04] { return Err("The zip archive is damaged".into()); }
+            f.seek(SeekFrom::Current((le16(&lh, 26) + le16(&lh, 28)) as i64 + had as i64)).map_err(read)?;
+            let (mut body, mut buf, mut got) = (f.by_ref().take(e.comp - had), vec![0u8; 256 * 1024], had);
+            let unpacked = |n: u64| (n as u128 * e.size as u128 / e.comp.max(1) as u128) as u64;
+            loop {
+                let n = body.read(&mut buf).map_err(read)?;
+                if n == 0 { break; }
+                out.write_all(&buf[..n]).map_err(io)?;
+                let step = unpacked(got + n as u64) - unpacked(got); got += n as u64;
+                if !on(step) { return Err("Cancelled".into()); }
+            }
+            if got != e.comp { return Err(format!("{} did not arrive whole", e.name)); }
+        }
+        drop(out);
+        // checked from the file, so that bytes from an earlier run are checked too
+        let mut full = part.as_os_str().to_os_string(); full.push(".unpacked"); let full = std::path::PathBuf::from(full);
+        let good = (|| -> Result<bool, String> {
+            let raw = std::io::BufReader::new(std::fs::File::open(part).map_err(io)?);
+            let (mut body, mut to): (Box<dyn Read>, Option<std::fs::File>) = if e.method == 8 { (Box::new(flate2::read::DeflateDecoder::new(raw)), Some(std::fs::File::create(&full).map_err(io)?)) } else { (Box::new(raw), None) };
+            let (mut crc, mut buf) = (flate2::Crc::new(), vec![0u8; 256 * 1024]);
+            loop {
+                let n = match body.read(&mut buf) { Ok(n) => n, Err(_) => return Ok(false) };
+                if n == 0 { break; }
+                crc.update(&buf[..n]);
+                if let Some(t) = &mut to { t.write_all(&buf[..n]).map_err(io)?; }
+                if !on(0) { return Err("Cancelled".into()); }
+            }
+            Ok(crc.sum() == e.crc)
+        })();
+        match good {
+            Ok(true) => {
+                if e.method == 8 { std::fs::rename(&full, dest).map_err(io)?; let _ = std::fs::remove_file(part); } else { std::fs::rename(part, dest).map_err(io)?; }
+                return Ok(());
+            }
+            Ok(false) => { let _ = std::fs::remove_file(&full); let _ = std::fs::remove_file(part); if had == 0 { return Err(format!("{} did not arrive intact", e.name)); } resume = false; }   // what was kept was bad: once more, whole
+            Err(x) => { let _ = std::fs::remove_file(&full); return Err(x); }
+        }
+    }
+}
+
 /// The names of the entries in a zip file (directories included as they are written).
 pub fn zip_names(archive: &Path) -> Result<Vec<String>, String> {
     let mut f = std::io::BufReader::new(std::fs::File::open(archive).map_err(|e| format!("Could not open the file: {e}"))?);
@@ -312,5 +376,30 @@ pub fn extract(archive: &Path, dest: &Path, progress: &mut dyn FnMut(u64, u64), 
         None if is_zip_payload(archive) => extract_zip(archive, dest, progress, cancel),
         None if external_formats(&name).is_some() => Err(format!("Unpacking {name} needs bsdtar, 7z or unrar installed")),
         None => Err(format!("Zest cannot unpack {name} yet")),
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    /// A source that fails after `left` bytes, and counts what was read from it.
+    struct Flaky { data: std::io::Cursor<Vec<u8>>, left: usize, read: usize }
+    impl Read for Flaky { fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 { return Err(std::io::Error::other("gone")); }
+        let n = out.len().min(self.left).min(1000); let n = self.data.read(&mut out[..n])?; self.left -= n; self.read += n; Ok(n) } }
+    impl Seek for Flaky { fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> { self.data.seek(to) } }
+    #[test] fn a_stopped_stored_file_goes_on_where_it_was() {
+        let body: Vec<u8> = (0..50_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut z = crate::zipwrite::ZipOut::new(Vec::new()); z.add_bytes("big.bin", &body, false).unwrap(); let zip = z.finish().unwrap();
+        let e = zip_entries(&mut std::io::Cursor::new(zip.clone())).unwrap().remove(0);
+        let d = std::env::temp_dir().join(format!("zest_resume_{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+        let (dest, part) = (d.join("big.bin"), d.join("big.bin.zest-part")); let _ = std::fs::remove_file(&part);
+        let mut f = Flaky { data: std::io::Cursor::new(zip.clone()), left: 20_000, read: 0 };
+        assert!(extract_resumable(&mut f, &e, &dest, &part, true, &|_| true).is_err() && !dest.exists());
+        let had = held(&e, &part); assert!(had > 0 && had < e.size);
+        let mut f = Flaky { data: std::io::Cursor::new(zip), left: usize::MAX, read: 0 };
+        extract_resumable(&mut f, &e, &dest, &part, true, &|_| true).unwrap();
+        assert!(std::fs::read(&dest).unwrap() == body && !part.exists() && f.read < body.len() - had as usize + 200);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

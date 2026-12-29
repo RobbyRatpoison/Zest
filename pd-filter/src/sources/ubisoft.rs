@@ -237,8 +237,10 @@ pub fn open_envelope(env: &Envelope<'_>, key: &[u8]) -> Option<Vec<u8>> {
 impl UbisoftSource {
     pub fn new(http: Arc<dyn Http>, config_dir: PathBuf, db: PathBuf) -> Self { UbisoftSource { http, config_dir, db, renewing: Mutex::new(()) } }
     // ---- the account, and games Zest downloads itself
-    /// Starting a game needs its messages passed out of Wine; on Windows the launcher itself is there, and a Mac has not been tried.
-    const NATIVE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+    /// Where a game's launcher can be stood in for: in a Wine prefix (Linux, Mac), or on a Windows PC without Ubisoft Connect.
+    const NATIVE: bool = cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows"));
+    /// Whether a game Zest downloaded is running: in its own prefix, or on Windows from its folder.
+    fn native_running(&self, g: &GameRef, dir: Option<&Path>) -> bool { if cfg!(windows) { dir.is_some_and(super::ea_play::running_under) } else { crate::wine::prefix_in_use(&self.native_prefix(g.appid)) } }
     fn saved_session(&self) -> Option<Session> { Session::from_json(&serde_json::from_str(&crate::account::plugin_secret_get(&self.config_dir, "ubisoft", "account_session")?).ok()?) }
     fn save_session(&self, s: Option<&Session>) -> Result<(), String> { crate::account::plugin_secret_set(&self.config_dir, "ubisoft", "account_session", s.map(|s| s.to_json().to_string()).as_deref()).map_err(|_| "Could not save the sign-in".to_string()) }
     /// A session good for at least half an hour, renewed first when needed (asks Ubisoft).
@@ -266,9 +268,10 @@ impl UbisoftSource {
     }
     fn native_install(&self, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> {
         let name = &g.name; let prefix = self.native_prefix(g.appid);
-        if crate::wine::prefix_in_use(&prefix) { return Err(format!("{name} is running. Close it first.")); }
+        if cfg!(windows) && crate::ubisoft_play::connect_installed() { return Err("Ubisoft Connect is installed on this PC. Zest only downloads Ubisoft games where it is not: install this one in Ubisoft Connect.".into()); }
+        if self.native_running(g, Self::native_game(g).as_ref().map(|x| x.0.as_path())) { return Err(format!("{name} is running. Close it first.")); }
         if cfg!(target_os = "macos") && crate::wine::resolve_system().is_err() { crate::macwine::install(&*self.http, cancel, &mut |_, detail| progress(&format!("{name}: {detail}"), 0, 0))?; }
-        crate::wine::resolve_system()?;
+        if !cfg!(windows) { crate::wine::resolve_system()?; }
         progress(&format!("{name}: asking Ubisoft for the download"), 0, 0);
         let (o, bytes, m, addresses, owned) = self.build_of(g)?;
         let dir = Self::native_game(g).map(|x| x.0).unwrap_or_else(|| super::folder::install_folder(&self.db, &self.native_dir(), g.appid, &g.name, &g.appname));
@@ -317,8 +320,9 @@ impl UbisoftSource {
         if cfg!(target_os = "linux") && chosen == Some(true) { return self.launch_with_connect(g, dir, &marker); }
         if cfg!(target_os = "linux") && anticheat && chosen.is_none() { return Ok(Launch { action: Action::AskLauncher { separate_saves: false }, record: false }); }
         let prefix = self.native_prefix(g.appid);
-        if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is already running.", g.name)); }
-        crate::wine::resolve_system()?;
+        if cfg!(windows) && crate::ubisoft_play::connect_installed() { return Err("Ubisoft Connect is now installed on this PC. Uninstall it, or install the game again in Ubisoft Connect.".into()); }
+        if self.native_running(g, Some(dir)) { return Err(format!("{} is already running.", g.name)); }
+        if !cfg!(windows) { crate::wine::resolve_system()?; }
         let session = self.session().map_err(UbiErr::text)?;
         let order = crate::ubisoft_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), session };
         let me = super::own_program()?;
@@ -415,6 +419,9 @@ impl LibrarySource for UbisoftSource {
     }
     fn native_install_choice(&self) -> Option<bool> { Self::NATIVE.then(|| self.native_on()) }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ubisoft", "native_install", on) }
+    fn risk_note(&self) -> Option<&'static str> { Some("Ubisoft's terms forbid launchers it has not approved, and Zest is not approved. Your account could be suspended or closed, and you could lose your games and saves. Use this at your own risk.") }
+    fn risk_accepted(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "ubisoft", "risk_accepted") == Some(true) }
+    fn accept_risk(&self) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "ubisoft", "risk_accepted", true) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
     fn launcher_choice(&self, g: &GameRef) -> Option<bool> { crate::installdir::plugin_flag(&self.config_dir, "ubisoft", &Self::choice_key(g)) }
     fn choose_launcher(&self, g: &GameRef, with: bool) -> Result<(), String> {
@@ -503,7 +510,7 @@ impl LibrarySource for UbisoftSource {
         let pid = g.platform_id.trim();
         if pid.is_empty() { return Err("Game has no space ID: try syncing again".into()); }
         if let Some((dir, k)) = Self::native_game(g) {
-            let prefix = self.native_prefix(g.appid); if crate::wine::prefix_in_use(&prefix) { return Err(format!("{} is running. Close it first.", g.name)); }
+            let prefix = self.native_prefix(g.appid); if self.native_running(g, Some(&dir)) { return Err(format!("{} is running. Close it first.", g.name)); }
             let (delete, dir) = (crate::installdir::is_inside(&dir, &self.native_dir()), dir.to_string_lossy().to_string()); let remove = Action::RemoveInstall { delete, dir: dir.clone() }; if !delete || !prefix.is_dir() { return Ok(remove); }
             // nothing of the game stays when its saves are in Ubisoft's cloud and no achievement waits to be sent
             let safe = self.saved_session().is_some_and(|s| crate::ubisoft_cloud::Saves::of(&prefix, &s.user_id, k.product).safe_in_cloud()) && !prefix.join("zest/achievements.json").exists();

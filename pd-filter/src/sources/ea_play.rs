@@ -5,6 +5,7 @@
 //! - the environment the EA App would pass, with a launch token and a one-time code;
 //! - the local "LSX" service games talk to: who is signed in, one-time codes for a game's own servers, Denuvo's token.
 //! No token, code, licence or detail of the PC is ever logged. Checked in December 2026 with games from activation 4.6 to 5.2, one of them in an online match.
+use crate::proc::Hide;
 use super::ea_app::{APP_CLIENT, AUTH_URL, UA};
 use super::ea_install::{bat_quote, command, place_stub, read_marker, run_batch, win_path, Marker, LAUNCHER_WIN};
 use super::ea_manifest::case_insensitive_join;
@@ -90,7 +91,9 @@ pub fn machine_hash(p: &Pc, version: [u16; 3]) -> Option<String> {
     if k == 1 { f.push(p.host.clone()); }
     f.extend([p.bios.clone(), none(&p.bios_serial)]);
     if k <= 2 { f.extend([p.os_date.clone(), p.os_serial.clone()]); }
-    if k >= 2 { f.extend([p.volume.to_lowercase(), if k == 4 { p.gpu.clone() } else { short }, p.vendor.clone()]); }
+    if k >= 2 { // real Windows: EA's library writes the volume's number in capitals (checked against the licenses Dungeon Keeper fetched for itself, 2026-12-29); what matches under Wine stays
+        let volume = if cfg!(windows) { p.volume.to_uppercase() } else { p.volume.to_lowercase() };
+        f.extend([volume, if k == 4 { p.gpu.clone() } else { short }, p.vendor.clone()]); }
     match k { 4 => f.push(format!("{:08X}{:08X}", p.edx, p.eax)), 2 | 3 => f.extend([format!("{:08x}", p.edx), format!("{:08x}", p.ecx)]), _ => {} }
     if k >= 2 { f.push(p.brand.clone()); }
     if f.iter().any(|x| x.is_empty()) { return None; }
@@ -158,7 +161,32 @@ fn read_pc(prefix: &Path) -> Result<Pc, String> {
 
 // ---------------------------------------------------------------- the licence
 
-fn licence_dir(prefix: &Path) -> PathBuf { crate::wine::c_drive(prefix).join("ProgramData/Electronic Arts/EA Services/License") }
+pub(super) fn licence_dir(prefix: &Path) -> PathBuf {
+    let drive = if cfg!(windows) { PathBuf::from("C:\\") } else { crate::wine::c_drive(prefix) };
+    drive.join("ProgramData").join("Electronic Arts").join("EA Services").join("License")
+}
+/// Windows: whether a program from this folder is running.
+pub(super) fn running_under(dir: &Path) -> bool {
+    let q = dir.to_string_lossy().replace('/', "\\").replace('\'', "''");
+    std::process::Command::new("powershell").hidden().args(["-NoProfile", "-NonInteractive", "-Command", &format!("@(Get-Process | Where-Object {{ $_.Path -and $_.Path.StartsWith('{q}\\', 'OrdinalIgnoreCase') }}).Count")])
+        .output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().is_ok_and(|n| n > 0))
+}
+/// Windows: the stand-in launcher beside the game, the game itself with what the EA App would pass, and a wait until nothing from its folder runs.
+#[cfg(windows)]
+fn play_windows(dir: &Path, exe: &Path, args: &str, env: &[(String, String)]) -> Result<Option<i32>, String> {
+    use std::os::windows::process::CommandExt;
+    let mut stub = std::process::Command::new(LAUNCHER_WIN).spawn().map_err(|e| format!("Could not start the stand-in launcher: {e}"))?;
+    let r = std::process::Command::new(exe).raw_arg(args).current_dir(exe.parent().unwrap_or(dir)).envs(env.iter().cloned())
+        // EA's setup marks some games "run as administrator" (Dungeon Keeper), which a plain start refuses (error 740); one in the user's folder needs no such right
+        .env("__COMPAT_LAYER", "RunAsInvoker").spawn().and_then(|mut c| c.wait()).map_err(|e| format!("Could not start the game: {e}"));
+    // the first program can hand over to another and end
+    std::thread::sleep(Duration::from_secs(5));
+    while running_under(dir) { std::thread::sleep(Duration::from_secs(5)); }
+    let _ = stub.kill(); let _ = stub.wait();
+    r.map(|st| st.code())
+}
+#[cfg(not(windows))]
+fn play_windows(_: &Path, _: &Path, _: &str, _: &[(String, String)]) -> Result<Option<i32>, String> { Err("only on Windows".into()) }
 fn xml_field(doc: &str, name: &str) -> String {
     roxmltree::Document::parse(doc).ok().and_then(|d| d.descendants().find(|n| n.is_element() && n.tag_name().name() == name).and_then(|n| n.text()).map(String::from)).unwrap_or_default()
 }
@@ -325,8 +353,12 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
     if let Some(s) = &saves {
         let file = crate::ubisoft_play::choice_file(&prefix); let choice = std::fs::read_to_string(&file).ok().map(|t| t == "here"); let _ = std::fs::remove_file(&file);
         // what goes wrong with saves never keeps a game from starting
+        log(&format!("{}getting cloud saves", crate::cloud_sync::STEP));
         match s.rules().before(&mut s.online(&*http, &o.token), choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => { log(&format!("EA saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) } }
     }
+    // a second copy would find the first one holding the port games expect the EA App on
+    if cfg!(windows) && running_under(&dir) { return Err("This game is already running. Close it first, and any error window it left.".into()); }
+    log(&format!("{}setting up", crate::cloud_sync::STEP));
     place_stub(&prefix)?;
     super::ea_install::physx(&*http, &prefix, &exe)?;
     let act = activation(&dir, &exe);
@@ -337,6 +369,7 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
     if let Some(a) = act {
         let file = licence_dir(&prefix).join(format!("{}.dlf", m.content));
         if !file.is_file() {
+            log(&format!("{}getting the game's license", crate::cloud_sync::STEP));
             let h = hash(a)?;
             let (text, sig) = ask_licence(&*http, &o.token, &m.content, &h, &[])?;
             let b = licence_file(&text, &sig, a.text_signature).ok_or("EA's license could not be read")?;
@@ -359,6 +392,11 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
         ("EAGenericAuthToken", o.token.clone()), ("EALaunchCode", "unavailable".into()), ("EALaunchOwner", "EA".into()), ("EALaunchEAID", o.name.clone()), ("EALaunchEnv", "production".into()), ("EALaunchOfflineMode", "false".into()),
         ("EALsxPort", port.to_string()), ("EARtPLaunchCode", day_code(y, mo, d).to_string()), ("EASecureLaunchTokenTemp", o.pid.clone()), ("EASteamProxyIpcPort", "0".into()), ("OriginSessionKey", session_id()), ("ContentId", m.content.clone()),
         ("EAOnErrorExitRetCode", "1".into()), ("EAConnectionId", m.offer.clone()), ("EALicenseToken", m.offer.clone()), ("EAAccessTokenJWS", o.token.clone()), ("EALaunchUserAuthToken", launch_token)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let code = if cfg!(windows) {
+        log(&format!("EA play: starting {:?}", m.title));
+        log(crate::cloud_sync::STARTED);
+        play_windows(&dir, &exe, &m.args, &env)?
+    } else {
     // the stand-in launcher runs beside the game and is ended after it, so the prefix is free again
     let bat = prefix.join("zest/play.bat");
     let text = format!("@echo off\r\nstart \"\" \"{LAUNCHER_WIN}\"\r\n\"{}\" {}\r\ntaskkill /f /im Origin.exe\r\n", bat_quote(&win_path(&exe)), bat_quote(&m.args));
@@ -368,8 +406,10 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
     let mut a = crate::wine::launch_action_full(Path::new("cmd.exe"), &prefix, &["/d".into(), "/c".into(), win_path(&bat)], exe.parent(), if boxed { &[] } else { &env })?;
     if boxed { a = with_env_file(a, &prefix.join("zest/env"), &env)?; }
     log(&format!("EA play: starting {:?}", m.title));
-    let st = command(&a)?.spawn().and_then(|mut c| c.wait()).map_err(|e| format!("Could not start Wine: {e}"))?;
-    log(&format!("EA play: {:?} ended ({:?})", m.title, st.code()));
+    log(crate::cloud_sync::STARTED);
+    command(&a)?.spawn().and_then(|mut c| c.wait()).map_err(|e| format!("Could not start Wine: {e}"))?.code()
+    };
+    log(&format!("EA play: {:?} ended ({:?})", m.title, code));
     if let Some(s) = &saves {
         // a game can go on after the program that started it
         while crate::wine::prefix_in_use(&prefix) { std::thread::sleep(Duration::from_secs(2)); }
@@ -417,6 +457,7 @@ mod tests {
         let p = Pc { board: "Board Co".into(), bios: "Bios Co".into(), bios_serial: "S-77".into(), os_date: "20261222220000.000000-300".into(), os_serial: "00330-1".into(), gpu: "PCI\\VEN_10DE&DEV_1E87&SUBSYS_1&REV_00\\4&1&0&0".into(),
             volume: volume_serial(" Volume Serial Number is 4300-00AB"), host: "mypc".into(), vendor: "GenuineIntel".into(), brand: "Some CPU @ 3.60GHz".into(), eax: 0x906ea, ecx: 0x7ffafbff, edx: 0xbfebfbff, ..Default::default() };
         for (v, want) in [([4, 6, 0], "9d13c474ac106345871ed01cd2c9d13615eed07b"), ([4, 7, 1], "28fad69a74ae090229ebd50864a73d2d88cf35"), ([4, 11, 1], "1658d45378b3f4172e48d31d31c67b196029fd"), ([5, 2, 21], "ab7310dc3e97add6e077237dd3a50433a8e3f8b8")] {
+            if cfg!(windows) && scheme(v) >= 2 { continue; }   // these were made under Wine: the volume's number is in capitals on Windows
             assert_eq!(machine_hash(&p, v).as_deref(), Some(want), "{v:?}");
         }
         assert!(machine_hash(&Pc { bios: String::new(), ..p }, [5, 2, 21]).is_none(), "nothing is sent when Wine left something out");

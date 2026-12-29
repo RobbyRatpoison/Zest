@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use crate::net::log;
-use crate::sources::ea_install::{bat_quote, command, run_batch, win_path};
+use crate::proc::Hide;
+use crate::sources::ea_install::{bat_quote, c_drive, command, run_admin, run_batch, win_path};
 use crate::ubisoft_account::{In, Out};
 
 const PIPES: &[u8] = include_bytes!("../assets/ubi-pipes.exe");
@@ -127,6 +128,32 @@ pub fn own_registry(m: &crate::ubisoft_install::Manifest, dir: &Path, language: 
 }
 fn write(p: &Path, b: &[u8]) -> Result<(), String> { p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(p, b)).map_err(|e| format!("Could not prepare the game's Wine prefix: {e}")) }
 
+/// Windows: whether Ubisoft Connect itself is on this PC. Zest's files and registry entries would go over its own, and its pipes are the ones the stand-in needs.
+pub fn connect_installed() -> bool {
+    let default = c_drive(Path::new("")).join(LAUNCHER_DIR);
+    let named = registry_on_windows("Software\\Ubisoft\\Launcher\\InstallDir").map(PathBuf::from);
+    named.into_iter().chain([default]).any(|d| ["upc.exe", "UbisoftConnect.exe"].iter().any(|f| d.join(f).is_file()))
+}
+/// Windows: one value of the real registry, `Key\Path\Name` with or without its hive, from either view.
+fn registry_on_windows(key: &str) -> Option<String> {
+    let mut k = key;
+    for hive in ["HKEY_LOCAL_MACHINE\\", "HKEY_CURRENT_USER\\"] { if k.len() > hive.len() && k[..hive.len()].eq_ignore_ascii_case(hive) { k = &k[hive.len()..]; break; } }
+    let (path, name) = k.rsplit_once('\\')?;
+    for (hive, view) in [("HKLM", "/reg:32"), ("HKLM", "/reg:64"), ("HKCU", "/reg:64")] {
+        let Ok(o) = std::process::Command::new("reg").hidden().args(["query", &format!("{hive}\\{path}"), "/v", name, view]).output() else { return None };
+        if let Some(v) = String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty()) { return Some(v); }
+    }
+    None
+}
+/// Windows: what needs administrator rights before a game can start, beside its registry entries: Ubisoft's files in the launcher's folder, and a save folder every user may write.
+fn windows_lines(prefix: &Path) -> Vec<String> {
+    let store = prefix.parent().unwrap_or(prefix).join("ubisoft-files"); let to = c_drive(prefix).join(LAUNCHER_DIR); let saves = to.join("savegames");
+    let mut l = vec![format!("if not exist \"{0}\" mkdir \"{0}\"", win_path(&saves))];
+    l.extend(RUNTIME.iter().map(|f| format!("copy /y \"{}\" \"{}\"", bat_quote(&win_path(&store.join(f))), win_path(&to.join(f)))));
+    l.push(format!("icacls \"{}\" /grant *S-1-5-32-545:(OI)(CI)M", win_path(&saves)));
+    l
+}
+
 /// Has Ubisoft Connect (in `prefix`) see the game at `dir` as installed.
 pub fn tell_connect(prefix: &Path, dir: &Path, ids: &[u64]) -> Result<(), String> {
     let mut t = String::from("Windows Registry Editor Version 5.00\r\n\r\n"); let root = root_of(dir).replace('\\', "\\\\").replace('"', "\\\"");
@@ -155,12 +182,16 @@ pub fn set_up(prefix: &Path, dir: &Path, product: u64, m: &crate::ubisoft_instal
     for (rel, args) in crate::ubisoft_install::setup_steps(m) { lines.push(run(&rel, &args)); }
     if let Some((helper, args, ..)) = &plan.asks { lines.push(run(helper, args)); }
     lines.push(import);
-    let r = run_batch(prefix, &lines, Duration::from_secs(600)).map_err(|e| format!("the game's own setup did not finish: {e}"));
+    if cfg!(windows) { lines.splice(0..0, windows_lines(prefix)); lines.extend(crate::winruntime::install_lines(&crate::net::UreqHttp::new(), dir, &prefix.join("zest/runtimes"))); }
+    let r = run_admin(prefix, &lines, Duration::from_secs(600)).map_err(|e| format!("the game's own setup did not finish: {e}"));
+    // without permission nothing was written: forgotten, so that the next start asks again
+    if cfg!(windows) && r.is_err() { let _ = std::fs::remove_file(&at); }
     if let Some((_, _, exe, args)) = &plan.asks {
-        let reg = load_registry(crate::wine::c_drive(prefix).parent().unwrap_or(prefix));
-        if let Some(e) = registry_value(&reg, exe).filter(|e| !e.is_empty()) {
+        let reg = if cfg!(windows) { Default::default() } else { load_registry(crate::wine::c_drive(prefix).parent().unwrap_or(prefix)) };
+        let value = |k: &str| if cfg!(windows) { registry_on_windows(k) } else { registry_value(&reg, k) };
+        if let Some(e) = value(exe).filter(|e| !e.is_empty()) {
             let e = e.replace('\\', "/"); let root = root_of(dir); let e = if e.to_lowercase().starts_with(&root.to_lowercase()) { e[root.len()..].to_string() } else { e };
-            if let Some(rel) = crate::sources::gog_install::safe_rel(&e) { return Ok(Some((rel, registry_value(&reg, args).unwrap_or_default()))); }
+            if let Some(rel) = crate::sources::gog_install::safe_rel(&e) { return Ok(Some((rel, value(args).unwrap_or_default()))); }
         }
     }
     r.map(|_| None)
@@ -171,7 +202,8 @@ fn root_of(dir: &Path) -> String { format!("{}/", win_path(dir).replace('\\', "/
 /// Puts Ubisoft's own files into the prefix. They come once from Ubisoft's installer, run in a Wine prefix of its own that is deleted again, and are kept in `store`.
 pub fn place_runtime(http: &dyn crate::net::Http, store: &Path, prefix: &Path, cancel: &crate::net::Cancel, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), String> {
     let all = |d: &Path| RUNTIME.iter().all(|f| d.join(f).is_file());
-    let to = crate::wine::c_drive(prefix).join(LAUNCHER_DIR); if all(&to) { return Ok(()); }
+    // on Windows they are copied into the launcher's folder by the setup, which has the rights to
+    let to = c_drive(prefix).join(LAUNCHER_DIR); if all(&to) || (cfg!(windows) && all(store)) { return Ok(()); }
     let io = |e: std::io::Error| format!("Could not save Ubisoft's files: {e}");
     if !all(store) {
         let work = store.with_extension("setup"); let _ = std::fs::remove_dir_all(&work); std::fs::create_dir_all(&work).map_err(io)?;
@@ -179,6 +211,7 @@ pub fn place_runtime(http: &dyn crate::net::Http, store: &Path, prefix: &Path, c
             crate::sources::folder::download(http, cfg.url, &exe, cancel, &mut |a, b| progress("Downloading the files Ubisoft games need", a, b))?;
             if cancel.is_set() { return Err("Cancelled".to_string()); }
             progress("Unpacking the files Ubisoft games need", 0, 0);
+            if cfg!(windows) { return runtime_on_windows(&exe, &work, store); }
             let pfx = work.join("prefix"); run_batch(&pfx, &[format!("\"{}\" /S", bat_quote(&win_path(&exe)))], Duration::from_secs(300))?;
             let from = crate::wine::c_drive(&pfx).join(LAUNCHER_DIR);
             if let Some(f) = RUNTIME.iter().find(|f| !from.join(f).is_file()) { return Err(format!("Ubisoft's installer did not bring {f}.")); }
@@ -186,7 +219,20 @@ pub fn place_runtime(http: &dyn crate::net::Http, store: &Path, prefix: &Path, c
         let _ = std::fs::remove_dir_all(&work); r?;
         log("Ubisoft install: the files games need came from Ubisoft's installer");
     }
+    if cfg!(windows) { return Ok(()); }
     std::fs::create_dir_all(&to).map_err(io)?; for f in RUNTIME { std::fs::copy(store.join(f), to.join(f)).map_err(io)?; } Ok(())
+}
+/// Windows has no throwaway prefix: Ubisoft's installer runs into a folder of Zest's, the files are taken, and its own uninstaller removes it again. One permission prompt.
+/// Only reached when Ubisoft Connect is not installed (`connect_installed`), so what it closes and removes is what it just brought.
+fn runtime_on_windows(installer: &Path, work: &Path, store: &Path) -> Result<(), String> {
+    let at = work.join("connect"); std::fs::create_dir_all(store).map_err(|e| format!("Could not save Ubisoft's files: {e}"))?;
+    let q = |p: &Path| format!("\"{}\"", bat_quote(&win_path(p)));
+    // `/D=` and `_?=` take the rest of the line, unquoted
+    let mut lines = vec![format!("{} /S /D={}", q(installer), bat_quote(&win_path(&at))), "taskkill /f /im upc.exe /im UbisoftConnect.exe >nul 2>&1".into()];
+    lines.extend(RUNTIME.iter().map(|f| format!("copy /y {} {}", q(&at.join(f)), q(&store.join(f)))));
+    lines.push(format!("if exist {} {} /S _?={}", q(&at.join("Uninstall.exe")), q(&at.join("Uninstall.exe")), bat_quote(&win_path(&at))));
+    run_admin(work, &lines, Duration::from_secs(600))?;
+    match RUNTIME.iter().find(|f| !store.join(f).is_file()) { Some(f) => Err(format!("Ubisoft's installer did not bring {f}.")), None => Ok(()) }
 }
 
 /// What `zest --ubi-play` gets, in the environment.
@@ -205,6 +251,7 @@ pub fn play(o: Order) -> Result<Option<crate::ubisoft_cloud::Differ>, String> {
     let again = "Install the game again."; let k = crate::ubisoft_install::read_marker(&dir).ok_or(format!("This game's folder is missing what Zest wrote when it installed it. {again}"))?;
     let m = crate::ubisoft_install::kept_manifest(&dir).ok_or(format!("This game's folder is missing what Zest wrote when it installed it. {again}"))?;
     if !dir.join(&k.exe).is_file() { return Err(format!("{} is missing from the game folder. {again}", k.exe)); }
+    log(&format!("{}signing in to Ubisoft", crate::cloud_sync::STEP));
     let (g, all, ticket) = (|| { let (mut d, mut own, l) = ua::open_owned(&o.session)?;
         let g = l.iter().find(|g| g.product == k.product).cloned().ok_or(ua::UbiErr::Other("Ubisoft says this account does not own the game.".into()))?; let t = ua::game_ticket(&mut d, &mut own, &o.session, g.uplay)?; Ok((g, l, t)) })().map_err(ua::UbiErr::text)?;
     let desk = Desk { product: k.product, owned: items(&all), user_id: o.session.user_id.clone(), name: o.session.name.clone(), ticket,
@@ -214,6 +261,7 @@ pub fn play(o: Order) -> Result<Option<crate::ubisoft_cloud::Differ>, String> {
     // saves: what goes wrong here never keeps a game from starting
     let (http, prefix) = (crate::net::UreqHttp::new(), PathBuf::from(&o.prefix)); let saves = crate::ubisoft_cloud::Saves::of(&prefix, &o.session.user_id, k.product); let mut cloud = crate::ubisoft_cloud::Online::new(&http, o.session.clone(), k.product);
     let choice = std::fs::read_to_string(choice_file(&prefix)).ok().map(|t| t == "here"); let _ = std::fs::remove_file(choice_file(&prefix));
+    log(&format!("{}getting cloud saves", crate::cloud_sync::STEP));
     match saves.before(&mut cloud, choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => { log(&format!("Ubisoft saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) } }
     let activation = crate::ubisoft_denuvo::Activation::of(&o.session, k.product, Path::new(&o.prefix)); let desk = Desk { activation: Some(activation.clone()), ..desk };
     let registry = own_registry(&m, &dir, crate::ubisoft_install::LANGUAGE);
@@ -230,14 +278,18 @@ pub struct Start { pub desk: Desk, pub dir: PathBuf, pub prefix: PathBuf, pub ar
 /// Starts the game and answers it until it ends.
 pub fn run(s: Start) -> Result<(), String> {
     let (dir, prefix) = (&s.dir, &s.prefix);
-    let c = crate::wine::c_drive(prefix).join(LAUNCHER_DIR);
-    if let Some(f) = RUNTIME.iter().find(|f| !c.join(f).is_file()) { return Err(format!("Ubisoft's own file {f} is missing from the game's prefix.")); }
+    let c = c_drive(prefix).join(LAUNCHER_DIR);
+    // Windows: another game's removal or an installer may have taken them: put back below
+    let missing = RUNTIME.iter().find(|f| !c.join(f).is_file());
+    if let Some(f) = missing.filter(|_| !cfg!(windows)) { return Err(format!("Ubisoft's own file {f} is missing from the game's prefix.")); }
+    log(&format!("{}setting up", crate::cloud_sync::STEP));
     let reg = registry_file(s.desk.product, &s.desk.root, &s.registry); let at = prefix.join("zest/ubisoft.reg");
-    if std::fs::read(&at).ok().as_deref() != Some(&reg) {
+    if std::fs::read(&at).ok().as_deref() != Some(&reg) || (cfg!(windows) && missing.is_some()) {
         write(&at, &reg)?;
-        if let Err(e) = run_batch(prefix, &[format!("regedit /S \"{}\"", bat_quote(&win_path(&at)))], Duration::from_secs(180)) { let _ = std::fs::remove_file(&at); return Err(format!("Could not prepare the game's Wine prefix: {e}")); }
+        let mut lines = vec![format!("regedit /S \"{}\"", bat_quote(&win_path(&at)))]; if cfg!(windows) { lines.extend(windows_lines(prefix)); }
+        if let Err(e) = run_admin(prefix, &lines, Duration::from_secs(180)) { let _ = std::fs::remove_file(&at); return Err(format!("Could not prepare the game's Wine prefix: {e}")); }
     }
-    let saves = crate::wine::c_drive(prefix).join(s.desk.saves().trim_start_matches("C:/")); std::fs::create_dir_all(&saves).map_err(|e| format!("Could not make the save folder: {e}"))?;
+    let saves = c_drive(prefix).join(s.desk.saves().trim_start_matches("C:/")); std::fs::create_dir_all(&saves).map_err(|e| format!("Could not make the save folder: {e}"))?;
     let helper = prefix.join("zest/ubi-pipes.exe"); if std::fs::read(&helper).ok().as_deref() != Some(PIPES) { write(&helper, PIPES)?; }
     let l = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("Could not open the local service the game needs: {e}"))?;
     let port = l.local_addr().map_err(|e| e.to_string())?.port();
@@ -248,10 +300,19 @@ pub fn run(s: Start) -> Result<(), String> {
     let mut args = vec![format!("{}{}", win_path(dir), format!("\\{}", desk.exe).replace('/', "\\")), win_path(&dir.join(&desk.folder)).trim_end_matches('\\').to_string()]; if !s.args.is_empty() { args.push(s.args); }
     let mut env = vec![("ZEST_UBI_PORT".to_string(), port.to_string()), ("ZEST_UBI_KEY".into(), key)];
     env.extend(anticheat_runtimes(dir).0);
+    if cfg!(windows) {
+        log(&format!("Ubisoft play: starting product {}", desk.product));
+        log(crate::cloud_sync::STARTED);
+        // a game marked "run as administrator" would be refused by a plain start (as with EA's, see ea_play)
+        let st = std::process::Command::new(&helper).hidden().args(&args).envs(env).env("__COMPAT_LAYER", "RunAsInvoker").current_dir(dir).status().map_err(|e| format!("Could not start the game: {e}"))?;
+        log(&format!("Ubisoft play: product {} ended ({:?})", desk.product, st.code()));
+        return match st.code() { Some(91) => Err("The game could not be answered. Close Ubisoft Connect and any other Ubisoft game, then try again.".into()), Some(92) => Err("Windows would not start the game.".into()), _ => Ok(()) };
+    }
     // out of a Flatpak the environment would be on a command line every user of the PC can read
     let boxed = crate::sandbox::in_flatpak(); let mut a = crate::wine::launch_action_full(&helper, prefix, &args, Some(dir), if boxed { &[] } else { &env })?;
     if boxed { a = crate::sources::ea_play::with_env_file(a, &prefix.join("zest/env"), &env)?; }
     log(&format!("Ubisoft play: starting product {}", desk.product));
+    log(crate::cloud_sync::STARTED);
     let st = command(&a)?.spawn().and_then(|mut c| c.wait()).map_err(|e| format!("Could not start Wine: {e}"))?;
     log(&format!("Ubisoft play: product {} ended ({:?})", desk.product, st.code())); Ok(())
 }

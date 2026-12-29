@@ -355,6 +355,12 @@ pub fn bulk_art(db: std::path::PathBuf, art: Arc<crate::artclient::Art>, orders:
     run_pool(queue, PoolCfg { name: "bulk_art", workers: 3, gap: Duration::from_millis(800), policy }, cancel, process, Arc::new(|a| *a), on_event)
 }
 
+/// Never filled in, but the first pass of a batch already read their store page (a batch that was cut off): the first pass is not asked for them again.
+pub fn core_done(conn: &Connection) -> std::collections::HashSet<i64> {
+    conn.prepare("SELECT appid FROM games WHERE name_from_store = 1 AND (meta_fetched IS NULL OR meta_fetched IN ('', '0'))")
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, i64>(0)).map(|r| r.flatten().collect())).unwrap_or_default()
+}
+
 /// The games of `appids` a "new games" job has not done yet, in the given order: its stamp column (`art_fetched`, `protondb_fetched`, `hltb_fetched`) is
 /// empty. A restart rebuilds these jobs from the games never filled in; without this every cover, rating and match done before the quit was fetched again.
 pub fn not_done(conn: &Connection, stamp: &str, appids: &[i64]) -> Vec<i64> {
@@ -368,6 +374,12 @@ pub fn not_done(conn: &Connection, stamp: &str, appids: &[i64]) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn the_first_pass_is_not_repeated_for_a_batch_that_was_cut_off() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE games (appid INTEGER PRIMARY KEY, name_from_store INTEGER, meta_fetched TEXT);
+            INSERT INTO games VALUES (1, 1, '0'), (2, 0, '0'), (3, 1, '2026-12-01'), (4, NULL, NULL);").unwrap();
+        assert_eq!(core_done(&c), std::collections::HashSet::from([1]), "a filled game asked for again is read again");
+    }
     #[test] fn a_restarted_new_games_job_skips_what_it_already_did() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE games (appid INTEGER PRIMARY KEY, art_fetched TEXT, protondb_fetched TEXT, hltb_fetched TEXT);

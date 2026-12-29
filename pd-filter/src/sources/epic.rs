@@ -324,9 +324,17 @@ impl EpicSource {
         if ns.is_empty() || cid.is_empty() || app.is_empty() { return Err(format!("{} is missing Epic's ids; sync the Epic library again", g.name)); }
         Ok((ns, cid, app))
     }
-    /// Does Zest download Epic games itself (Plugins dialog, opt-in) instead of handing them to Epic's launcher?
-    /// Does Zest download Epic games itself? The user's choice; until one is made, yes on Linux and macOS (Epic's launcher only runs through Wine there), no on Windows.
-    fn native_on(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "epic_games", "native_install").unwrap_or(!cfg!(windows)) }
+    /// Does Zest download Epic games itself instead of handing them to Epic's launcher? Only when chosen (Game Sources).
+    fn native_on(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "epic_games", "native_install").unwrap_or(false) }
+    /// Until v2026.12.9 this was on by itself outside Windows. Whoever has a game Zest downloaded and never chose keeps it on (run once per start; a choice, once written, stays).
+    pub fn settle_native_default(&self) {
+        if cfg!(windows) || crate::installdir::plugin_flag(&self.config_dir, "epic_games", "native_install").is_some() { return; }
+        let ours = |d: &std::path::Path| std::fs::read_dir(d).into_iter().flatten().flatten().any(|f| f.file_name().to_string_lossy().starts_with(".zest-epic"));
+        let in_folder = std::fs::read_dir(self.native_dir()).into_iter().flatten().flatten().any(|d| ours(&d.path()));
+        let in_library = || rusqlite::Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok().is_some_and(|c|
+            c.prepare("SELECT install_path FROM games WHERE platform = 'epic_games' AND install_path IS NOT NULL AND install_path != ''").and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().any(|p| ours(std::path::Path::new(&p))))).unwrap_or(false));
+        if in_folder || in_library() { if let Err(e) = self.set_native_install(true) { log(&format!("Epic: the download choice was not saved: {e}")); } }
+    }
     fn native_dir(&self) -> PathBuf { crate::installdir::games_dir(&self.config_dir, "epic_games", crate::installdir::default_dir("Epic Games", "Epic Games")) }
     fn native_prefix(&self, appid: i64) -> PathBuf { self.native_dir().join(".prefixes").join(appid.to_string()) }
     /// The marker of a game Zest downloaded, when the game's folder has one.
@@ -490,7 +498,7 @@ impl EpicSource {
     /// Hands a launcher link to the system: Windows and macOS open it; on Linux the launcher runs in its Wine prefix, which takes the link through `wine start`.
     fn send(&self, url: String) -> Result<Action, String> {
         if !cfg!(target_os = "linux") { return Ok(Action::OpenUrl(url)); }
-        let prefix = super::rockstar::prefix_setting(&self.config_dir, "epic_games").ok_or("Epic launcher not set up. Install it in Game Sources (INSTALL LAUNCHER) or give its Wine prefix.")?;
+        let prefix = super::rockstar::prefix_setting(&self.config_dir, "epic_games").ok_or("Epic launcher not set up. In Game Sources, install it (INSTALL LAUNCHER) or turn on \"Download games with Zest\".")?;
         // a live launcher takes the link itself; winegstreamer is switched off as PlayDate does (it crashes the launcher's web view)
         crate::wine::protocol_action(&url, &prefix, false, &[("WINEDLLOVERRIDES", "winegstreamer=")], &|_| None)
     }
@@ -699,6 +707,9 @@ impl LibrarySource for EpicSource {
         Ok(Some(super::GameUpdate { from: s("build_version"), to: build.build_version, bytes }))
     }
     fn set_native_install(&self, on: bool) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "epic_games", "native_install", on) }
+    fn risk_note(&self) -> Option<&'static str> { Some("Epic has not approved Zest. Use this at your own risk.") }
+    fn risk_accepted(&self) -> bool { crate::installdir::plugin_flag(&self.config_dir, "epic_games", "risk_accepted") == Some(true) }
+    fn accept_risk(&self) -> Result<(), String> { crate::installdir::set_plugin_flag(&self.config_dir, "epic_games", "risk_accepted", true) }
     fn games_dir(&self) -> Option<PathBuf> { self.native_on().then(|| self.native_dir()) }
     fn has_dlc(&self, g: &GameRef) -> bool { if g.installed { Self::native_marker(g).is_some() } else { self.native_on() } }
     fn dlc_offers(&self, g: &GameRef) -> Result<Vec<DlcOffer>, String> {
@@ -1368,7 +1379,12 @@ mod behaviour {
     }
     #[test] fn zest_downloads_starts_and_removes_a_game_itself() {
         let (s, site, d) = setup("native", site(), true);
-        assert_eq!((s.caps().install, s.games_dir(), s.native_install_choice()), (!cfg!(windows), (!cfg!(windows)).then(|| s.native_dir()), Some(!cfg!(windows))), "on by itself except on Windows");
+        assert_eq!((s.caps().install, s.games_dir(), s.native_install_choice(), s.risk_accepted()), (false, None, Some(false), false), "off until chosen");
+        crate::installdir::set_games_dir(&d, "epic_games", &d.join("Own").to_string_lossy()).unwrap();
+        s.settle_native_default(); assert_eq!(s.native_install_choice(), Some(false), "nothing downloaded: still off");
+        std::fs::create_dir_all(s.native_dir().join("Game")).unwrap(); std::fs::write(s.native_dir().join("Game/.zest-epic.json"), "{}").unwrap();
+        s.settle_native_default(); assert_eq!(s.native_install_choice(), Some(!cfg!(windows)), "a game Zest downloaded keeps it on");
+        s.accept_risk().unwrap(); assert!(s.risk_accepted());
         s.set_native_install(false).unwrap();
         assert_eq!((s.caps().install, s.games_dir(), s.native_install_choice()), (false, None, Some(false)), "a choice to leave it off is kept");
         s.set_native_install(true).unwrap();

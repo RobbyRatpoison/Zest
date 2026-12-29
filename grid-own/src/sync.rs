@@ -19,6 +19,11 @@ pub struct SyncJob {
     pending: Option<(PathBuf, u64)>,
     progress: pd_filter::pending_jobs::Progress,
     saved_at: Instant,
+    /// Cancel keeps what is left (not for installs: a cancel deletes their files), and whether the job came from the queue.
+    holds: bool,
+    auto: bool,
+    /// The store this job syncs ("steam" for the Steam sync): its held jobs continue when it ends.
+    pub synced: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,6 +48,15 @@ pub struct Params { pub kind: Kind, pub meta: bool, pub cheevo: bool, pub art_ki
 /// `pending`: the job's entry when it was recorded already (queued, or continued from the last run); None records it here if its kind continues after a restart.
 pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pending: Option<u64>, ctx: egui::Context) -> Result<SyncJob, String> {
     if appids.is_empty() { return Err("Nothing to re-scrape".into()); }
+    let holds = !matches!(p.kind, Kind::PluginInstall | Kind::PluginSync);
+    let auto = pending.is_some();
+    let (mut appids, mut asked) = (appids, None);
+    if !auto && holds {
+        if let Some(left) = p.kind.resume_name().and_then(|n| pd_filter::pending_jobs::continue_asked(&p.db, n, &appids)) {
+            pd_filter::net::log(&format!("{label}: continuing where it was cancelled ({} of {} game(s) left)", left.len(), appids.len()));
+            asked = Some(std::mem::replace(&mut appids, left));
+        }
+    }
     let acct = pd_filter::account::load_account(&p.root);
     let creds = acct.map(|a| Creds { api_key: a.api_key, steam_id: a.steam_id });
     let steam = Arc::new(Steam::new(Arc::new(UreqHttp::new()), creds, p.half_trust));
@@ -56,6 +70,8 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pend
     // a store sync is one task: its entry names the store, not games
     let listed: Vec<i64> = if p.kind == Kind::PluginSync { vec![] } else { appids.clone() };
     let pending = p.kind.resume_name().map(|name| (p.db.clone(), pending.unwrap_or_else(|| if p.kind == Kind::PluginInstall { record_install(&p.db, label, p.plugin_platform.as_deref(), listed[0]) } else { pd_filter::pending_jobs::add(&p.db, name, label, p.plugin_platform.as_deref(), &listed) })));
+    if let (Some((db, id)), Some(a)) = (&pending, &asked) { pd_filter::pending_jobs::set_asked(db, *id, a); }
+    let synced = match p.kind { Kind::Populate => Some("steam".to_string()), Kind::PluginSync => p.plugin_platform.clone(), _ => None };
     let progress = pd_filter::pending_jobs::Progress::new(&listed, if two_pass { 2 } else { 1 });
     let (c2, tx2, db) = (cancel.clone(), tx.clone(), p.db.clone());
     let (promote, downgrade, p_kind, hltb_threshold, root) = (p.promote, p.downgrade, p.kind, p.hltb_threshold, p.root.clone());
@@ -181,7 +197,12 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pend
             appinfo: { let ai = ai.clone(); Arc::new(move |id| ai.get(&id).map(|a| AppinfoDates { original: a.original_release_date, steam: a.steam_release_date }).unwrap_or_default()) }, today: today.clone() };
         // a batch is done in two passes: first every game's core store fields (the card gets its name, developer, genres, date and description), then reviews, tags and achievements
         let counts = if two_pass {
-            let c1 = jobs::bulk_rescrape(make(jobs::Phase::Core), appids.clone(), c2.clone(), cb.clone());
+            // a batch cut off (cancelled, quit) goes on: games whose first pass is done only count it
+            let read = rusqlite::Connection::open(&db).map(|c| jobs::core_done(&c)).unwrap_or_default();
+            let (skip, core): (Vec<i64>, Vec<i64>) = appids.iter().partition(|a| read.contains(a));
+            if !skip.is_empty() { pd_filter::net::log(&format!("first pass already done for {} of {} game(s)", skip.len(), appids.len())); }
+            for appid in skip { cb(Event::Done { appid, total: appids.len() }); }
+            let c1 = jobs::bulk_rescrape(make(jobs::Phase::Core), core, c2.clone(), cb.clone());
             if c1.cancelled || c1.aborted { c1 } else {
                 let c2n = jobs::bulk_rescrape(make(jobs::Phase::Rest), appids, c2, cb);
                 jobs::Counts { done: c2n.done, failed: c1.failed + c2n.failed, aborted: c2n.aborted, cancelled: c2n.cancelled }
@@ -191,7 +212,7 @@ pub fn start(p: Params, appids: Vec<i64>, label: &str, target: Option<i64>, pend
         let _ = tx2.send(Msg::End(counts)); ctx.request_repaint();
     });
     drop(tx);
-    Ok(SyncJob { cancel, rx, label: label.into(), total, done: 0, failed: 0, wait: None, target, pending, progress, saved_at: Instant::now() })
+    Ok(SyncJob { cancel, rx, label: label.into(), total, done: 0, failed: 0, wait: None, target, pending, progress, saved_at: Instant::now(), holds, auto, synced })
 }
 
 /// One job waiting for the running one to end.
@@ -230,6 +251,8 @@ impl JobQueue {
         if kind == Kind::PluginInstall { for a in &appids { pd_filter::sources::restore_picks(*a, &e.picks); } }
         self.items.push(Queued { ctx, kind, appids, label: e.label, platform: e.platform, pending: Some(e.id) });
     }
+    /// The games already waiting in jobs of this kind.
+    pub fn waiting(&self, kind: Kind) -> std::collections::HashSet<i64> { self.items.iter().filter(|q| q.kind == kind).flat_map(|q| q.appids.iter().copied()).collect() }
     pub fn first_kind(&self) -> Option<Kind> { self.items.first().map(|q| q.kind) }
     pub fn take_first(&mut self) -> Option<Queued> { (!self.items.is_empty()).then(|| self.items.remove(0)) }
     pub fn is_empty(&self) -> bool { self.items.is_empty() }
@@ -245,9 +268,11 @@ impl SyncJob {
                 Msg::Ev(Event::Failed { appid, .. }) => { self.failed += 1; self.wait = None; self.progress.finished(appid); }
                 Msg::Ev(Event::RateLimit(w)) => self.wait = Some((w, Instant::now())),
                 Msg::End(c) => {
-                    // finished or cancelled: not continued. Gave up (a rate limit that never cleared): what is left is tried again at the next start.
+                    // finished: not continued. Cancelled: held (`pending_jobs::hold`). Gave up (a rate limit that never cleared): what is left is tried again at the next start.
                     if let Some((db, id)) = self.pending.take() {
-                        if c.aborted && !c.cancelled { pd_filter::pending_jobs::set_remaining(&db, id, self.progress.left()); } else { pd_filter::pending_jobs::remove(&db, id); }
+                        if c.cancelled && self.holds { pd_filter::pending_jobs::hold(&db, id, self.progress.left(), self.auto); }
+                        else if c.aborted && !c.cancelled { pd_filter::pending_jobs::set_remaining(&db, id, self.progress.left()); }
+                        else { pd_filter::pending_jobs::remove(&db, id); }
                     }
                     return Some(c);
                 }
@@ -268,7 +293,8 @@ impl SyncJob {
     pub fn text(&self) -> String {
         let n = self.done + self.failed;
         let act = pd_filter::net::activity();
-        if !act.is_empty() && self.wait.is_none() { return format!("{}  \u{b7}  {act}", self.label); }
+        // an install's own progress names the game ("Downloading X: 3 of 9 GB"): the job's "Installing X" before it would only say it twice
+        if !act.is_empty() && self.wait.is_none() { return match self.label.strip_prefix("Installing ") { Some(game) if act.contains(game) => act, _ => format!("{}  \u{b7}  {act}", self.label) }; }
         match &self.wait {
             Some((w, at)) => { let left = (w.delay_secs - at.elapsed().as_secs_f64()).max(0.0); format!("{} {n}/{}: Steam is rate-limiting, waiting {:.0}s (attempt {}/{})", self.label, self.total, left, w.attempt, w.of) }
             None if self.total == 0 => self.label.clone(),
@@ -370,7 +396,7 @@ fn run_plugin_sync(sources: &pd_filter::sources::Registry, platform: &str, db: &
     if r.is_err() { c.failed = 1; cb(Event::Failed { appid: 0, total: 0 }); }
     let merged = if r.is_ok() { tidy_same_store(&mut conn, platform, root) } else { 0 };
     if merged > 0 { pd_filter::net::set_note(&format!("{merged} same-store duplicate{} merged", if merged == 1 { "" } else { "s" })); }
-    if c.failed == 0 { after_import(src, &cx, &conn, platform, &new_ids, root, db, today, cancel); }
+    if c.failed == 0 || cancel.is_set() { after_import(src, &cx, &conn, platform, &new_ids, root, db, today, cancel); }
     c
 }
 
@@ -389,12 +415,16 @@ pub fn take_plugin_new() -> Vec<i64> { PLUGIN_NEW.lock().map(|mut g| std::mem::t
 fn after_import(src: &Arc<dyn pd_filter::sources::LibrarySource>, cx: &pd_filter::sources::SourceCtx, conn: &rusqlite::Connection, platform: &str, new_ids: &[i64], root: &Path, db: &Path, today: &str, cancel: &Cancel) {
     if !new_ids.is_empty() { if let Ok(mut g) = PLUGIN_NEW.lock() { g.extend_from_slice(new_ids); } }
     // the follow-up steps for the new games are recorded first: cut off by a quit, they continue at the next start as ordinary jobs (the next sync would not treat
-    // these games as new, so nothing else would ever fill them in). Each entry goes when its step ends; a cancelled sync drops them all.
+    // these games as new, so nothing else would ever fill them in). Each entry goes when its step ends; a cancel keeps what was left, on hold for this store's next sync.
     let record = |kind: Kind, label: &str| (!new_ids.is_empty()).then(|| pd_filter::pending_jobs::add(db, kind.resume_name().unwrap_or_default(), label, None, new_ids));
     let enrich_id = if src.enrich_new() { record(Kind::Rescrape, "Filling in the added games") } else { None };
     let art_id = record(Kind::Art, "Art for the added games");
     let fill_id = record(Kind::Backfill, "Looking up the added games");
-    let done = |id: Option<u64>| if let Some(id) = id { pd_filter::pending_jobs::remove(db, id); };
+    let settle = |id: Option<u64>, finished: &std::collections::HashSet<i64>| if let Some(id) = id {
+        if cancel.is_set() { pd_filter::pending_jobs::hold(db, id, &new_ids.iter().copied().filter(|a| !finished.contains(a)).collect::<Vec<_>>(), true); }
+        else { pd_filter::pending_jobs::remove(db, id); }
+    };
+    let (mut enriched, art_done, fill_done) = (std::collections::HashSet::new(), Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())), Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())));
     if src.enrich_new() && !new_ids.is_empty() && !cancel.is_set() {
         for (i, appid) in new_ids.iter().enumerate() {
             if cancel.is_set() { break; }
@@ -403,21 +433,22 @@ fn after_import(src: &Arc<dyn pd_filter::sources::LibrarySource>, cx: &pd_filter
             let Ok((name, platform_id, slug, appname)) = row else { continue };
             let g = pd_filter::sources::GameRef { appid: *appid, name, platform: platform.to_string(), platform_id, slug, appname, ..Default::default() };
             if let Ok(Some(u)) = src.rescrape(cx, &g) { if jobs::apply(conn, *appid, &u).is_ok() { library_grew(); } }
+            enriched.insert(*appid);
         }
         pd_filter::net::set_activity("");
     }
-    done(enrich_id);
     if !new_ids.is_empty() && !cancel.is_set() {
         // each step shows its count on the status line, like the HLTB job does
-        let progress = |what: &'static str, label: String| -> Arc<dyn Fn(Event) + Send + Sync> {
+        let progress = |what: &'static str, label: String, finished: Arc<std::sync::Mutex<std::collections::HashSet<i64>>>| -> Arc<dyn Fn(Event) + Send + Sync> {
             let n = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let total = new_ids.len();
             Arc::new(move |e| if matches!(e, Event::Done { .. } | Event::Failed { .. }) {
+                if let Event::Done { appid, .. } | Event::Failed { appid, .. } = &e { if let Ok(mut f) = finished.lock() { f.insert(*appid); } }
                 if matches!(e, Event::Done { .. }) { library_grew(); }   // a cover or details arrived: shown while the rest still runs
                 let i = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 pd_filter::net::set_activity(&format!("{label}: {what} ({}/{total})", i.min(total)));
             })
         };
-        let (art_cb, fill_cb) = (progress("covers for new games", src.label().to_string()), progress("looking up details of new games (PCGamingWiki, Steam)", src.label().to_string()));
+        let (art_cb, fill_cb) = (progress("covers for new games", src.label().to_string(), art_done.clone()), progress("looking up details of new games (PCGamingWiki, Steam)", src.label().to_string(), fill_done.clone()));
         pd_filter::net::set_activity(&format!("{}: covers for new games (0/{})", src.label(), new_ids.len()));
         let http2: Arc<dyn pd_filter::net::Http> = Arc::new(UreqHttp::new());
         let st2 = cx.steam.clone(); let ai2 = cx.appinfo.clone();
@@ -426,12 +457,12 @@ fn after_import(src: &Arc<dyn pd_filter::sources::LibrarySource>, cx: &pd_filter
         let has_store = src.caps().art;
         let orders: Arc<dyn Fn(i64, pd_filter::artclient::Kind) -> (Option<Vec<String>>, bool) + Send + Sync> = Arc::new(move |_, k| (grid_core::art::source_order(k.name(), has_store, None, None), k != pd_filter::artclient::Kind::Icon));
         jobs::bulk_art(db.to_path_buf(), art, orders, vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], "auto".into(), today.to_string(), new_ids.to_vec(), cancel.clone(), art_cb, None);
-        done(art_id);
         jobs::bulk_backfill(db.to_path_buf(), st2, http2, Arc::new(pd_filter::sources::Registry::builtin_with(root, db)), Arc::new(move |id| ai2(id)), today.to_string(), new_ids.to_vec(), std::time::Duration::from_millis(300), cancel.clone(), fill_cb);
         pd_filter::net::set_activity("");
     }
-    // whatever did not run (a cancelled sync) is not continued either
-    done(art_id); done(fill_id);
+    settle(enrich_id, &enriched);
+    settle(art_id, &art_done.lock().map(|f| f.clone()).unwrap_or_default());
+    settle(fill_id, &fill_done.lock().map(|f| f.clone()).unwrap_or_default());
 }
 
 /// A store's download-and-unpack for one game: progress goes to the status line, the result to the database (installed, folder, chosen executable) and a note for the app to show.

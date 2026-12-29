@@ -30,6 +30,9 @@ fn sums(f: &Files) -> BTreeMap<String, String> { f.iter().map(|(k, b)| (k.clone(
 /// What a launch helper writes, on a line of its own after the log line with the reason, when saves could not be brought down or sent up: the app pops it up.
 pub const NOT_FETCHED: &str = "zest-saves-not-fetched";
 pub const NOT_SENT: &str = "zest-saves-not-sent";
+/// The same way, what a start is doing (the words after it are shown in the menu), and that the game's own program is being started now.
+pub const STEP: &str = "zest-step: ";
+pub const STARTED: &str = "zest-started";
 
 pub struct Rules<'a> { /// The store's name, for the log.
     pub who: &'static str, pub place: &'a dyn Place, /// What was the same on both sides last time.

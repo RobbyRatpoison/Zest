@@ -386,11 +386,15 @@ struct HomeState {
     update_ask: Option<(i64, String, pd_filter::sources::GameUpdate)>,
     /// A game that did not start because its saves changed both here and in the store's cloud (filled by the thread that reads its process), then the question on screen.
     saves_slot: Arc<std::sync::Mutex<Option<(i64, i64, i64)>>>,
+    /// Games on their way up, from the press of Play until a little after their program starts: the menu says what each is doing, and Play does not start one twice.
+    starting: Starting,
     saves_ask: Option<(i64, String, i64, i64)>,
     /// With or without the store's launcher: (game, name, its saves would not be shared).
     launcher_ask: Option<(i64, String, bool)>,
     /// An uninstall waiting for the person's yes: (game, name, what is asked), then the game they said yes to.
     uninstall_ask: Option<(i64, String, String)>,
+    /// A store's risk waiting to be accepted: (store, what accepting does: None = ticks "Download games with Zest", Some(game, action) = goes on with that).
+    risk_ask: Option<(String, Option<(i64, &'static str)>)>,
     uninstall_ok: Option<i64>,
     exe_pick: Option<(i64, String, bool, Vec<String>)>,   // the user picks the program for a game: (game, name, launch it afterwards, candidates)
     pick: pick_page::PickState,
@@ -458,6 +462,7 @@ fn load_sources(root: &std::path::Path) -> (std::sync::Arc<pd_filter::sources::R
     let mut reg = pd_filter::sources::Registry::builtin();
     let db = pd_filter::setup::find_library(root).unwrap_or_else(|| root.join("games.db"));
     reg.register_builtins(&pd_filter::sources::SourceEnv { http: std::sync::Arc::new(pd_filter::net::UreqHttp::new()), config_dir: root.to_path_buf(), db: db.clone() });
+    pd_filter::sources::epic::EpicSource::new(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), root.to_path_buf(), db.clone()).settle_native_default();
     let (manifests, mut errors) = pd_filter::plugin::manifest::discover(&root.join("plugins"));
     let mut plugins = vec![];
     for m in manifests {
@@ -778,6 +783,22 @@ impl HomeState {
         }
         self.auto_dates(late.undated);
     }
+    /// A store synced: what a cancel had left of that store's earlier sync jobs is queued again.
+    fn release_held(&mut self, store: &str) {
+        let (db, Some(ctx)) = (self.data.db_path(), self.companion_ctx.clone()) else { return };
+        let ids = |sql: &str, p: &str| -> std::collections::HashSet<i64> { rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+            .and_then(|c| c.prepare(sql).ok().and_then(|mut st| st.query_map([p], |r| r.get::<_, i64>(0)).ok().map(|rows| rows.flatten().collect()))).unwrap_or_default() };
+        let theirs = ids("SELECT appid FROM games WHERE platform = ?1", store);
+        let unconfirmed = ids("SELECT appid FROM games WHERE hltb_fetched = ?1", "unconfirmed");
+        for mut e in pd_filter::pending_jobs::release(&db, &|a| theirs.contains(&a)) {
+            let Some(kind) = sync::Kind::from_resume_name(&e.kind) else { pd_filter::pending_jobs::remove(&db, e.id); continue };
+            let waiting = self.job_queue.waiting(kind);
+            e.appids.retain(|a| !waiting.contains(a) && (kind != sync::Kind::HltbConfirm || unconfirmed.contains(a)));
+            if e.appids.is_empty() { pd_filter::pending_jobs::remove(&db, e.id); continue; }
+            pd_filter::net::log(&format!("resume: continuing \"{}\" after a cancel ({} game(s) left)", e.label, e.appids.len()));
+            self.job_queue.push_resumed(ctx.clone(), kind, e);
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn start_job(&mut self, ctx: &egui::Context, kind: sync::Kind, art_op: Option<sync::ArtOp>, plugin_platform: Option<String>, appids: Vec<i64>, label: &str, target: Option<i64>) {
         // a queued job's entry in the pending-jobs file: handed to the job, or dropped with it when it cannot start (it is not continued later either)
@@ -1044,6 +1065,8 @@ impl HomeState {
                 // Steam games never filled in get details, art, ProtonDB and HLTB from the Steam sync that runs at every start: not twice
                 let steam_catch_up: std::collections::HashSet<i64> = if pd_filter::account::load_account(&self.data.root_dir()).map_or(false, |a| !a.steam_id.is_empty()) { self.data.unfetched_steam_ids().into_iter().collect() } else { Default::default() };
                 for mut e in left {
+                    // cancelled by hand: waits for its store's next sync, or to be run again
+                    if e.held { continue; }
                     // a leftover that is not continued leaves the file
                     let Some(kind) = sync::Kind::from_resume_name(&e.kind) else { pd_filter::pending_jobs::remove(&db, e.id); continue };
                     // store syncs went to the start-up syncs (above), which record their own entry when they start
@@ -1161,7 +1184,7 @@ impl HomeState {
             }
             return;
         };
-        let (target, label) = (j.target, j.label.clone()); self.sync = None;
+        let (target, label) = (j.target, j.label.clone()); let synced = j.synced.clone().filter(|_| !c.cancelled && c.failed == 0); self.sync = None;
         // games a store sync just added get an HLTB match too (the sync itself reads their details and covers, not their play times)
         let plugin_new = sync::take_plugin_new();
         if !plugin_new.is_empty() { if let Some(ctx) = self.companion_ctx.clone() { self.job_queue.push((ctx, sync::Kind::Hltb, plugin_new, "HLTB for the added games".to_string())); } }
@@ -1187,8 +1210,10 @@ impl HomeState {
                     }
                 }
             }
+            if let Some(store) = &synced { self.release_held(store); }
             return;
         }
+        if let Some(store) = &synced { if !label.starts_with("Adding new games") { self.release_held(store); } }
         // a Nexus sync says what Nexus listed and what changed (it used to end on a bare "Synced 1 game")
         if label == "Reading your owned Xbox games" { let n = pd_filter::net::take_note(); self.toast(if n.is_empty() { if c.failed > 0 { "Nexus sync failed (see the log)".to_string() } else { "Nexus sync: done".to_string() } } else { n }); return; }
         if label.starts_with("Installing ") {
@@ -1230,6 +1255,7 @@ impl HomeState {
         let got = self.update_slot.lock().ok().and_then(|mut s| s.take());
         let Some((appid, r)) = got else { return };
         if let Some(c) = &self.companion_ctx { c.request_repaint(); }
+        self.not_starting(appid);   // marked again when the game is started
         match r {
             Ok(Some(u)) => { let name = self.data.info(appid).map(|g| g.name.clone()).unwrap_or_default(); self.update_ask = Some((appid, name, u)); }
             Ok(None) => self.launch_now(appid),
@@ -1240,7 +1266,7 @@ impl HomeState {
     fn launch_now(&mut self, appid: i64) {
         let Some(gr) = self.data.game_ref(appid) else { return };
         let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() else { return };
-        match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
+        match src.launch(&gr) { Ok(l) => { self.play_action(appid, l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
     }
     /// The builds a worker found for "ask each time": more than one asks the person, one is taken, none starts the install as usual (the install says why when it cannot).
     fn poll_install_options(&mut self) {
@@ -1294,6 +1320,17 @@ impl HomeState {
     }
 
     /// Carry out what a source asked for. `appid` is the game it was for, when there is one (an uninstall clears that game's install state).
+    fn mark_starting(&mut self, appid: i64, step: &str, for_secs: u64) {
+        let name = self.data.info(appid).map(|g| g.name.clone()).unwrap_or_default();
+        if let Ok(mut s) = self.starting.lock() { s.insert(appid, Start { name, step: step.to_string(), until: Instant::now() + Duration::from_secs(for_secs) }); }
+    }
+    fn not_starting(&mut self, appid: i64) { if let Ok(mut s) = self.starting.lock() { s.remove(&appid); } }
+    /// What a store or emulator answered to Play: carried out, and counted as starting when it starts something.
+    fn play_action(&mut self, appid: i64, a: pd_filter::sources::Action) {
+        if starts_something(&a) { self.mark_starting(appid, "", STARTING_UNSEEN); }
+        self.do_action_for(Some(appid), a);
+    }
+
     fn do_action(&mut self, a: pd_filter::sources::Action) { self.do_action_for(None, a); }
     fn do_action_for(&mut self, appid: Option<i64>, a: pd_filter::sources::Action) {
         use pd_filter::sources::Action as A;
@@ -1314,25 +1351,33 @@ impl HomeState {
                     // a game that dies within a second with an error is told about (PlayDate's `check_launch`); one still running or finished cleanly is left alone
                     Ok(mut child) => { let q = self.late_notices.clone(); let wake = self.companion_ctx.clone(); let name = std::path::Path::new(&program).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(program.clone());
                         // Zest's own helper: its lines go to the log, and why a game did not start (which can take a while to turn out) is shown
-                        if own { let saves = self.saves_slot.clone(); std::thread::spawn(move || {
+                        if own { let saves = self.saves_slot.clone(); let starting = self.starting.clone(); std::thread::spawn(move || {
+                            let note_start = |step: Option<&str>, secs: u64| { if let (Some(id), Ok(mut s)) = (appid, starting.lock()) { if let Some(x) = s.get_mut(&id) { if let Some(t) = step { x.step = t.to_string(); } x.until = Instant::now() + Duration::from_secs(secs); } } };
                             if let Some(e) = child.stderr.take() { use std::io::BufRead; for l in std::io::BufReader::new(e).split(b'\n').map_while(Result::ok) {
                                 let l = String::from_utf8_lossy(&l).to_string();
                                 if let (Some(id), Some((h, c))) = (appid, l.strip_prefix(SAVES_DIFFER).and_then(|t| t.split_once(' ')).and_then(|(h, c)| Some((h.parse().ok()?, c.trim().parse().ok()?)))) { if let Ok(mut s) = saves.lock() { *s = Some((id, h, c)); } if let Some(c) = &wake { c.request_repaint(); } continue; }
+                                if let Some(step) = l.strip_prefix(pd_filter::cloud_sync::STEP) { note_start(Some(step), STARTING_STEP); if let Some(c) = &wake { c.request_repaint(); } continue; }
+                                if l == pd_filter::cloud_sync::STARTED { note_start(Some(""), STARTING_SEEN); continue; }
+                                // a question about the saves or a refusal ends this start: Play works again at once
+                                if l.starts_with(SAVES_DIFFER) || l.starts_with(EA_PLAY_FAILED) { note_start(None, 0); }
                                 let saves_failed = if l == pd_filter::cloud_sync::NOT_FETCHED { Some("Could not get your cloud saves (see the log)") } else if l == pd_filter::cloud_sync::NOT_SENT { Some("Your saves were not sent to the cloud (see the log)") } else { None };
                                 if let Some(m) = saves_failed { if let Ok(mut v) = q.lock() { v.push(format!("{POP_UP}{m}")); } if let Some(c) = &wake { c.request_repaint(); } continue; }
                                 match l.strip_prefix(EA_PLAY_FAILED) { Some(why) => { pd_filter::net::log(&format!("the game did not start: {why}")); if let Ok(mut v) = q.lock() { v.push(format!("{POP_UP}{why}")); } if let Some(c) = &wake { c.request_repaint(); } } None => pd_filter::net::log(&l) }
                             } }
+                            note_start(None, 0);
                             let _ = child.wait(); }); return; }
+                        let starting = self.starting.clone();
                         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1000));
                             match child.try_wait() {
                                 Ok(Some(st)) => { if !st.success() {
+                                    if let (Some(id), Ok(mut s)) = (appid, starting.lock()) { s.remove(&id); }
                                     let mut err = String::new(); if let Some(mut e) = child.stderr.take() { use std::io::Read; let mut b = vec![0u8; 400]; let n = e.read(&mut b).unwrap_or(0); err = String::from_utf8_lossy(&b[..n]).trim().to_string(); }
                                     if let Ok(mut v) = q.lock() { v.push(format!("{POP_UP}{name} exited at once (code {}){}", st.code().map_or("?".to_string(), |c| c.to_string()), if err.is_empty() { String::new() } else { format!(": {err}") })); } if let Some(c) = &wake { c.request_repaint(); } } }
                                 // still running: its error output must keep being read until it ends. Dropping the pipe here made the program's next log line fail (SIGPIPE), and umu-run, which logs a lot, died a moment after Zest started it
                                 Ok(None) => { if let Some(mut e) = child.stderr.take() { use std::io::Read; let mut b = [0u8; 4096]; while matches!(e.read(&mut b), Ok(n) if n > 0) {} } let _ = child.wait(); }
                                 Err(_) => {}
                             } }); }
-                    Err(e) => self.fail(format!("Could not start {program}: {e}")),
+                    Err(e) => { if let Some(id) = appid { self.not_starting(id); } self.fail(format!("Could not start {program}: {e}")) }
                 }
             }
             A::Message(m) => self.toast(m),
@@ -1386,6 +1431,7 @@ impl HomeState {
 
     fn run_action(&mut self, action: &str, appid: i64, pos: (f32, f32)) {
         let Some(g) = self.data.info(appid).cloned() else { return };
+        if action == "launch" && self.starting.lock().is_ok_and(|s| s.get(&appid).is_some_and(|x| x.until > Instant::now())) { self.alert(format!("{} is already starting", g.name)); return; }
         match action {
             "context_menu" => { self.menu = Some((appid, egui::pos2(pos.0, pos.1))); self.menu_rect = None; }
             "launch" if g.platform == "custom" => {
@@ -1407,7 +1453,7 @@ impl HomeState {
                 let mut cmd = std::process::Command::new(prog); cmd.args(all);
                 if !sandboxed { if let Some(d) = &dir { cmd.current_dir(d); } }
                 match cmd.spawn() {
-                    Ok(_) => { sfx::want(sfx::Sound::Launch); pd_filter::net::log(&format!("Launched manual game {} ({})", g.name, exe)); if self.data.record_launch(appid) { self.dirty = true; } }
+                    Ok(_) => { self.mark_starting(appid, "", STARTING_UNSEEN); sfx::want(sfx::Sound::Launch); pd_filter::net::log(&format!("Launched manual game {} ({})", g.name, exe)); if self.data.record_launch(appid) { self.dirty = true; } }
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => self.fail("That file is not marked executable; check its permissions."),
                     Err(e) if win_exe_on_linux && e.kind() == std::io::ErrorKind::NotFound => self.fail("This is a Windows program: install Wine to run it."),
                     Err(e) => { pd_filter::net::log(&format!("Could not launch {exe}: {e}")); self.fail("Could not launch this game (see the log)"); }
@@ -1435,7 +1481,9 @@ impl HomeState {
             "launcher_choice" => { let name = self.data.info(appid).map(|g| g.name.clone()).unwrap_or_default(); self.launcher_ask = Some((appid, name, false)); }
             "dlc" => {
                 let Some(gr) = self.data.game_ref(appid) else { return };
-                if let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() { self.ask_dlc(src, gr); }
+                if let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() {
+                    if src.risk_accepted() { self.ask_dlc(src, gr); } else { self.risk_ask = Some((src.id().to_string(), Some((appid, "dlc")))); }
+                }
             }
             "launch" | "uninstall" => {
                 let Some(gr) = self.data.game_ref(appid) else { return };
@@ -1443,7 +1491,7 @@ impl HomeState {
                 if pd_filter::sources::origin(&gr.platform, &gr.platform_id) == pd_filter::sources::Origin::Emulated {
                     if action == "launch" {
                         match pd_filter::emulators::launch(&self.data.root_dir(), &gr.platform, &gr.platform_id) {
-                            Ok(a) => { pd_filter::net::log(&format!("launch {} ({}): {:?}", gr.name, gr.platform, a)); sfx::want(sfx::Sound::Launch); self.do_action_for(Some(appid), a); if self.data.record_launch(appid) { self.dirty = true; } }
+                            Ok(a) => { pd_filter::net::log(&format!("launch {} ({}): {:?}", gr.name, gr.platform, a)); sfx::want(sfx::Sound::Launch); self.play_action(appid, a); if self.data.record_launch(appid) { self.dirty = true; } }
                             Err(e) => { pd_filter::net::log(&format!("launch {} ({}) failed: {e}", gr.name, gr.platform)); self.fail(e) } }
                     } else { self.toast("An emulated game is not installed by Zest; remove its file to uninstall it"); }
                     return;
@@ -1451,6 +1499,8 @@ impl HomeState {
                 let Some(src) = self.sources.for_game(&gr.platform, &gr.platform_id).cloned() else { return };
                 // a game that is not on disk yet, from a store that can download it: the install runs as a job (progress in the status line), then Launch plays it
                 if action == "launch" && !gr.installed && src.caps().install {
+                    // chosen before Zest asked (or by hand in config.json): nothing is downloaded until the store's risk is accepted
+                    if !src.risk_accepted() { self.risk_ask = Some((src.id().to_string(), Some((appid, "launch")))); return; }
                     // a store with several builds of a game and "ask each time" chosen: find out what is on offer first, then ask (the answer comes back through `install_opts_slot`)
                     if src.platform_choice() {
                         if let Some(ctx) = self.companion_ctx.clone() {
@@ -1466,12 +1516,13 @@ impl HomeState {
                     // a game Zest installed and keeps up to date: ask the store for a newer build first (off the UI thread), then play or offer the update
                     let (slot, ctx, g2) = (self.update_slot.clone(), self.companion_ctx.clone(), gr.clone());
                     let busy = self.launching.clone(); if !busy.lock().map_or(true, |mut b| b.insert(appid)) { return; }
+                    self.mark_starting(appid, "checking for an update", STARTING_STEP);
                     std::thread::spawn(move || {
                         let closed = src.own_prefix(&g2).map_or(true, |p| pd_filter::wine::wait_while(|| pd_filter::wine::prefix_in_use(&p), pd_filter::wine::CLOSING));
                         let r = if closed { src.update_available(&g2) } else { Ok(None) };
                         if let Ok(mut s) = slot.lock() { *s = Some((g2.appid, r)); } if let Ok(mut b) = busy.lock() { b.remove(&g2.appid); } if let Some(c) = ctx { c.request_repaint(); } });
                 } else if action == "launch" {
-                    match src.launch(&gr) { Ok(l) => { self.do_action_for(Some(appid), l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
+                    match src.launch(&gr) { Ok(l) => { self.play_action(appid, l.action); sfx::want(sfx::Sound::Launch); if l.record && self.data.record_launch(appid) { self.dirty = true; } } Err(e) => self.fail(e) }
                 } else if let Some(q) = src.uninstall_question(&gr).filter(|_| self.uninstall_ok.take() != Some(appid)) {
                     self.uninstall_ask = Some((appid, gr.name.clone(), q));
                 } else { match src.uninstall(&gr) {
@@ -1655,6 +1706,7 @@ struct Own {
     fill_wanted: bool,
     fill_job: Option<(Arc<std::sync::atomic::AtomicBool>, bool)>,
     shape_job: Option<(Arc<std::sync::atomic::AtomicBool>, String)>,   // a view being prepared before the switch to it
+    starting_lines: Vec<String>,
     status: Option<(String, bool, String)>,   // the top bar's status line (text, is a running job, tooltip), prepared each frame from the home state
     status_clicked: bool,
     // a new message shows in the bottom right corner (text, when it was said, when it was last kept alive, is the mouse on it); the menu button spins while a job runs
@@ -2775,6 +2827,10 @@ impl Own {
                     note(ui, text);
                     if ui_kit::menu_item(ui, "Cancel", ui_kit::text_danger(), false, r) { self.status_clicked = true; }
                 }
+                if !self.starting_lines.is_empty() {
+                    ui_kit::menu_sep(ui, r);
+                    for text in &self.starting_lines { note(ui, text); }
+                }
                 // what just happened, for a few seconds: nothing is kept (Rob)
                 if let Some((text, _)) = self.notes.last().filter(|n| n.1.elapsed() < NOTICE_SHOWN) {
                     ui_kit::menu_sep(ui, r);
@@ -3491,10 +3547,10 @@ impl Own {
                     }
                     plugins_dialog::PluginsOut::NativeInstall(platform, on) => {
                         if let Some(src) = hs.sources.get(&platform).cloned() {
-                            match src.set_native_install(on) {
+                            if on && !src.risk_accepted() { hs.risk_ask = Some((platform.clone(), None)); } else { match src.set_native_install(on) {
                                 Ok(()) => hs.toast(if on { "Zest downloads this store's games now" } else { "This store's launcher installs its games again" }),
                                 Err(e) => hs.toast(e),
-                            }
+                            } }
                         }
                         d.folder_changed();
                         Some(Modal::Plugins(d))
@@ -4075,9 +4131,9 @@ impl Own {
         let hcol = if hresp.hovered() || self.menu_open { col(t.accent) } else { col(t.text_secondary) };
         for k in 0..3 { let y = rect.center().y - font * 0.34 + k as f32 * font * 0.34; ui.painter().line_segment([egui::pos2(rect.left() + pad + 10.0, y), egui::pos2(rect.left() + pad + 10.0 + glyph_w, y)], egui::Stroke::new(1.3_f32, hcol)); }
         {
-            let at = egui::pos2(rect.left() + pad + 10.0 + glyph_w + 12.0, rect.center().y);
+            let at = egui::pos2(rect.left() + pad + 10.0 + glyph_w + 17.0, rect.center().y);
             if notices::get(ui.ctx()).any() { notices::dot(ui.painter(), at, font); }
-            if self.status.as_ref().is_some_and(|s| s.1 || !pd_filter::net::activity().is_empty()) {
+            if !self.starting_lines.is_empty() || self.status.as_ref().is_some_and(|s| s.1 || !pd_filter::net::activity().is_empty()) {
                 let turn = (ui.input(|i| i.time) * 5.0) as f32;
                 let ring = (0.27 * font).max(3.0) + 4.0;
                 let arc: Vec<egui::Pos2> = (0..=20).map(|i| at + ring * egui::Vec2::angled(turn + i as f32 / 20.0 * 4.4)).collect();
@@ -4411,6 +4467,28 @@ impl Own {
             if out.closed { hs.saves_ask = None; }
             if let Some(h) = pick { hs.saves_ask = None;
                 if let Some(gr) = hs.data.game_ref(appid) { if let Some(src) = hs.sources.for_game(&gr.platform, &gr.platform_id).cloned() { match src.choose_saves(&gr, h) { Ok(()) => hs.launch_now(appid), Err(e) => hs.toast(e) } } } }
+        }
+        if let Some((platform, then)) = hs.risk_ask.clone() {
+            let src = hs.sources.get(&platform).cloned();
+            let note = src.as_ref().and_then(|s| s.risk_note()).unwrap_or_default();
+            let accent = hs.accent; let mut pick: Option<bool> = None;
+            ui_kit::STACKED.store(true, std::sync::atomic::Ordering::Relaxed);   // over Game Sources, where the box is ticked
+            let out = ui_kit::modal(ui.ctx(), "risk_ask", "Download with Zest?", 32.0, |ui, r| {
+                ui.label(egui::RichText::new(note).size(0.95 * r).color(ui_kit::TEXT()));
+                ui.add_space(0.4 * r);
+                ui.horizontal(|ui| {
+                    // CANCEL first: the pad starts on it
+                    if ui_kit::button(ui, "CANCEL", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(false); }
+                    if ui_kit::button(ui, "I ACCEPT THE RISK", ui_kit::Kind::Plain, accent, r).clicked() { pick = Some(true); }
+                });
+            });
+            if out.closed { pick = Some(false); }
+            if let (Some(yes), Some(src)) = (pick, src) {
+                hs.risk_ask = None;
+                if yes { match src.accept_risk().and_then(|_| if then.is_none() { src.set_native_install(true) } else { Ok(()) }) {
+                    Ok(()) => match then { Some((appid, action)) => hs.run_action(action, appid, (0.0, 0.0)), None => hs.toast("Zest downloads this store's games now") },
+                    Err(e) => hs.toast(e) } }
+            }
         }
         if let Some((appid, name, q)) = hs.uninstall_ask.clone() {
             let accent = hs.accent; let mut pick: Option<bool> = None;
@@ -5335,6 +5413,8 @@ impl Own {
         let mut hs = self.home.take().unwrap();
         if std::mem::take(&mut self.status_clicked) { match hs.sync.as_ref().or(hs.fill_art.as_ref()) { Some(j) => { j.cancel(); if let Some(f) = &hs.fill_art { f.cancel(); } } None => { hs.notices.pop(); } } }
         self.status = hs.status_line();
+        self.starting_lines = hs.starting.lock().map(|mut s| { let now = Instant::now(); s.retain(|_, x| x.until > now); s.values().map(|x| if x.step.is_empty() { format!("Starting {}...", x.name) } else { format!("Starting {}: {}", x.name, x.step) }).collect() }).unwrap_or_default();
+        if !self.starting_lines.is_empty() { self.ctx.request_repaint_after(Duration::from_millis(500)); }
         if !pd_filter::net::activity().is_empty() { self.ctx.request_repaint_after(Duration::from_millis(500)); }
         if hs.notices.last().map_or(false, |(_, t)| t.elapsed() < NOTICE_SHOWN) { self.ctx.request_repaint_after(Duration::from_millis(1000)); }   // so the message goes away by itself
         if hs.companion_ctx.is_none() { hs.companion_ctx = Some(self.ctx.clone()); }   // the start-up sync and the update check need it, and a start on Home never reached the line that set it
@@ -5563,6 +5643,7 @@ impl Own {
         if hovered.is_some() { self.ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
         // text on the page itself is not selectable (cards, top bar). Dialogs turn it on for their body (ui_kit::modal_full); egui's selectable labels never take focus, so the
         // pad's Up / Down still only visits controls (checked in Settings, the tutorial and Account, 2026-11-29)
+        ui_kit::scale_text(&self.ctx);
         if self.ctx.global_style().interaction.selectable_labels { self.ctx.global_style_mut(|s| s.interaction.selectable_labels = false); }
         let ctx = self.ctx.clone();
         let theme = self.theme.clone();
@@ -5643,7 +5724,6 @@ impl Own {
                         let rect = egui::Rect::from_center_size(rect.center(), rect.size() * (0.95 + 0.05 * (g * (2.0 - g))));
                         let inst = hs.data.info(appid).map_or(false, |g| g.installed); let pc = clips.get(&appid).map_or(painter.clone(), |c| painter.with_clip_rect(*c)); self.paint_badges(ui, &pc, rect, &cfg, appid, inst);
                     }
-        ui_kit::scale_text(&self.ctx);
                 }
             }
             let (p, a) = Self::home_popups(ui, &mut hs); pick = p; answer = a;
@@ -6219,6 +6299,7 @@ impl Own {
         if hovering_modal { self.tip_target = None; }
         let prev_target = self.tip_target.take();
         self.tip_target = prev_target;
+        ui_kit::scale_text(&ctx);
         if ctx.global_style().interaction.selectable_labels { ctx.global_style_mut(|s| s.interaction.selectable_labels = false); }   // see the Home path: a selectable label is a target for the pad's Down
         let out = ctx.run_ui(raw, |ui| {
             if let Some(d) = self.pad_move.take() { ui.ctx().memory_mut(|m| m.move_focus(d)); }
@@ -6299,7 +6380,6 @@ impl Own {
             if let Some(id) = self.edit_click.take() { h.open_edit = Some(id); }
             let mut new_orientation: Option<String> = None;
             for (k, v) in std::mem::take(&mut self.view_changes) {
-        ui_kit::scale_text(&ctx);
                 if k == "artwork_orientation" { new_orientation = v.as_str().map(String::from); }
                 h.data.save_pref(k, v);
                 if k != "card_height" { h.dirty = true; }
@@ -6852,7 +6932,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let loaded = load_sources(&root);
     // before any page draws: Home and Pick 6 have their own frame
     if let Some(st) = std::fs::read_to_string(root.join("state.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { set_card_radius(&st); }
-    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), notice_store: Default::default(), messages_asked: false, messages_rx: None, messages: Vec::new(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), alert: None, sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
+    let home = match home::load(&root) { Ok(d) => { let queue_db = d.db_path(); let rules = card_actions::rules_from_state(d.state_json()); let state_for_pick = d.state_json().clone(); Some(HomeState { art_staged_for: None, lib_gen_seen: sync::library_gen(), lib_gen_at: None, art_seen: 0, art_seen_at: None, late_notices: Default::default(), notice_store: Default::default(), messages_asked: false, messages_rx: None, messages: Vec::new(), dates_run: None, installed_scanned: false, installed_rx: None, custom_checked: None, playtime_rx: None, playtime_started: false, startup_at: None, startup_checked: false, startup_ready: Default::default(), live_rx: None, live_at: None, live_arrived: false, companion_gen: 0, companion: None, steam_dates: None, edit_art: None, companion_events: Default::default(), companion_ctx: None, steam_watch: None, install_watch: None, steam_pending: None, data: d, covers: home::Covers::new(root.clone()), size: (0, 0), changed_at: Instant::now(), engine: card_actions::Engine::new(rules), pointer: None, press: None, hover: Default::default(), anim_at: Instant::now(), shelf_pos: Default::default(), slide_at: Instant::now(), home_scroll: 0.0, home_scroll_target: 0.0, scroll_at: Instant::now(), notices: Vec::new(), alert: None, sync_status: pd_filter::status::load(&root), menu: None, menu_rect: None, confirm: None, update_rx: None, update_started: args.iter().any(|a| a == "--screenshot" || a == "--auto" || a.starts_with("--selftest") || a == "--update-packs" || a == "--build-tier" || a == "--build-pack"), populate_pending: false, job_queue: sync::JobQueue::new(queue_db.clone()), next_pending: None, resume_left: Some(pd_filter::pending_jobs::load_all(&queue_db)), install_target: None, install_opts_slot: Default::default(), install_pick: None, dlc_slot: Default::default(), dlc_pick: None, launching: Default::default(), saves_slot: Default::default(), starting: Default::default(), saves_ask: None, launcher_ask: None, uninstall_ask: None, uninstall_ok: None, risk_ask: None, update_slot: Default::default(), update_ask: None, exe_pick: None, sub_rect: None, sub_kind: None, trailers: Default::default(), play_trailer: None, open_edit: None, tip_pin: None, shelf_off: Default::default(), wheel_acc: 0.0, entering: true, hold_until: None, accent: egui::Color32::from_rgb(0x66, 0xc0, 0xf4), dirty: false, pick: pick_page::PickState::new(&state_for_pick), sync: None, art_job: None, fill_art: None, art_to_fill: false, opt_meta: true, opt_cheevo: true, opt_art_kinds: vec![pd_filter::artclient::Kind::Vertical, pd_filter::artclient::Kind::Horizontal, pd_filter::artclient::Kind::Icon], opt_art_source: "auto", sources: loaded.0, plugins: loaded.1, plugin_errors: loaded.2, packs_stale: false, art_focus: pd_filter::artfocus::ArtFocus::new(), focus_sig: (usize::MAX, 0, 0, 0), dates_pending: Vec::new(), base: None, cards: None }) }, Err(e) => { eprintln!("Home page not available: {e}"); None } };
     let mut home = home;
     if let Some(h) = home.as_mut() {
         // what Steam says is installed right now, and a watcher so it stays true while the app is open
@@ -6899,7 +6979,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, want_pin: None, pin_tabs: Vec::new(), pin: None, go_pin: None, views: Default::default(), home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: true, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status_at: None, list_status: Default::default(), list_edit: None, details: details_page::DetailsPage::new(&root), details_out: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, platforms: Default::default(), badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
-        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, notes: Vec::new(), note_hidden: None, note_shown: None, alert: None, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
+        next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, notes: Vec::new(), note_hidden: None, note_shown: None, starting_lines: Vec::new(), alert: None, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,
     };
     if open_view { app.view_open = true; }
     if args.iter().any(|a| a == "--menu-open") { app.menu_open = true; app.pad_menu = true; app.pad_show = true; }   // test hook: as if opened with the pad
@@ -6924,6 +7004,8 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
         hs.dlc_pick = Some(dlc_dialog::DlcDialog::new(0, "Sample Game".into(), l, adding));
     }
     if let Some(m) = arg("--modal") { app.menu_action = ["blacklist", "junk", "settings", "plugins", "stores", "data", "send_log", "add_game", "emulators", "hltb", "update", "tutorial", "playnite", "edit_home", "library_tools", "groups", "help", "duplicates", "community", "whats_new", "changelog"].into_iter().find(|k| *k == m); }
+    // test hook: a store's risk dialog over Game Sources
+    if arg("--modal").as_deref() == Some("risk") { if let Some(hs) = app.home.as_mut() { hs.risk_ask = Some(("ubisoft".into(), None)); } app.menu_action = Some("stores"); }
     if resize_test { app.rt = Some(ResizeTest { start: Instant::now(), base: 0.0, frames: 0, blank: 0, nonsharp: 0, settled_at: None, prev: Vec::new(), regress: 0, w_min: u32::MAX, w_max: 0, real: !args.iter().any(|a| a == "--sim") }); }
     app
 }
@@ -6993,6 +7075,16 @@ impl ApplicationHandler for Shell {
 }
 
 /// How the `--ea-play` and `--ubi-play` processes say why a game did not start.
+/// How long a game counts as starting: when nothing can say how far it is, after its helper's last step, and after its program was started.
+const STARTING_UNSEEN: u64 = 15;
+const STARTING_STEP: u64 = 300;
+const STARTING_SEEN: u64 = 10;
+struct Start { name: String, step: String, until: Instant }
+type Starting = Arc<std::sync::Mutex<std::collections::HashMap<i64, Start>>>;
+fn starts_something(a: &pd_filter::sources::Action) -> bool {
+    use pd_filter::sources::Action as A;
+    match a { A::OpenUrl(_) | A::Spawn { .. } => true, A::Many(l) => l.iter().any(starts_something), _ => false }
+}
 /// Marks a line in `late_notices` that pops up as well as going into the menu.
 const POP_UP: &str = "\u{1}";
 const EA_PLAY_FAILED: &str = "zest-error: ";
@@ -7001,6 +7093,8 @@ const SAVES_DIFFER: &str = "zest-saves: ";
 fn main() {
     // `zest --version`: the self-updater asks a downloaded program this before it swaps anything
     if std::env::args().nth(1).as_deref() == Some("--version") { println!("Zest {}", pd_filter::updater::VERSION); return; }
+    // `zest --admin-run`: a game's setup on Windows, started with administrator rights (pd_filter::sources::ea_install::run_admin)
+    if cfg!(windows) && std::env::args().nth(1).as_deref() == Some(pd_filter::sources::ea_install::ADMIN_ARG) { std::process::exit(match std::env::args_os().nth(2) { Some(b) if pd_filter::sources::ea_install::admin_run(std::path::Path::new(&b)) => 0, _ => 1 }); }
     // `zest --install-update <archive or installer> <version> [data folder]`: what the Update dialog does after a download, for testing the swap and the rollback without the dialog
     {
         let a: Vec<String> = std::env::args().collect();

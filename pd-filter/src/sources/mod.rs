@@ -197,6 +197,10 @@ pub trait LibrarySource: Send + Sync {
     fn platform_choice(&self) -> bool { false }
     /// A store whose games either Zest downloads itself or its own launcher installs: Some(on) offers the choice in the Plugins dialog, on = Zest downloads. None = no choice.
     fn native_install_choice(&self) -> Option<bool> { None }
+    /// What the person accepts before Zest downloads this store's games itself: shown when the choice is ticked, and before a download while unaccepted. None = nothing to accept.
+    fn risk_note(&self) -> Option<&'static str> { None }
+    fn risk_accepted(&self) -> bool { true }
+    fn accept_risk(&self) -> Result<(), String> { Ok(()) }
     /// Cheap (no network): is this an installed game whose updates Zest installs itself? Launch then asks `update_available` first.
     fn updates_itself(&self, _g: &GameRef) -> bool { false }
     /// The person's answer when a game's saves changed both here and in the store's cloud: which ones the next start uses (true = the ones here).
