@@ -1,12 +1,14 @@
 //! The SteamGridDB picker (the web's `#sgdb-modal-overlay`): the images SteamGridDB has for the game (by Steam id), a name search for another game when there
 //! are none, thumbnails loaded on background threads. Choosing one returns its address; the Edit dialog's art code downloads it.
+//! The same window shows a web image search (`pd_filter::image_search`, `open_web`).
 use crate::ui_kit;
 use egui::{Color32, Sense, Vec2};
 use pd_filter::artclient::{Art, SgdbGame, SgdbOption};
+use pd_filter::image_search::{self, Source};
 use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc, Arc};
 
-enum Msg { Options(Vec<SgdbOption>, bool), Games(Vec<SgdbGame>), Thumb(String, Option<(usize, usize, Vec<u8>)>) }
+enum Msg { Web(Result<(Source, Vec<SgdbOption>), String>), Options(Vec<SgdbOption>, bool), Games(Vec<SgdbGame>), Thumb(String, Option<(usize, usize, Vec<u8>)>) }
 enum View { Grid(Vec<SgdbOption>), Games(Vec<SgdbGame>), Empty(String) }
 
 pub struct SgdbPicker {
@@ -18,6 +20,9 @@ pub struct SgdbPicker {
     cached: Option<Vec<SgdbOption>>,
     subtitle: String,
     loading: bool,
+    /// Searching the web rather than SteamGridDB.
+    web: bool,
+    title: String,
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
     asked: HashSet<String>,
     tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>,
@@ -29,10 +34,26 @@ pub enum PickOut { None, Close, Use(String) }
 impl SgdbPicker {
     pub fn open(ctx: &egui::Context, art: Arc<Art>, appid: i64, kind: usize, name: String) -> SgdbPicker {
         let (tx, rx) = mpsc::channel();
-        let mut p = SgdbPicker { appid, kind, art, search: name.clone(), view: View::Empty(String::new()), cached: None, subtitle: ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][kind].into(), loading: true, thumbs: HashMap::new(), asked: HashSet::new(), tx, rx, ctx: ctx.clone() };
+        let mut p = SgdbPicker { appid, kind, art, search: name.clone(), view: View::Empty(String::new()), cached: None, web: false, title: "Browse SteamGridDB".into(), subtitle: ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][kind].into(), loading: true, thumbs: HashMap::new(), asked: HashSet::new(), tx, rx, ctx: ctx.clone() };
         p.start_options(appid > 0 || false);
         if appid <= 0 { p.search_by_name(); }
         p
+    }
+
+    /// The picker over a web image search for this game; the box holds what was searched, to be changed and searched again.
+    pub fn open_web(ctx: &egui::Context, art: Arc<Art>, appid: i64, kind: usize, name: String) -> SgdbPicker {
+        let (tx, rx) = mpsc::channel();
+        let search = image_search::query(&name, crate::artstore::KINDS[kind]);
+        let mut p = SgdbPicker { appid, kind, art, search, view: View::Empty(String::new()), cached: None, web: true, title: "Google Images".into(), subtitle: ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][kind].into(), loading: true, thumbs: HashMap::new(), asked: HashSet::new(), tx, rx, ctx: ctx.clone() };
+        p.search_web();
+        p
+    }
+    fn search_web(&mut self) {
+        let q = self.search.trim().to_string();
+        if q.is_empty() { return; }
+        self.loading = true; self.view = View::Empty(String::new());
+        let (tx, ctx, k) = (self.tx.clone(), self.ctx.clone(), self.akind());
+        std::thread::spawn(move || { let r = image_search::search(pd_filter::weblogin::helper_path().as_deref(), &q, k); let _ = tx.send(Msg::Web(r)); ctx.request_repaint(); });
     }
 
     fn akind(&self) -> pd_filter::artclient::Kind { crate::artstore::KINDS[self.kind] }
@@ -76,6 +97,13 @@ impl SgdbPicker {
                     self.want_thumbs(&o);
                     self.view = if o.is_empty() { View::Empty("No results found. Try searching by name above.".into()) } else { View::Grid(o) };
                 }
+                Msg::Web(r) => {
+                    self.loading = false;
+                    self.view = match r {
+                        Ok((from, o)) => { self.title = format!("{} Images", from.name()); self.want_thumbs(&o); if o.is_empty() { View::Empty("No pictures found. Try other words above.".into()) } else { View::Grid(o) } }
+                        Err(e) => View::Empty(e),
+                    };
+                }
                 Msg::Games(g) => { self.loading = false; self.view = if g.is_empty() { View::Empty("No games found for that name.".into()) } else { View::Games(g) }; }
                 Msg::Thumb(u, px) => { let t = px.map(|(w, h, d)| self.ctx.load_texture(format!("sgdb-{u}"), egui::ColorImage::from_rgba_unmultiplied([w, h], &d), egui::TextureOptions::LINEAR)); self.thumbs.insert(u, t); }
             }
@@ -90,7 +118,8 @@ impl SgdbPicker {
         let (mut go_search, mut go_back, mut load): (bool, bool, Option<(i64, String)>) = (false, false, None);
         let raised = crate::ui_kit::INPUT();
         let rule = |ui: &mut egui::Ui| { let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover()); ui.painter().rect_filled(r, 0.0, ui_kit::EDGE()); };
-        let res = ui_kit::modal(ctx, "sgdb_picker", "Browse SteamGridDB", 44.0, |ui, r| {
+        let title = self.title.clone();
+        let res = ui_kit::modal(ctx, "sgdb_picker", &title, 44.0, |ui, r| {
             ui_kit::style_fields(ui);
             ui.label(ui_kit::muted(self.subtitle.clone(), 0.75 * r));
             ui.add_space(0.2 * r);
@@ -98,9 +127,9 @@ impl SgdbPicker {
             ui.add_space(0.4 * r);
             // the name search row, always there
             ui.horizontal(|ui| {
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search by game name...").desired_width(ui.available_width() - 11.0 * r).font(egui::FontId::proportional(0.85 * r)).margin(egui::Margin::symmetric((0.6 * r) as i8, (0.4 * r) as i8)));
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(if self.web { "Search the web for..." } else { "Search by game name..." }).desired_width(ui.available_width() - 11.0 * r).font(egui::FontId::proportional(0.85 * r)).margin(egui::Margin::symmetric((0.6 * r) as i8, (0.4 * r) as i8)));
                 if ui_kit::nav_button_sized(ui, "SEARCH", 2.0 * r, r * 0.8, None).clicked() || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) { go_search = true; }
-                let can_back = self.cached.is_some() && (matches!(self.view, View::Games(_)) || self.subtitle != ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][self.kind]);
+                let can_back = !self.web && self.cached.is_some() && (matches!(self.view, View::Games(_)) || self.subtitle != ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][self.kind]);
                 if can_back && ui_kit::nav_button_sized(ui, "BACK", 2.0 * r, r * 0.8, None).clicked() { go_back = true; }
             });
             ui.add_space(0.4 * r);
@@ -154,7 +183,7 @@ impl SgdbPicker {
                 }
             });
         });
-        if go_search { self.search_by_name(); }
+        if go_search { if self.web { self.search_web(); } else { self.search_by_name(); } }
         if go_back {
             self.search.clear(); self.subtitle = ["Vertical Capsule", "Horizontal Header", "Icon", "Wide Art"][self.kind].into();
             if let Some(c) = self.cached.clone() { self.view = View::Grid(c); }

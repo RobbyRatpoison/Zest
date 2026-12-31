@@ -56,6 +56,8 @@ enum Done {
     /// Cookies from several addresses at once, as `{"<url>": "<cookie value>"}`. Done when every jar that is not `optional` has its cookies and the page is not on a
     /// `url_not_contains` address; optional jars get `grace_secs` more to show up (a sign-in that sets cookies on sibling sites one after another), then the answer is given without them.
     Jars { jars: Vec<Jar>, #[serde(default)] url_not_contains: Option<String>, #[serde(default = "six")] grace_secs: u64 },
+    /// Not a sign-in: an image search (Google's, or DuckDuckGo's), read in a window that is never shown. The value is a JSON list of `[thumbnail, picture, width, height]`.
+    Images {},
 }
 #[derive(Deserialize, Clone)]
 struct Then { url: String, done: Done }
@@ -79,7 +81,37 @@ fn jars_value(jars: &[Jar], have: &[Vec<(String, String)>], grace_over: bool) ->
     Some(serde_json::Value::Object(out).to_string())
 }
 
-enum Ev { Page { url: String, text: String }, Probe { url: String, text: String }, Url(String), Storage(String), /// The page's Cancel button or the controller's B (Game Mode has no title bar to close with).
+/// Reads the results off Google's image search page (the data is in the page's scripts: thumbnail, its height and width, then the picture, its height and width).
+/// On DuckDuckGo the page asks for its own list, with the token it carries (the shape wanted is after `#` in the address).
+const IMAGES: &str = r#"
+    (function () {
+        function post(m) { try { window.ipc.postMessage(JSON.stringify(m)); } catch (e) {} }
+        if (location.hostname === 'consent.google.com') { window.addEventListener('load', function () { var f = document.forms[0]; if (f) f.submit(); }); return; }
+        if (location.pathname.indexOf('/sorry/') === 0) { post({ blocked: 'Google asked for a captcha' }); return; }
+        if (location.hostname === 'duckduckgo.com') {
+            window.addEventListener('load', function () {
+                var t = /vqd=["']?([0-9-]+)/.exec(document.documentElement.innerHTML), q = new URLSearchParams(location.search).get('q');
+                if (!t || !q) { post({ blocked: 'the search page has changed' }); return; }
+                fetch('/i.js?o=json&q=' + encodeURIComponent(q) + '&vqd=' + t[1] + '&f=,,,,layout:' + location.hash.slice(1) + ',')
+                    .then(function (r) { return r.json(); })
+                    .then(function (j) { post({ images: (j.results || []).map(function (r) { return [r.thumbnail, r.image, r.width || 0, r.height || 0]; }) }); })
+                    .catch(function () { post({ blocked: 'no list of pictures' }); });
+            });
+            return;
+        }
+        if (location.pathname !== '/search') return;
+        var tries = 0, timer = setInterval(function () {
+            var html = document.documentElement ? document.documentElement.innerHTML : '';
+            var re = /\["(https:\/\/encrypted-[^"]+)",\d+,\d+\],\s*\["(http[^"]+)",(\d+),(\d+)\]/g, m, all = [], seen = {};
+            function text(s) { try { return JSON.parse('"' + s + '"'); } catch (e) { return s; } }
+            while ((m = re.exec(html)) && all.length < 100) { var u = text(m[2]); if (!seen[u]) { seen[u] = 1; all.push([text(m[1]), u, +m[4], +m[3]]); } }
+            tries++;
+            if (all.length && (document.readyState === 'complete' || tries > 6)) { clearInterval(timer); post({ images: all }); }
+            else if (document.readyState === 'complete' && tries > 16) { clearInterval(timer); post({ blocked: 'no results on the page (' + html.length + ' characters)' }); }
+        }, 250);
+    })();"#;
+
+enum Ev { Images(String), Blocked(String), Page { url: String, text: String }, Probe { url: String, text: String }, Url(String), Storage(String), /// The page's Cancel button or the controller's B (Game Mode has no title bar to close with).
     Cancel }
 
 fn out(ok: bool, key: &str, v: &str) -> ! { out_ends(ok, key, v, None) }
@@ -104,7 +136,7 @@ fn page_done(done: &Done, url: &str, text: &str) -> Option<String> {
             if !(url.contains(url_contains.as_str()) && text.contains(text_contains.as_str())) { return None; }
             match token_len { Some(n) => token_of_len(text, *n), None => Some(text.trim().to_string()) }
         }
-        Done::Cookies { .. } | Done::Jars { .. } | Done::Storage { .. } => None,
+        Done::Cookies { .. } | Done::Jars { .. } | Done::Storage { .. } | Done::Images {} => None,
     }
 }
 /// `entries` = a JSON list of a page's storage values (each a string). See `Done::Storage`.
@@ -154,7 +186,7 @@ fn main() {
     };
     let spec: Spec = serde_json::from_str(&raw).unwrap_or_else(|e| out(false, "error", &format!("bad spec: {e}")));
     trace(&format!("start: {} ({}), looking for {}", spec.title, bare(&spec.url), match &spec.done { Done::Url { contains } => format!("an address with {contains:?}"), Done::Body { url_contains, text_contains, .. } => format!("{text_contains:?} on an address with {url_contains:?}"),
-        Done::Cookies { names, url_contains, url_not_contains, .. } => format!("cookies {names:?} (address must contain {url_contains:?}, not {url_not_contains:?})"), Done::Jars { jars, .. } => format!("cookies at {} addresses", jars.len()), Done::Storage { origin, need, .. } => format!("{need:?} in the page's storage at {origin}") }));
+        Done::Cookies { names, url_contains, url_not_contains, .. } => format!("cookies {names:?} (address must contain {url_contains:?}, not {url_not_contains:?})"), Done::Jars { jars, .. } => format!("cookies at {} addresses", jars.len()), Done::Images {} => "image search results".to_string(), Done::Storage { origin, need, .. } => format!("{need:?} in the page's storage at {origin}") }));
     if !(spec.url.starts_with("https://") || spec.url.starts_with("http://")) { out(false, "error", "the address must be http(s)"); }
     // before GTK and the web view start: the web engine's processes read this when they are launched
     #[cfg(target_os = "linux")]
@@ -163,7 +195,12 @@ fn main() {
         trace("  NVIDIA on X11: the web view's DMA-BUF renderer is off");
     }
 
-    let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    let hidden = matches!(spec.done, Done::Images {});
+    #[allow(unused_mut)]
+    let mut event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    // no dock icon and no taking over from Zest for a window that is never shown
+    #[cfg(target_os = "macos")]
+    if hidden { use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS}; event_loop.set_activation_policy(ActivationPolicy::Accessory); }
     let proxy = event_loop.create_proxy();
     // tall enough for a store's whole sign-in form (Steam's runs long): most of the screen's height, 740 to 1000 points, and still resizable; never taller than the screen
     // (a Steam Deck's 800 px in Game Mode cut the bottom of Steam's QR code off)
@@ -174,7 +211,7 @@ fn main() {
     // there the window is the whole screen: asking to be maximized did nothing under gamescope, and at 660 wide Steam's page stacks its QR code under the form, below the
     // bottom of an 800 px screen (at full width it sits beside the form)
     let size = match (gamescope, event_loop.primary_monitor()) { (true, Some(m)) => m.size().to_logical::<f64>(m.scale_factor()), _ => tao::dpi::LogicalSize::new(660.0, height) };
-    let window = WindowBuilder::new().with_title(&spec.title).with_inner_size(size).with_maximized(gamescope).build(&event_loop).unwrap_or_else(|e| out(false, "error", &format!("no window: {e}")));
+    let window = WindowBuilder::new().with_title(&spec.title).with_inner_size(size).with_maximized(gamescope && !hidden).with_visible(!hidden).build(&event_loop).unwrap_or_else(|e| out(false, "error", &format!("no window: {e}")));
 
     // every page reports its address and text once loaded (a JSON page's text is what an Epic or PlayStation sign-in ends on)
     let report = r#"
@@ -224,17 +261,20 @@ fn main() {
             if (!b.checked) {{ b.checked = true; b.dispatchEvent(new Event('change', {{ bubbles: true }})); }}
             if (!said) {{ said = true; window.ipc.postMessage(JSON.stringify({{ dbg: 'ticked ' + want }})); }}
         }} catch (e) {{}} }}, 300); }})();"#, serde_json::json!(name)), None => String::new() };
+    let images = if hidden { IMAGES } else { "" };
     let (p1, p2, done_nav) = (proxy.clone(), proxy.clone(), spec.done.clone());
     let mut builder = WebViewBuilder::new()
         .with_url(&spec.url)
         .with_incognito(true)
-        .with_initialization_script(&format!("{}{report}{cancel}{storage}{tick}", match &spec.done { Done::Body { click: Some(t), url_contains, .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(url_contains)), Done::Cookies { click: Some(t), click_on: Some(u), .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(u)), _ => String::new() }))
+        .with_initialization_script(&format!("{}{report}{cancel}{storage}{tick}{images}", match &spec.done { Done::Body { click: Some(t), url_contains, .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(url_contains)), Done::Cookies { click: Some(t), click_on: Some(u), .. } => format!("window.__zc = {}; window.__zu = {};\n", serde_json::json!(t), serde_json::json!(u)), _ => String::new() }))
         .with_navigation_handler(move |url| { if let Done::Url { .. } = &done_nav { if page_done(&done_nav, &url, "").is_some() { let _ = p1.send_event(Ev::Url(url.clone())); } } true })
         .with_ipc_handler(move |req| {
             let body = req.body();
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
                 if let Some(d) = v["dbg"].as_str() { trace(&format!("  page note: {d}")); return; }
                 if let Some(t) = v["storage"].as_str() { let _ = p2.send_event(Ev::Storage(t.to_string())); return; }
+                if v["images"].is_array() { let _ = p2.send_event(Ev::Images(v["images"].to_string())); return; }
+                if let Some(why) = v["blocked"].as_str() { let _ = p2.send_event(Ev::Blocked(why.to_string())); return; }
                 if v["cancel"].as_bool() == Some(true) { let _ = p2.send_event(Ev::Cancel); return; }
                 if let Some(t) = v["probe"].as_str() { let _ = p2.send_event(Ev::Probe { url: v["u"].as_str().unwrap_or("").to_string(), text: t.to_string() }); return; }
                 let _ = p2.send_event(Ev::Page { url: v["u"].as_str().unwrap_or("").to_string(), text: v["t"].as_str().unwrap_or("").to_string() }); }
@@ -252,7 +292,7 @@ fn main() {
     { use wry::WebViewExtUnix; use webkit2gtk::{PermissionRequestExt, WebViewExt}; let allow = matches!(&spec.done, Done::Cookies { allow_permissions: true, .. }); webview.webview().connect_permission_request(move |_, request| { if allow { request.allow(); } else { request.deny(); } true }); }
 
     let started = Instant::now();
-    let limit = Duration::from_secs(spec.timeout_secs.max(30));
+    let limit = Duration::from_secs(spec.timeout_secs.max(if hidden { 5 } else { 30 }));
     // the address of the last page that finished loading: the start address is NOT used (a store's login redirect has not happened yet, and an anonymous visitor already has cookies)
     let mut current_url = String::new();
     let mut authed = false;
@@ -299,6 +339,8 @@ fn main() {
         };
         match event {
             Event::UserEvent(Ev::Url(u)) => out(true, "value", &u),
+            Event::UserEvent(Ev::Images(list)) => if hidden { out(true, "value", &list) },
+            Event::UserEvent(Ev::Blocked(why)) => if hidden { out(false, "error", &why) },
             Event::UserEvent(Ev::Storage(t)) => if let Done::Storage { need, also, .. } = &done_now { if let Some(v) = storage_value(&t, need, also) { trace("  done"); out(true, "value", &v); } },
             Event::UserEvent(Ev::Probe { url, text }) => {
                 if let Done::Cookies { probe_contains: Some(want), .. } = &done_now {

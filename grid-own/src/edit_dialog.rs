@@ -10,7 +10,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 #[derive(Clone, Copy, PartialEq)]
 enum Tab { Stats, Info }
 
-pub enum EditOut { None, Close, Save, Delete, OpenFolder, ChangeExecutable, Store, Open(String), DupLink(i64), DupUnlink, DupApprove(i64), DupReject, SyncSteam, FillMissing, ProtondbRefresh, OpenArt, HltbRescrape, HltbNone, HltbApplied,
+pub enum EditOut { None, Close, Save, Delete, OpenFolder, ChangeExecutable, Store, Open(String), DupLink(i64), DupUnlink, DupApprove(i64), DupReject, SyncSteam, FillMissing, ProtondbRefresh, OpenArt, ArtSearch(usize), HltbRescrape, HltbNone, HltbApplied,
     /// Art tab actions; the number is the art type: 0 vertical, 1 horizontal, 2 icon.
     ArtRescrape(usize), ArtFromSteam(usize), ArtUrl(usize, String), ArtClear(usize), ArtCrop(usize), ArtBrowse(usize) }
 
@@ -719,6 +719,7 @@ impl EditDialog {
             if ui_kit::nav_button_sized(ui, "SHOW FILE", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::Open(format!("file://cover/{}/{}", kinds[k], self.appid)); }
             if ui_kit::nav_button_sized(ui, "CUSTOM URL", 2.7 * r, r * 0.8, None).clicked() { self.art_url_open = !self.art_url_open; }
             if ui_kit::nav_button_sized(ui, "BROWSE SGDB \u{2197}", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtBrowse(k); }
+            if ui_kit::nav_button_sized(ui, "GOOGLE IMAGES", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtSearch(k); }
             if ui_kit::nav_button_sized(ui, "CLEAR", 2.7 * r, r * 0.8, None).clicked() { *out = EditOut::ArtClear(k); }
         });
         if self.art_url_open {

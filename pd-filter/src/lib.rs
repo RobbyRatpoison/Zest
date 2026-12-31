@@ -99,6 +99,7 @@ pub mod rollback_data;
 pub mod rollback_marker;
 pub mod plugin;
 pub mod artclient;
+pub mod image_search;
 pub mod metadata;
 pub mod hltbclient;
 pub mod emulators;

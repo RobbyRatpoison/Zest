@@ -13,7 +13,7 @@ pub enum Kind { Vertical, Horizontal, Icon, Hero }
 impl Kind {
     pub fn name(&self) -> &'static str { match self { Kind::Vertical => "vertical", Kind::Horizontal => "horizontal", Kind::Icon => "icon", Kind::Hero => "hero" } }
     pub fn parse(s: &str) -> Option<Kind> { match s { "vertical" => Some(Kind::Vertical), "horizontal" => Some(Kind::Horizontal), "icon" => Some(Kind::Icon), "hero" => Some(Kind::Hero), _ => None } }
-    fn target(&self) -> f64 { match self { Kind::Vertical => 2.0 / 3.0, Kind::Horizontal => 616.0 / 353.0, Kind::Icon => 1.0, Kind::Hero => 1920.0 / 620.0 } }
+    pub(crate) fn target(&self) -> f64 { match self { Kind::Vertical => 2.0 / 3.0, Kind::Horizontal => 616.0 / 353.0, Kind::Icon => 1.0, Kind::Hero => 1920.0 / 620.0 } }
     /// Cards have a shape a cover should fit; icons and wide art are used as they come.
     fn shaped(&self) -> bool { matches!(self, Kind::Vertical | Kind::Horizontal) }
 }
