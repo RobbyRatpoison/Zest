@@ -3,7 +3,8 @@
 //! checked against golden cases generated from the real Python (`tests/gen_pagywosg_golden.py`) on every category name of every real event.
 //!
 //! Differences on purpose: digits are ASCII only (Python's `\d` also takes other scripts' digits; no event uses them); a malformed number
-//! where Python would raise makes the condition skip instead of crashing.
+//! where Python would raise makes the condition skip instead of crashing. "begin(ning) with" counts like "start(ing) with", and an unquoted
+//! "X anywhere in the title" matches part of a word (Python misses the first and reads the second as the whole words "X anywhere").
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -132,7 +133,8 @@ pub fn classify(base: &str, has_verified: bool, has_icaio_ga: bool, has_icaio_wl
     static ON_WEEKDAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)released?\s+on\s+(?:a\s+)?({})\b", WEEKDAYS.iter().map(|m| m.0).collect::<Vec<_>>().join("|"))).unwrap());
     if let Some(m) = ON_WEEKDAY.captures(base) { return cond("release_date", "weekday_is", lookup(&WEEKDAYS, &m[1]).unwrap().to_string(), "date"); }
 
-    if let Some(m) = rx!(r"(?i)\bstart(?:s|ing)\s+with\s+(?:the\s+letters?\s+)?([A-Za-z](?:\s*[,/]\s*[A-Za-z])*(?:\s*,?\s*or\s+[A-Za-z])?)").captures(base) {
+    // every letter ends at a word boundary, or "with letters P" would give the L of "letters"
+    if let Some(m) = rx!(r"(?i)\b(?:start(?:s|ing)|begin(?:s|ning)?)\s+with\s+(?:(?:the\s+)?letters?\s+)?([A-Za-z]\b(?:\s*[,/]\s*[A-Za-z]\b)*(?:\s*,?\s*or\s+[A-Za-z]\b)?)").captures(base) {
         let letters: Vec<String> = rx!(r"\b[A-Za-z]\b").find_iter(&m[1]).map(|l| l.as_str().to_uppercase()).collect();
         if !letters.is_empty() { return vec![Class::Cond { col: "name", op: "starts_with_any", val: Val::Many(letters), reason: "starts_with" }]; }
     }
@@ -181,6 +183,11 @@ pub fn classify(base: &str, has_verified: bool, has_icaio_ga: bool, has_icaio_wl
         let col = if w == "name" { "name" } else if w == "developer" { "developers" } else { "publishers" };
         let letters: String = rx!(r"(?i),|\band\b").split(&m[2]).map(str::trim).filter(|p| p.chars().count() == 1 && p.chars().all(|c| c.is_alphabetic())).map(|p| p.to_uppercase()).collect();
         return cond(col, "contains_all", letters, "letters_required");
+    }
+    // "sum anywhere in the title": part of a word counts, unlike the whole-word rules below
+    if let Some(m) = rx!(r"(?i)\bwith\s+(.+?)\s+anywhere\s+in\s+(?:the|its|their)\s+(?:name|title)\b").captures(base) {
+        return rx!(r"(?i),|\bor\b").split(&m[1]).map(str::trim).filter(|w| !w.is_empty())
+            .map(|w| Class::Cond { col: "name", op: "contains", val: Val::One(w.to_string()), reason: "title_anywhere" }).collect();
     }
     if let Some(m) = rx!(r"(?i)^game\s+title\s+with\s+(.+)$").captures(base) { return title_words(&m[1]); }
     if let Some(m) = rx!(r"(?i)\bwith\s+(.+?)\s+in\s+(?:the|its|their)\s+(?:name|title)\b").captures(base) { return title_words(&m[1]); }
@@ -331,6 +338,16 @@ mod tests {
     use super::*;
     #[test]
     fn event_ids() { assert_eq!(event_id(2019, 6), 1); assert_eq!(event_id(2026, 8), 87); assert_eq!(event_id(2026, 11), 90); }
+    #[test]
+    fn letters_after_begin_or_start() {
+        for base in ["Games beginning with letters P", "Games starting with letters P", "Games that begin with the letter P"] {
+            assert_eq!(classify(base, false, false, false, false), vec![Class::Cond { col: "name", op: "starts_with_any", val: Val::Many(vec!["P".into()]), reason: "starts_with" }], "{base}");
+        }
+    }
+    #[test]
+    fn anywhere_in_the_title_is_part_of_a_word() {
+        assert_eq!(classify("Games with sum anywhere in the title", false, false, false, false), cond("name", "contains", "sum", "title_anywhere"));
+    }
     #[test]
     fn year_start() { assert_eq!(year_start_ts(1970), 0); assert_eq!(year_start_ts(2000), 946684800); assert_eq!(year_start_ts(2019), 1546300800); }
 }
