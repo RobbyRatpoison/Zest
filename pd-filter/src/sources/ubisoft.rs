@@ -429,7 +429,7 @@ impl LibrarySource for UbisoftSource {
         crate::installdir::set_plugin_flag(&self.config_dir, "ubisoft", &Self::choice_key(g), with)
     }
     fn install(&self, _cx: &SourceCtx, g: &GameRef, progress: &mut dyn FnMut(&str, u64, u64), cancel: &Cancel) -> Result<Installed, String> { self.native_install(g, progress, cancel) }
-    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { let f = crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)); std::fs::write(&f, if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
+    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { crate::ubisoft_play::choose(&self.native_prefix(g.appid), here) }
     fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_game(g).map(|_| self.native_prefix(g.appid)) }
     fn updates_itself(&self, g: &GameRef) -> bool { g.installed && self.native_on() && Self::native_game(g).is_some() }
     /// A newer build, or a part of the same build the account did not own before (DLC bought since).

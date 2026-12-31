@@ -244,6 +244,11 @@ impl Order {
 }
 /// Where the answer to "which saves?" waits for the next start.
 pub fn choice_file(prefix: &Path) -> PathBuf { prefix.join("zest/cloud-choice") }
+/// The person's answer to "which saves?", for the next start.
+pub fn choose(prefix: &Path, here: bool) -> Result<(), String> {
+    let f = choice_file(prefix);
+    f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&f, if here { "here" } else { "cloud" })).map_err(|e| format!("Could not save the choice: {e}"))
+}
 /// `zest --ubi-play`: asks Ubisoft for the game's ticket, starts the game and answers it until it ends. Err = why it did not start, for the person. Some = it did not start because the
 /// person has to choose first: the saves here and those in Ubisoft's cloud both changed.
 pub fn play(o: Order) -> Result<Option<crate::ubisoft_cloud::Differ>, String> {

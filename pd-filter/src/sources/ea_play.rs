@@ -5,7 +5,6 @@
 //! - the environment the EA App would pass, with a launch token and a one-time code;
 //! - the local "LSX" service games talk to: who is signed in, one-time codes for a game's own servers, Denuvo's token.
 //! No token, code, licence or detail of the PC is ever logged. Checked in December 2026 with games from activation 4.6 to 5.2, one of them in an online match.
-use crate::proc::Hide;
 use super::ea_app::{APP_CLIENT, AUTH_URL, UA};
 use super::ea_install::{bat_quote, command, place_stub, read_marker, run_batch, win_path, Marker, LAUNCHER_WIN};
 use super::ea_manifest::case_insensitive_join;
@@ -165,12 +164,46 @@ pub(super) fn licence_dir(prefix: &Path) -> PathBuf {
     let drive = if cfg!(windows) { PathBuf::from("C:\\") } else { crate::wine::c_drive(prefix) };
     drive.join("ProgramData").join("Electronic Arts").join("EA Services").join("License")
 }
-/// Windows: whether a program from this folder is running.
-pub(super) fn running_under(dir: &Path) -> bool {
-    let q = dir.to_string_lossy().replace('/', "\\").replace('\'', "''");
-    std::process::Command::new("powershell").hidden().args(["-NoProfile", "-NonInteractive", "-Command", &format!("@(Get-Process | Where-Object {{ $_.Path -and $_.Path.StartsWith('{q}\\', 'OrdinalIgnoreCase') }}).Count")])
-        .output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().is_ok_and(|n| n > 0))
+/// Windows: whether a program from this folder is running. Windows is asked directly: this is called every few seconds while a game runs, and a
+/// program started for it (PowerShell, until 2026-12) made the busy cursor flicker over the game.
+pub(crate) fn running_under(dir: &Path) -> bool {
+    let dir = dir.to_string_lossy();
+    program_paths().iter().any(|p| is_under(p, &dir))
 }
+fn is_under(program: &str, dir: &str) -> bool {
+    let plain = |s: &str| s.replace('/', "\\").to_lowercase();
+    plain(program).starts_with(&format!("{}\\", plain(dir).trim_end_matches('\\')))
+}
+/// The program files of the running processes that may be asked about.
+#[cfg(windows)]
+fn program_paths() -> Vec<String> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32EnumProcesses(ids: *mut u32, bytes: u32, used: *mut u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, len: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let (mut ids, mut used) = (vec![0u32; 8192], 0u32);
+    // SAFETY: the list's own size is passed in bytes
+    if unsafe { K32EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut used) } == 0 { return Vec::new(); }
+    ids.truncate(used as usize / 4);
+    ids.into_iter().filter_map(|id| {
+        // SAFETY: a handle that was opened is closed; the buffer's length goes with it
+        unsafe {
+            let p = OpenProcess(QUERY_LIMITED_INFORMATION, 0, id);
+            if p.is_null() { return None; }
+            let (mut name, mut len) = ([0u16; 1024], 1024u32);
+            let ok = QueryFullProcessImageNameW(p, 0, name.as_mut_ptr(), &mut len);
+            CloseHandle(p);
+            (ok != 0).then(|| String::from_utf16_lossy(&name[..len as usize]))
+        }
+    }).collect()
+}
+#[cfg(not(windows))]
+fn program_paths() -> Vec<String> { Vec::new() }
 /// Windows: the stand-in launcher beside the game, the game itself with what the EA App would pass, and a wait until nothing from its folder runs.
 #[cfg(windows)]
 fn play_windows(dir: &Path, exe: &Path, args: &str, env: &[(String, String)]) -> Result<Option<i32>, String> {
@@ -349,6 +382,8 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
     let m = read_marker(&dir).ok_or("This game's folder is missing what Zest wrote when it installed it. Install the game again.")?;
     let exe = case_insensitive_join(&dir, &m.exe);
     if !exe.is_file() { return Err(format!("{} is missing from the game folder. Install the game again.", m.exe)); }
+    // a second copy would find the first one holding the port games expect the EA App on, and its saves must not be replaced under it
+    if cfg!(windows) && running_under(&dir) { return Err("This game is already running. Close it first, and any error window it left.".into()); }
     let saves = o.saves.clone().map(|spec| crate::ea_cloud::Saves { spec, prefix: prefix.clone(), install: dir.clone(), user: o.pid.clone() });
     if let Some(s) = &saves {
         let file = crate::ubisoft_play::choice_file(&prefix); let choice = std::fs::read_to_string(&file).ok().map(|t| t == "here"); let _ = std::fs::remove_file(&file);
@@ -356,8 +391,6 @@ pub fn run(http: Arc<dyn Http>, o: Order) -> Result<Option<crate::cloud_sync::Di
         log(&format!("{}getting cloud saves", crate::cloud_sync::STEP));
         match s.rules().before(&mut s.online(&*http, &o.token), choice) { Ok(None) => {} Ok(d) => return Ok(d), Err(e) if choice.is_some() => return Err(format!("The saves were not changed: {e}")), Err(e) => { log(&format!("EA saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) } }
     }
-    // a second copy would find the first one holding the port games expect the EA App on
-    if cfg!(windows) && running_under(&dir) { return Err("This game is already running. Close it first, and any error window it left.".into()); }
     log(&format!("{}setting up", crate::cloud_sync::STEP));
     place_stub(&prefix)?;
     super::ea_install::physx(&*http, &prefix, &exe)?;
@@ -433,6 +466,11 @@ fn session_id() -> String { let h = random_hex(16); if h.len() < 32 { return h; 
 
 #[cfg(test)]
 mod tests {
+    #[test] fn a_program_belongs_to_a_folder_by_its_whole_path() {
+        let dir = "C:\\Games/EA Games\\Peggle";
+        assert!(super::is_under("c:\\games\\ea games\\peggle\\bin\\Peggle.exe", dir));
+        assert!(!super::is_under("C:\\Games\\EA Games\\Peggle Deluxe\\Peggle.exe", dir));
+    }
     /// Whether this PC's Wine says everything the license needs, without asking EA (prints only which answers came). `ZEST_EA_PREFIX` = the prefix to make; on a Mac Wine is fetched when missing.
     #[test] #[ignore] fn real_wine_answers() {
         let prefix = PathBuf::from(std::env::var("ZEST_EA_PREFIX").expect("ZEST_EA_PREFIX"));

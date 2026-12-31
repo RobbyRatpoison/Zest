@@ -56,7 +56,8 @@ impl Rules<'_> {
     /// Before a start: brings newer saves from the cloud, or says that a person has to choose. `choice` = their answer (true = the saves here).
     pub fn before(&self, c: &mut dyn Cloud, choice: Option<bool>) -> Result<Option<Differ>, String> {
         let here = self.place.read()?; let k = self.known(); let Some((set, made)) = c.newest()? else { return Ok(None) }; let (mine, theirs) = (sums(&here) != k.files, set != k.set);
-        if !theirs && choice.is_none() { return Ok(None); }   // what changed only here goes up after the game
+        // what changed only here goes up after the game; with no saves here at all (deleted, a fresh folder) the cloud's come back, or the game's blank ones would go up over them
+        if !theirs && choice.is_none() && !here.is_empty() { return Ok(None); }
         if choice == Some(true) { return self.send(c, &here).map(|_| None); }
         let mut new = c.fetch(&set)?; new.retain(|n, _| { let ok = self.place.path(n).is_some(); if !ok { log(&format!("{} saves: a cloud save does not belong to this game's folders and was left out", self.who)); } ok }); if new.is_empty() { return Ok(None); }
         if new.iter().all(|(n, b)| here.get(n) == Some(b)) { self.note(&set, &here)?; return Ok(None); }   // the same already

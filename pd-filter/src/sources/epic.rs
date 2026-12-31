@@ -440,7 +440,10 @@ impl EpicSource {
         log(&format!("Epic: starting {} ({}) from {}", g.name, s("app_name"), exe.display()));
         // a native build (the Mac build on a Mac) runs as it is; a Windows build outside Windows runs in the game's own prefix
         let native = cfg!(windows) || (s("platform") == "Mac" && cfg!(target_os = "macos"));
-        let action = if native { Action::Spawn { program: exe.to_string_lossy().to_string(), args, dir: Some(cwd.to_string_lossy().to_string()), env: vec![] } }
+        let action = if native {
+                let a = Action::Spawn { program: exe.to_string_lossy().to_string(), args, dir: Some(cwd.to_string_lossy().to_string()), env: vec![] };
+                if cfg!(windows) { self.with_saves(g, dir, marker, &account, a) } else { a }
+            }
             else { let a = crate::wine::launch_action_full(&exe, &self.native_prefix(g.appid), &args, Some(&cwd), &[])?; self.with_saves(g, dir, marker, &account, a) };
         Ok(Launch { action, record: true })
     }
@@ -678,7 +681,7 @@ impl LibrarySource for EpicSource {
     }
     fn caps(&self) -> Caps { Caps { auth: true, sync: true, rescrape: true, launch: true, installed_scan: true, description: true, art: true, store_page: true, purchase_dates: true, install: self.native_on(), uninstall: true, ..Default::default() } }
     fn native_install_choice(&self) -> Option<bool> { Some(self.native_on()) }
-    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { std::fs::write(crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)), if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
+    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { crate::ubisoft_play::choose(&self.native_prefix(g.appid), here) }
     fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_marker(g).map(|_| self.native_prefix(g.appid)) }
     fn updates_itself(&self, g: &GameRef) -> bool { g.installed && Self::native_marker(g).is_some() }
     fn update_available(&self, g: &GameRef) -> Result<Option<super::GameUpdate>, String> {

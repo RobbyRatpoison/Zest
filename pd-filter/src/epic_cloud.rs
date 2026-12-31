@@ -131,19 +131,58 @@ pub(crate) fn matches(pat: &str, name: &str) -> bool {
     fn go(p: &[char], n: &[char]) -> bool { match p.first() { None => n.is_empty(), Some('*') => (0..=n.len()).any(|i| go(&p[1..], &n[i..])), Some('?') => !n.is_empty() && go(&p[1..], &n[1..]), Some(c) => n.first() == Some(c) && go(&p[1..], &n[1..]) } }
     let l = |s: &str| { let mut v: Vec<char> = s.trim().replace('\\', "/").trim_start_matches("./").to_lowercase().chars().collect(); v.dedup_by(|a, b| *a == '*' && *b == '*'); v }; go(&l(pat), &l(name))
 }
-/// The folder's address as the game sees it -> on this disk, inside the game's own prefix or its own folder. Letter case is ignored, as on Windows.
+/// The user folders a game sees: the person's own on Windows, else those in the game's prefix.
+struct Home { dir: PathBuf, /// Documents and Saved Games, where Windows has them elsewhere (OneDrive moves them).
+    documents: Option<PathBuf>, saved_games: Option<PathBuf>, /// Nothing may lead out of this through a link.
+    limit: Option<PathBuf> }
+impl Home {
+    fn of(prefix: &Path) -> Option<Home> {
+        // (not in the tests, which must never touch the real folders)
+        #[cfg(all(windows, not(test)))]
+        { let _ = prefix; let dir = PathBuf::from(std::env::var_os("USERPROFILE")?); Some(Home { documents: shell_folder("Personal"), saved_games: shell_folder("{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"), dir, limit: None }) }
+        #[cfg(not(all(windows, not(test))))]
+        {
+            let users = crate::wine::c_drive(prefix).join("users");
+            let dir = if users.join("steamuser").is_dir() { users.join("steamuser") } else { let mut l: Vec<PathBuf> = std::fs::read_dir(&users).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && !p.is_symlink() && p.file_name().is_some_and(|n| n != "Public")).collect(); l.sort(); l.into_iter().next().unwrap_or(users.join("steamuser")) };
+            Some(Home { dir, documents: None, saved_games: None, limit: Some(prefix.to_path_buf()) })
+        }
+    }
+}
+/// Where Windows says one of the person's folders is; None = in the usual place.
+#[cfg(all(windows, not(test)))]
+fn shell_folder(name: &str) -> Option<PathBuf> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let v: String = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders").ok()?.get_value(name).ok()?;
+    expanded(&v, &|n| std::env::var(n).ok()).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+/// `%NAME%\rest` with the names filled in; None when one is unknown.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expanded(v: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut parts = v.split('%'); let mut out = parts.next().unwrap_or("").to_string();
+    while let Some(name) = parts.next() { out += &var(name)?; out += parts.next()?; }
+    Some(out)
+}
+/// The folder's address as the game sees it -> on this disk, in the user folders the game sees or its own folder. Letter case is ignored, as on Windows.
 pub(crate) fn folder(spec: &str, prefix: &Path, install: &Path, user: &str) -> Result<PathBuf, String> {
-    let bad = || "Zest cannot tell where this game keeps its saves.".to_string(); let users = crate::wine::c_drive(prefix).join("users"); let spec = spec.replace('\\', "/"); let end = spec.find('}').ok_or_else(bad)?;
-    let home = if users.join("steamuser").is_dir() { users.join("steamuser") } else { let mut l: Vec<PathBuf> = std::fs::read_dir(&users).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && !p.is_symlink() && p.file_name().is_some_and(|n| n != "Public")).collect(); l.sort(); l.into_iter().next().unwrap_or(users.join("steamuser")) };
-    let (root, first): (PathBuf, &[&str]) = match spec[..=end].to_lowercase().as_str() { "{appdata}" => (home, &["AppData", "Local"]), "{userdir}" => (home, &["Documents"]), "{usersavedgames}" => (home, &["Saved Games"]), "{userprofile}" => (home, &[]), "{installdir}" => (install.to_path_buf(), &[]), _ => return Err(bad()) };
+    folder_in(spec, &Home::of(prefix).ok_or("Zest cannot tell where this game keeps its saves.")?, install, user)
+}
+fn folder_in(spec: &str, home: &Home, install: &Path, user: &str) -> Result<PathBuf, String> {
+    let bad = || "Zest cannot tell where this game keeps its saves.".to_string(); let spec = spec.replace('\\', "/"); let end = spec.find('}').ok_or_else(bad)?;
+    let (mut moved, limit, home) = (None, home.limit.as_deref(), (home.dir.clone(), &home.documents, &home.saved_games));
+    let (home, documents, saved_games) = home;
+    let (root, first): (PathBuf, &[&str]) = match spec[..=end].to_lowercase().as_str() { "{appdata}" => (home, &["AppData", "Local"]), "{userdir}" => { moved = documents.as_ref().map(|d| ("Documents", d)); (home, &["Documents"]) } "{usersavedgames}" => { moved = saved_games.as_ref().map(|d| ("Saved Games", d)); (home, &["Saved Games"]) } "{userprofile}" => (home, &[]), "{installdir}" => (install.to_path_buf(), &[]), _ => return Err(bad()) };
     let inside = root == install; let mut parts: Vec<String> = first.iter().map(|s| s.to_string()).collect();
     for p in spec[end + 1..].split('/').filter(|p| !p.is_empty() && *p != ".") { if p == ".." { parts.pop().ok_or_else(bad)?; } else if p.eq_ignore_ascii_case("{epicid}") { parts.push(user.into()); } else if p.contains(['{', '}', ':']) { return Err(bad()); } else { parts.push(p.into()); } }
     // never a whole Documents or AppData folder
     let least = if inside { 1 } else if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("AppData")) { 3 } else { 2 }; if parts.len() < least { return Err(bad()); }
-    let mut p = root.clone();
-    for part in &parts { let exact = p.join(part); p = if exact.exists() { exact } else { std::fs::read_dir(&p).ok().and_then(|l| l.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(part))).map_or(exact, |n| p.join(n)) }; }
+    // the folder Windows moved stands in for the usual one, unless the address has climbed out of it
+    let moved = moved.filter(|(name, _)| parts.first().is_some_and(|p| p == name)); let skip = usize::from(moved.is_some());
+    let mut p = moved.map_or_else(|| root.clone(), |m| m.1.clone());
+    for part in &parts[skip..] { let exact = p.join(part); p = if exact.exists() { exact } else { std::fs::read_dir(&p).ok().and_then(|l| l.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(part))).map_or(exact, |n| p.join(n)) }; }
     // a link must not lead out of it (Documents can point to the person's own)
-    let mut there = p.as_path(); while !there.exists() { there = there.parent().ok_or_else(bad)?; } let real = |x: &Path| std::fs::canonicalize(x).map_err(|_| bad()); let limit = if inside { install } else { prefix };
+    // (on Windows the person's own folders are the place, wherever their links go)
+    let Some(limit) = (if inside { Some(install) } else { limit }) else { return Ok(p) };
+    let mut there = p.as_path(); while !there.exists() { there = there.parent().ok_or_else(bad)?; } let real = |x: &Path| std::fs::canonicalize(x).map_err(|_| bad());
     if limit.exists() && !real(there)?.starts_with(real(limit)?) { return Err(bad()); } Ok(p)
 }
 
@@ -219,6 +258,17 @@ pub(crate) mod tests {
         let d = std::env::temp_dir().join(format!("zest_epic_cloud_{tag}_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let p = d.join(".prefixes/-1"); std::fs::create_dir_all(crate::wine::c_drive(&p).join("users/steamuser/AppData/Local/g")).unwrap();
         let s = Saves::of(Spec { folder: "{appdata}/G/".into(), include: vec!["*.sav".into()], exclude: vec![] }, &p, &d.join("Game"), "ME", ("n", "c", "App")).unwrap(); assert!(!cfg!(target_os = "linux") || s.dir.ends_with("Local/g"), "letter case is the disk's"); (d, s)
     }
+    #[test] fn a_folder_windows_moved_is_followed() {
+        let d = std::env::temp_dir().join(format!("zest_moved_{}", std::process::id())); let home = Home { dir: d.join("me"), documents: Some(d.join("OneDrive/Documents")), saved_games: None, limit: None };
+        let at = |s: &str| folder_in(s, &home, &d.join("Game"), "ID").unwrap();
+        assert_eq!(at("{UserDir}/My Games/X"), d.join("OneDrive/Documents/My Games/X"));
+        assert_eq!(at("{UserSavedGames}/X/{EpicID}"), d.join("me/Saved Games/X/ID"));
+        assert_eq!(at("{AppData}/../Roaming/X"), d.join("me/AppData/Roaming/X"));
+        assert!(folder_in("{UserDir}/", &home, &d, "ID").is_err(), "never all of Documents");
+        let var = |n: &str| (n == "USERPROFILE").then(|| "C:\\Users\\me".to_string());
+        assert_eq!(expanded("%USERPROFILE%\\Documents", &var).as_deref(), Some("C:\\Users\\me\\Documents"));
+        assert_eq!(expanded("D:\\Docs", &var).as_deref(), Some("D:\\Docs")); assert_eq!(expanded("%NOPE%\\x", &var), None);
+    }
     #[test] fn the_format_is_epics() {
         // a chunk's hash as Epic's launcher made it covers the window filled up with zeros
         // (the reference value is from a separate program that gives the hashes of three real saves of Epic's launcher)
@@ -235,7 +285,8 @@ pub(crate) mod tests {
         s.after(&mut c).unwrap(); assert_eq!(c.order.len(), 2, "nothing changed, nothing sent"); w("mine"); assert_eq!(s.before(&mut c, None), Ok(None)); s.after(&mut c).unwrap(); assert!(s.safe_in_cloud() && c.files.contains_key("manifests/1.manifest"), "the older set stays");
         w("mine 2"); set(&mut c, "9", &[("a.sav", b"elsewhere")]); assert!(s.before(&mut c, None).unwrap().is_some()); assert!(s.after(&mut c).is_err()); assert_eq!(r(), "mine 2");
         assert_eq!(s.before(&mut c, Some(false)), Ok(None)); assert_eq!(r(), "elsewhere"); assert!(std::fs::read_dir(&s.copies).unwrap().any(|x| std::fs::read(x.unwrap().path().join("a.sav")).unwrap() == b"mine 2")); assert!(s.dir.join("other.txt").exists());
-        w("mine 3"); set(&mut c, "99", &[("a.sav", b"again")]); assert_eq!(s.before(&mut c, Some(true)), Ok(None)); assert!(r() == "mine 3" && s.safe_in_cloud()); let _ = std::fs::remove_dir_all(&d);
+        w("mine 3"); set(&mut c, "99", &[("a.sav", b"again")]); assert_eq!(s.before(&mut c, Some(true)), Ok(None)); assert!(r() == "mine 3" && s.safe_in_cloud());
+        std::fs::remove_file(s.dir.join("a.sav")).unwrap(); assert_eq!(s.before(&mut c, None), Ok(None)); assert_eq!(r(), "mine 3", "deleted here, the cloud unchanged: brought back"); let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn a_failure_changes_nothing() {
         let (d, s) = place("fail"); let mut c = Fake::default(); std::fs::write(s.dir.join("a.sav"), "mine").unwrap(); for r in ["Chunks", "manifests"] { c.refuse = Some(r); assert!(s.after(&mut c).is_err()); assert_eq!(c.newest(), Ok(None)); assert!(!s.safe_in_cloud()); }

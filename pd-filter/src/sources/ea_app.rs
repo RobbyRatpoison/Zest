@@ -431,8 +431,6 @@ impl EaSource {
         let user = self.get("pid").unwrap_or_default();
         // offline or no answer: what was noted last time
         let (saves, achievements) = match ei::read_marker(dir).ok_or(()).and_then(|m| self.extras_of(&token, &m.offer).map_err(|e| log(&format!("EA saves and achievements: {e}")))) { Ok(s) => s, Err(()) => (crate::ea_cloud::Saves::noted(&prefix, dir, &user).map(|s| s.spec), None) };
-        // cloud saves on Windows are not done yet: the paths are a prefix's
-        let saves = saves.filter(|_| !cfg!(windows));
         // there is no EA App for Mac, so nothing to ask there
         if cfg!(target_os = "linux") && chosen.is_none() && achievements.is_some() { return Ok(Launch { action: Action::AskLauncher { separate_saves: saves.is_none() }, record: false }); }
         let order = super::ea_play::Order { dir: dir.to_string_lossy().into(), prefix: prefix.to_string_lossy().into(), token, pid: user, name: self.get("display_name").unwrap_or_default(), config: self.config_dir.to_string_lossy().into(), db: self.db.to_string_lossy().into(), saves, achievements };
@@ -687,7 +685,7 @@ impl LibrarySource for EaSource {
         if with { self.app_prefix()?; }
         crate::installdir::set_plugin_flag(&self.config_dir, "ea_app", &Self::choice_key(g).ok_or("Zest did not install this game")?, with)
     }
-    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { std::fs::write(crate::ubisoft_play::choice_file(&self.native_prefix(g.appid)), if here { "here" } else { "cloud" }).map_err(|e| format!("Could not save the choice: {e}")) }
+    fn choose_saves(&self, g: &GameRef, here: bool) -> Result<(), String> { crate::ubisoft_play::choose(&self.native_prefix(g.appid), here) }
     fn own_prefix(&self, g: &GameRef) -> Option<PathBuf> { Self::native_game(g).map(|_| self.native_prefix(g.appid)) }
     fn launch(&self, g: &GameRef) -> Result<Launch, String> {
         if let Some(dir) = Self::native_game(g).filter(|_| g.installed) { return self.native_launch(g, &dir); }

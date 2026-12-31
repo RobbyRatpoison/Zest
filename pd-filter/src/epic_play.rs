@@ -27,8 +27,8 @@ impl Order {
 /// Starts the game and waits for its end. Some = it did not start because the person has to choose first: the saves here and those in Epic's cloud both changed.
 pub fn play(o: Order) -> Result<Option<Differ>, String> {
     let http = UreqHttp::new(); let prefix = PathBuf::from(&o.prefix);
-    // a prefix that was never used has no folders yet
-    if !crate::wine::c_drive(&prefix).join("users").is_dir() { log(&format!("{}setting up for the first time", crate::cloud_sync::STEP)); if let Err(e) = crate::sources::ea_install::run_batch(&prefix, &["ver".into()], Duration::from_secs(180)) { log(&format!("Epic saves: the prefix is not ready: {e}")); } }
+    // a prefix that was never used has no folders yet (Windows uses the person's own)
+    if !cfg!(windows) && !crate::wine::c_drive(&prefix).join("users").is_dir() { log(&format!("{}setting up for the first time", crate::cloud_sync::STEP)); if let Err(e) = crate::sources::ea_install::run_batch(&prefix, &["ver".into()], Duration::from_secs(180)) { log(&format!("Epic saves: the prefix is not ready: {e}")); } }
     play_with(&o, &mut |first| {
         let token = if first || crate::signins::now() < o.until { o.token.clone() } else {
             // a long session: renewed as the app does it, and kept for it
@@ -40,6 +40,8 @@ pub fn play(o: Order) -> Result<Option<Differ>, String> {
 }
 type Open<'a> = dyn FnMut(bool) -> Result<Box<dyn Store + 'a>, String> + 'a;
 fn play_with(o: &Order, open: &mut Open) -> Result<Option<Differ>, String> {
+    // nothing may replace the saves of a game that is running
+    if cfg!(windows) && crate::sources::ea_play::running_under(Path::new(&o.dir)) { return Err(format!("{} is already running.", o.name)); }
     let prefix = Path::new(&o.prefix); let file = crate::ubisoft_play::choice_file(prefix); let choice = std::fs::read_to_string(&file).ok().map(|t| t == "here"); let _ = std::fs::remove_file(&file);
     // what goes wrong with saves never keeps a game from starting
     let saves = Saves::of(o.spec.clone(), prefix, Path::new(&o.dir), &o.user, (&o.namespace, &o.catalog, &o.app)).map_err(|e| { log(&format!("Epic saves: {e}")); log(crate::cloud_sync::NOT_FETCHED) }).ok();
@@ -50,6 +52,7 @@ fn play_with(o: &Order, open: &mut Open) -> Result<Option<Differ>, String> {
     log(&format!("Epic play: {} ended ({:?})", o.name, st.code())); if !st.success() && t.elapsed() < Duration::from_millis(1500) { return Err(format!("{} exited at once (code {})", o.name, st.code().map_or("?".into(), |c| c.to_string()))); }
     // a game can go on after the program that started it
     while crate::wine::prefix_in_use(prefix) { std::thread::sleep(Duration::from_secs(2)); }
+    if cfg!(windows) && saves.is_some() { loop { std::thread::sleep(Duration::from_secs(5)); if !crate::sources::ea_play::running_under(Path::new(&o.dir)) { break; } } }
     if let Some(s) = &saves { if let Err(e) = open(false).and_then(|mut c| s.after(c.as_mut())) { log(&format!("Epic saves: not sent: {e}")); log(crate::cloud_sync::NOT_SENT); } }
     Ok(None)
 }

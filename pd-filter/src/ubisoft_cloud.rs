@@ -159,7 +159,8 @@ impl Saves {
     pub fn before(&self, st: &mut dyn Store, choice: Option<bool>) -> Result<Option<Differ>, String> {
         let Some(e) = st.list()? else { return Ok(None) }; let here = local(&self.dir).map_err(|e| format!("Could not read the saves: {e}"))?; let k = self.known(); let cloud = slots(&e); let revision = e["revision"].as_u64();
         let (mine, theirs) = (sums(&here) != k.files, !cloud.is_empty() && revision != k.revision);
-        if !theirs && choice.is_none() { return Ok(None); }   // what changed only here goes up after the game
+        // what changed only here goes up after the game; with no saves here at all (deleted, a fresh folder) the cloud's come back, or the game's blank ones would go up over them
+        if !theirs && choice.is_none() && !(here.is_empty() && !cloud.is_empty()) { return Ok(None); }
         if mine && !here.is_empty() && choice.is_none() {
             let made = here.keys().filter_map(|s| std::fs::metadata(self.dir.join(format!("{s}.save"))).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).max().unwrap_or(0);
             let t = &e["obj"]["timestamp"]; return Ok(Some(Differ { here: made, cloud: t.as_i64().or_else(|| t.as_str()?.parse().ok()).unwrap_or(0) }));
@@ -223,7 +224,8 @@ mod tests {
         let kept: Vec<_> = std::fs::read_dir(&s.copies).unwrap().map(|x| x.unwrap().path()).collect(); assert_eq!((kept.len(), std::fs::read(kept[0].join("1.save")).unwrap()[599]), (1, 7));
         // another PC wrote: taken as it is, and a save it deleted goes here too
         c.files.insert("1".into(), save(20)); c.entity.as_mut().unwrap()["revision"] = json!(5); c.entity.as_mut().unwrap()["obj"]["slots"] = json!([{"id": 1, "size": 600}]);
-        assert_eq!(s.before(&mut c, None), Ok(None)); assert_eq!((local(&s.dir).unwrap().len(), last("1")), (1, 20)); let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(s.before(&mut c, None), Ok(None)); assert_eq!((local(&s.dir).unwrap().len(), last("1")), (1, 20));
+        std::fs::remove_file(s.dir.join("1.save")).unwrap(); assert_eq!(s.before(&mut c, None), Ok(None)); assert_eq!(last("1"), 20, "deleted here, the cloud unchanged: brought back"); let _ = std::fs::remove_dir_all(&d);
     }
 #[test] fn a_game_that_never_sent_a_save_gets_its_first_list() {
         let (d, s) = place("first"); std::fs::write(s.dir.join("1.save"), save(3)).unwrap();
