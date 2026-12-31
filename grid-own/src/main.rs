@@ -1595,9 +1595,10 @@ enum Modal { Message(Box<pd_filter::messages::Message>), Groups(Box<groups_dialo
 const MENU: [(&str, &str); 7] = [("game_sources", "Game Sources \u{203A}"), ("library_tools", "Library Tools \u{203A}"), ("community", "Community Tools \u{203A}"), ("data", "Backup, Import & Export"),
     ("settings", "Settings \u{203A}"), ("help", "Help \u{203A}"), ("update", "Check for Updates")];
 /// Help: (menu key, title, what it does).
-const HELP: [(&str, &str, &str); 4] = [("tutorial", "Tutorial", "A tour of everything Zest does"),
+const HELP: [(&str, &str, &str); 5] = [("tutorial", "Tutorial", "A tour of everything Zest does"),
     ("changelog", "Changelog", "What changed in this version and every one before it"),
     ("send_log", "Send Log to Developer", "Sends Zest's log (never your sign-ins or keys) so a problem can be looked into"),
+    ("data_folder", "Open Data Folder", "Where Zest keeps your library, settings and pictures"),
     ("discord", "Discord \u{2197}", "The community server: questions, ideas and bug reports")];
 /// Library Tools: (menu key, title, what it does).
 const LIBRARY_TOOLS: [(&str, &str, &str); 5] = [("groups", "Groups", "Add, rename, merge and delete your game groups"), ("duplicates", "Duplicates", "Review same-name games, link copies, choose which store's copy is shown"),
@@ -1734,6 +1735,8 @@ struct Own {
     shot_select: Option<usize>,   // --select N: start in selection mode with the first N games chosen (headless renders)
     badges: std::sync::Arc<std::collections::HashMap<i64, home::BadgeData>>,
     badge_cfg: Option<std::sync::Arc<home::BadgeCfg>>,
+    /// Settings > Appearance > List Icons is STORE.
+    list_store_icons: bool,
     /// Every game's store (`HomeData::platforms`), for the list view's stand-in icons.
     platforms: std::sync::Arc<std::collections::HashMap<i64, String>>,
     badge_tex: std::collections::HashMap<String, Option<egui::TextureHandle>>,
@@ -2551,8 +2554,8 @@ impl Own {
                 // the icon's room is kept when a game has none (or it is still loading), so every title starts at the same place
                 let side = row_h - 6.0;
                 let own = self.list_icons.get(&appid_row).cloned().flatten();
-                // a game without its own icon shows its store's: the one chosen in Settings > Game Cards, else the bundled logo the card badge uses
-                let shown = own.or_else(|| self.store_icon(ui.ctx(), appid_row));
+                // a game without its own icon (or every game, with List Icons on STORE) shows its store's: the one chosen in Settings > Game Cards, else the bundled logo the card badge uses
+                let shown = if self.list_store_icons { self.store_icon(ui.ctx(), appid_row).or(own) } else { own.or_else(|| self.store_icon(ui.ctx(), appid_row)) };
                 if let Some(t) = shown {
                     ui.painter().image(t.id(),egui::Rect::from_min_size(egui::pos2(rect.min.x + 10.0, rect.min.y + 3.0), egui::vec2(side, side)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 }
@@ -3259,6 +3262,11 @@ impl Own {
                 }
                 self.edit = Some(d);
             }
+            O::ArtSearch(k) => {
+                let art = std::sync::Arc::new(pd_filter::artclient::Art::new(std::sync::Arc::new(pd_filter::net::UreqHttp::new()), std::sync::Arc::new(artstore::FsStore { root: hs.data.root_dir(), db: hs.data.db_path(), stage: false }), std::sync::Arc::new(artstore::DbHooks::new(hs.data.db_path(), None)), None));
+                self.picker = Some(sgdb_picker::SgdbPicker::open_web(&self.ctx, art, d.appid, k, d.title_for_search()));
+                self.edit = Some(d);
+            }
             O::ArtClear(k) => {
                 // staged like any other art change: the picture leaves when the dialog is saved, and a CLOSE brings it back
                 artstore::stage_clear(&hs.data.root_dir(), artstore::KINDS[k], d.appid); hs.toast("Art cleared: SAVE keeps that, CLOSE brings it back"); d.art_changed();
@@ -3376,6 +3384,7 @@ impl Own {
         if let Some(a) = self.menu_action.take() {
             match a {
                 "discord" => open_url("https://discord.gg/ESqXvFWkFe"),
+                "data_folder" => open_url(&hs.data.root_dir().to_string_lossy()),
                 "companion" => { open_url(pd_filter::companion::INSTALL_URL); hs.toast("Opened in your browser: with Tampermonkey installed it offers to install the Zest Companion userscript"); }
                 "blaeo_ready" => self.blaeo_open = true,
                 "tutorial" => self.modal = Some(Modal::Tutorial(Box::new(tutorial_dialog::TutorialDialog::new()))),
@@ -3667,7 +3676,7 @@ impl Own {
                         ui.add_space(0.5 * r);
                     }
                 });
-                match pick { Some("discord") => { self.menu_action = Some("discord"); Some(Modal::Help) } Some(k) => { self.menu_action = Some(k); None } None if out.closed => None, None => Some(Modal::Help) }
+                match pick { Some(k @ ("discord" | "data_folder")) => { self.menu_action = Some(k); Some(Modal::Help) } Some(k) => { self.menu_action = Some(k); None } None if out.closed => None, None => Some(Modal::Help) }
             }
             Modal::Community => {
                 // Play or Pay: the thread's answer, then the group edits on the library
@@ -6117,7 +6126,7 @@ impl Own {
         let mut hs = self.home.take();
         if let Some(h) = hs.as_mut() { if std::mem::take(&mut self.status_clicked) { match h.sync.as_ref().or(h.fill_art.as_ref()) { Some(j) => { j.cancel(); if let Some(f) = &h.fill_art { f.cancel(); } } None => { h.notices.pop(); } } } self.status = h.status_line(); }
         if let Some(h) = hs.as_mut() { if h.companion_ctx.is_none() { h.companion_ctx = Some(self.ctx.clone()); } h.steam_tick(&self.ctx); h.sync_tick(); if std::mem::take(&mut h.packs_stale) { self.settle_until = Some(Instant::now() + Duration::from_secs(8)); self.packs_checked = false; self.list_icons.clear(); } }
-        if let Some(h) = hs.as_mut() { self.ensure_library(h); self.outlines = h.data.outlines.clone(); self.badges = h.data.badges.clone(); self.platforms = h.data.platforms.clone(); self.badge_cfg = h.data.badge_cfg.clone(); }
+        if let Some(h) = hs.as_mut() { self.ensure_library(h); self.outlines = h.data.outlines.clone(); self.badges = h.data.badges.clone(); self.platforms = h.data.platforms.clone(); self.badge_cfg = h.data.badge_cfg.clone(); self.list_store_icons = h.data.state_json().get("list_icons").and_then(|v| v.as_str()) == Some("store"); }
         if let Some(h) = hs.as_ref() { gamepad::apply_state(h.data.state_json()); }
         if let Some(h) = hs.as_mut() { self.publish_bar(h); }
         self.rs_db = hs.as_ref().map(|h| h.data.db_path()); self.rs_sort = hs.as_ref().map(|h| h.data.view_values().0).unwrap_or_default();
@@ -6978,7 +6987,7 @@ fn build_own(root: &PathBuf, args: &[String], first_note: Option<String>, ctx: e
     let mut app = Own {
         window: None, surface: None, ctx, egui_winit: None, intro: None, play_intro: None, trailer: None, behind: Default::default(), sfx: Default::default(),
         renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra), core, layer: Layer::new(),
-        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, want_pin: None, pin_tabs: Vec::new(), pin: None, go_pin: None, views: Default::default(), home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: true, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status_at: None, list_status: Default::default(), list_edit: None, details: details_page::DetailsPage::new(&root), details_out: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, platforms: Default::default(), badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
+        cw, lay: Lay { cols: 1, cw: 200, x_off: 0 }, theme, bg, page: start_page, head_hot: None, want_head: None, want_fullscreen: false, shot: arg("--screenshot").map(|p| (PathBuf::from(p), 0)), shot_size: arg("--screenshot").map(|_| (size[0] as usize, size[1] as usize)), want_page: None, want_pin: None, pin_tabs: Vec::new(), pin: None, go_pin: None, views: Default::default(), home, cjk_done, cjk_at: now, lib_reloaded_at: None, win_maximized: saved_win.as_ref().and_then(|v| v.get("maximized")).and_then(|v| v.as_bool()).unwrap_or(false), win_fullscreen: saved_win.as_ref().and_then(|v| v.get("fullscreen")).and_then(|v| v.as_bool()).unwrap_or(false), win_normal: (size[0] as u32, size[1] as u32), win_max: (0, 0), want_exit: false, menu_open: false, filter: None, bulk: None, pag: None, pag_open: false, pag_hidden: false, santa: None, miam: None, santa_open: false, miam_open: false, blaeo: None, blaeo_parked: None, whats_new_checked: false, blaeo_open: false, sg_unmatched: None, sg_unmatched_open: false, pop_rx: None, pop_plan: None, pop_status: None, pag_autosave: false, crop: None, crop_arg: None, picker: None, bulk_open: false, bulk_tab_arg: None, filter_open: false, filter_demo: false, edit: None, edit_arg: None, menu_action: None, modal: None, lib_header: String::new(), lib_head: Default::default(), lib_full: None, search: String::new(), search_applied: String::new(), search_init: false, search_edit_at: None, dice: None, dice_pick: false, scroll_to: None, want_clear: false, want_show_all: false, groups: Vec::new(), collapsed: HashSet::new(), toggle: None, view_open: false, view_vals: ("name".into(), "ASC".into(), String::new()), view_stage: (String::new(), String::new(), String::new(), 200.0), view_changes: Vec::new(), tier_job: None, tier_pending: true, pack_job: None, fill_wanted, fill_job: None, shape_job: shape_waiting, packs_checked: false, settle_until: None, applied_cw: cw, root: root.clone(), lib_loaded: false, lib_warm: false, lib_grid: None, lib_focus_sig: ((usize::MAX, 0, 0), (0, 0)), lib_mouse_card: None, edit_corner: None, edit_rect: None, edit_click: None, list_mode: list_start, list_sel: None, list_saved: None, list_menu: None, list_center: true, list_cover: None, list_icons: Default::default(), list_status_at: None, list_status: Default::default(), list_edit: None, details: details_page::DetailsPage::new(&root), details_out: None, list_resync: None, list_out: None, tip_pin: None, tip_target: None, tip_cache: None, tip_quals: None, tip_fields: None, tip_since: None, tip_cover: None, badges: Default::default(), badge_cfg: None, list_store_icons: false, platforms: Default::default(), badge_tex: Default::default(), shot_select: arg("--select").and_then(|v| v.parse().ok()), select_mode: false, selected: HashSet::new(), sel_press: None, shot_wheel: arg("--wheel").and_then(|v| v.parse().ok()), outlines: Default::default(), shot_switch: arg("--switch"), shot_rclick: arg("--rclick").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), shot_hover: arg("--hover").and_then(|v| { let mut it = v.split(','); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }), rt: None, rlog: ResizeLog::default(), sim_w: None, y: 0.0, last_y: 0.0, size,
         auto: auto.then(|| Auto { pass: 0, started: now, y: 0.0, last: now, fresh: true, sharp: 0.0, any: 0.0, frames: 0 }),
         pass_limit: std::env::var("PASS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(PASSES.len()),
         next_wake: None, keep_drawing: false, pad_move: None, pad_adjust: false, pad_wrap: None, pad_hover: None, pad_nav_rects: Vec::new(), pad_tab: None, pad_stepping: None, pad_popup: None, pad_popup_was_open: false, pad_popup_close: false, pad_typing: false, pad_good: None, pad_scroll: Default::default(), rs_db: None, rs_sort: String::new(), rs_preview: (Instant::now(), 0, String::new()), rs_since: None, rs_at: Instant::now(), rs_px: 0.0, rs_mult: 1.0, pad_queue: Default::default(), unfocused_since: None, rested: false, pad_cur: None, lib_zoom: Default::default(), lib_zoom_tex: Default::default(), lib_zoom_at: Instant::now(), lib_zoom_y: 0.0, pad_nav: None, pad_bar: None, pad_bar_items: Vec::new(), pad_empty: None, pad_menu: false, pad_dir: None, pad_show: false, pad_ring: None, status: None, status_clicked: false, notes: Vec::new(), note_hidden: None, note_shown: None, starting_lines: Vec::new(), alert: None, selftest: None, healthy_marked: false, parts: Vec::new(), intervals: Vec::new(), last_frame: now, live: now,

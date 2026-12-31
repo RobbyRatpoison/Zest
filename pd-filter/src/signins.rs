@@ -27,9 +27,18 @@ fn edit(dir: &Path, store: &str, f: impl FnOnce(&mut Map<String, Value>)) {
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
 
 /// A new sign-in: what was known about the last one goes. `ends` = when its cookie runs out, if the sign-in window saw that.
-pub fn started(dir: &Path, store: &str, ends: Option<i64>) { edit(dir, store, |m| { m.retain(|k, _| k == "told_ended"); if let Some(e) = ends { m.insert("ends".into(), json!(e)); } }); }
+pub fn started(dir: &Path, store: &str, ends: Option<i64>) { edit(dir, store, |m| { m.retain(|k, _| k == "told_ended" || k == "in"); if let Some(e) = ends { m.insert("ends".into(), json!(e)); } }); }
 /// The user signed in or out: an ended sign-in is answered. (Not part of `started`: an attempt that fails answers nothing.)
 pub fn settled(dir: &Path, store: &str) { edit(dir, store, |m| { m.remove("told_ended"); }); }
+/// What a store just said about itself. One that was signed in and no longer is (refused, or what was saved is gone) counts as ended, unless the user disconnected it.
+pub fn seen(dir: &Path, store: &str, connected: bool) {
+    let was = read(dir).get(store).is_some_and(|v| v["in"] == true);
+    // written only when something changes: every write makes the dialogs look again
+    if connected && !was { edit(dir, store, |m| { m.insert("in".into(), json!(true)); }); }
+    if !connected && was { edit(dir, store, |m| { m.remove("in"); m.insert("told_ended".into(), json!(true)); }); }
+}
+/// The user disconnected the store: being signed out of it is expected.
+pub fn disconnected(dir: &Path, store: &str) { edit(dir, store, |m| { m.remove("in"); m.remove("told_ended"); }); }
 /// The stores whose sign-in ended and has not been answered.
 pub fn ended(dir: &Path) -> Vec<String> { let mut v: Vec<String> = read(dir).iter().filter(|(_, v)| v["told_ended"] == true).map(|(k, _)| k.clone()).collect(); v.sort(); v }
 /// The site gave the sign-in a new end.
@@ -87,6 +96,8 @@ pub fn keep_cookies(dir: &Path, store: &str, key: &str, used: &str, bare: Option
 
 /// Asks every store that was not asked today. What to tell the user: at most one line about sign-ins that ended and one about sign-ins about to end, each sign-in once.
 pub fn daily(dir: &Path, sources: &[Arc<dyn LibrarySource>], now: i64) -> Vec<String> {
+    // earlier versions checked the Battle.net account daily and reported its end, which is expected: what they noted goes
+    if read(dir).get("battle_net").is_some_and(|v| v.get("checked").is_some()) { edit(dir, "battle_net", |m| m.retain(|k, _| !matches!(k.as_str(), "checked" | "told_ended" | "in"))); }
     let known = read(dir);
     let due: Vec<&Arc<dyn LibrarySource>> = sources.iter().filter(|s| { let at = known.get(s.id()).and_then(|v| v["checked"].as_i64()).unwrap_or(0); at > now || now - at >= EVERY }).collect();
     crate::net::log(&format!("sign-ins: the daily look ({} of {} stores due)", due.len(), sources.len()));
@@ -97,7 +108,12 @@ pub fn daily(dir: &Path, sources: &[Arc<dyn LibrarySource>], now: i64) -> Vec<St
     let (mut ended, mut soon) = (vec![], vec![]);
     for (s, a) in answers {
         // no answer (offline), or nothing to ask: looked at again at the next start
-        let Some(good) = a else { continue };
+        let Some(good) = a else {
+            // nothing to ask: for a store that was signed in, what was saved may be gone
+            if known.get(s.id()).is_some_and(|v| v["in"] == true) && s.auth_status().is_ok_and(|st| !st.connected) { seen(dir, s.id(), false); ended.push(s.label().to_string()); }
+            continue
+        };
+        if good { seen(dir, s.id(), true); }
         crate::net::log(&format!("sign-ins: {} {}", s.id(), if good { "is good" } else { "has ended" }));
         let end = ends_of(dir, s.as_ref());
         edit(dir, s.id(), |m| {
@@ -181,5 +197,16 @@ mod tests {
         *s.ends.lock().unwrap() = Some(NOW + 20 * 86400 + 3); assert!(daily(&d, &all, later + 86400).is_empty(), "the same end, a moment off");
         *s.ends.lock().unwrap() = Some(later + 6 * 86400 + 86400); assert_eq!(daily(&d, &all, later + 2 * 86400).len(), 1, "a new end");
     }
+    #[test] fn an_end_noted_for_the_battle_net_account_by_an_earlier_version_is_dropped() {
+        let d = tmp("bnet"); std::fs::write(d.join(FILE), r#"{"battle_net":{"checked":1,"told_ended":true},"gog":{"checked":1,"told_ended":true}}"#).unwrap();
+        daily(&d, &[], NOW); assert_eq!(ended(&d), ["gog"]);
+    }
     #[test] fn days_are_written_out() { assert_eq!(day(1_798_761_600 + 43200).split(' ').next(), Some("January")); assert_eq!(day(951_782_400 + 43200), "February 29"); }
+    #[test] fn a_store_that_stops_being_signed_in_is_flagged_unless_the_user_disconnected_it() {
+        let d = std::env::temp_dir().join(format!("zest_seen_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        seen(&d, "gog", false); assert!(ended(&d).is_empty(), "never signed in");
+        seen(&d, "gog", true); started(&d, "gog", None); seen(&d, "gog", false); assert_eq!(ended(&d), ["gog"]);
+        seen(&d, "epic", true); disconnected(&d, "epic"); seen(&d, "epic", false); assert_eq!(ended(&d), ["gog"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

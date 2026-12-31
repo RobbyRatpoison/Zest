@@ -84,7 +84,11 @@ impl PluginsDialog {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Folder(i, p) => { if let Some(p) = p { self.rows[i].dir_edit = Some(p.to_string_lossy().into_owned()); } }
-                Msg::Status(i, r) | Msg::Done(i, r) => { let row = &mut self.rows[i]; row.busy = false; match r { Ok((c, u)) => { row.connected = Some(c); row.until = if c { pd_filter::signins::until(&root, self.plugins[i].src.as_ref()) } else { String::new() }; row.user = u; row.error = None; if c { row.pasting = None; row.value.clear(); } } Err(e) => row.error = Some(e) } }
+                m @ (Msg::Status(..) | Msg::Done(..)) => {
+                    let asked = matches!(m, Msg::Status(..));
+                    let (Msg::Status(i, r) | Msg::Done(i, r)) = m else { unreachable!() };
+                    // a fresh sign-in is remembered too; only a status that was asked for can say one has ended
+                    if let Ok((c, _)) = &r { if asked || *c { pd_filter::signins::seen(&root, self.plugins[i].src.id(), *c); } } let row = &mut self.rows[i]; row.busy = false; match r { Ok((c, u)) => { row.connected = Some(c); row.until = if c { pd_filter::signins::until(&root, self.plugins[i].src.as_ref()) } else { String::new() }; row.user = u; row.error = None; if c { row.pasting = None; row.value.clear(); } } Err(e) => row.error = Some(e) } }
                 Msg::Account(i, r) => { let row = &mut self.rows[i]; row.account_busy = false; match r { Ok(v) => { row.account = Some(v); row.account_error = None; } Err(e) => row.account_error = Some(e) } }
                 Msg::Begin(i, r) => { let row = &mut self.rows[i]; row.busy = false; match r { Ok((url, ins, ph)) => { row.pasting = Some((ins, ph)); row.error = None; if !url.is_empty() { self.pending_url = Some(url); } } Err(e) => row.error = Some(e) } }
             }
@@ -206,7 +210,7 @@ impl PluginsDialog {
                                     if p.sign_in_hint().is_none() && ui_kit::button(ui, "DISCONNECT", Kind::Plain, accent, r).clicked() && !row.busy {   // a store signed in inside its launcher has nothing to disconnect here
                                         row.busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
                                         let root = root0.clone();
-                                        std::thread::spawn(move || { let r = p2.auth_disconnect(); if r.is_ok() { crate::notices::settled(&root, p2.id()); } let _ = tx.send(Msg::Done(i, r.map(|_| (false, None)))); ctx2.request_repaint(); });
+                                        std::thread::spawn(move || { let r = p2.auth_disconnect(); if r.is_ok() { crate::notices::settled(&root, p2.id()); pd_filter::signins::disconnected(&root, p2.id()); } let _ = tx.send(Msg::Done(i, r.map(|_| (false, None)))); ctx2.request_repaint(); });
                                     }
                                 }
                                 if row.connected != Some(true) || (expired && p.account_login().is_none()) {
@@ -314,7 +318,7 @@ impl PluginsDialog {
                                 if cur.is_some() && ui_kit::button(ui, "FORGET", Kind::Plain, accent, r).on_hover_text("Stop using this folder (the folder itself is not touched)").clicked() && !row.busy {
                                     row.busy = true; let (p2, tx, ctx2) = (p.clone(), self.tx.clone(), self.ctx.clone());
                                     let root = root0.clone();
-                                    std::thread::spawn(move || { let r = p2.auth_disconnect(); if r.is_ok() { crate::notices::settled(&root, p2.id()); } let _ = tx.send(Msg::Done(i, r.map(|_| (false, None)))); ctx2.request_repaint(); });
+                                    std::thread::spawn(move || { let r = p2.auth_disconnect(); if r.is_ok() { crate::notices::settled(&root, p2.id()); pd_filter::signins::disconnected(&root, p2.id()); } let _ = tx.send(Msg::Done(i, r.map(|_| (false, None)))); ctx2.request_repaint(); });
                                     row.folder = None;
                                 }
                             });
@@ -322,6 +326,7 @@ impl PluginsDialog {
                         if let Some(al) = p.account_login() {
                             let state = match &row.account { Some((true, u)) => format!("{}: signed in{}", al.label, u.as_ref().map(|u| format!(" as {u}")).unwrap_or_default()), Some((false, _)) => format!("{}: not signed in ({})", al.label, if p.id() == "ubisoft" { if p.native_install_choice().is_some() { "optional: lists your games without Ubisoft Connect, and lets Zest download them" } else { "optional: lists your games without Ubisoft Connect" } } else { "optional: adds games you own but have not installed, and purchase dates" }), None => format!("{}: checking...", al.label) };
                             ui.label(ui_kit::muted(state, 0.8 * r));
+                            if p.id() == "battle_net" { ui.label(ui_kit::muted("This sign-in doesn't last long. Sign in just before you want to sync your account's games.", 0.75 * r)); }
                             if let Some(e) = &row.account_error { ui.label(egui::RichText::new(e).size(0.8 * r).color(crate::ui_kit::text_danger())); }
                             ui.horizontal(|ui| {
                                 if matches!(row.account, Some((true, _))) || expired {

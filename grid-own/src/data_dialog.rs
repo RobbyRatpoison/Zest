@@ -111,14 +111,6 @@ impl DataDialog {
                 });
             }
             ui.add_space(0.6 * r);
-            ui.label(egui::RichText::new("Folders").color(ui_kit::TEXT()).strong().size(r));
-            ui.horizontal(|ui| {
-                if ui_kit::button(ui, "OPEN DATA FOLDER", Kind::Plain, accent, r).clicked() { crate::open_url(&self.root.to_string_lossy()); }
-                if ui_kit::button(ui, "OPEN PROGRAM FOLDER", Kind::Plain, accent, r).clicked() {
-                    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) { crate::open_url(&dir.to_string_lossy()); }
-                }
-            });
-            ui.add_space(0.6 * r);
             ui.label(egui::RichText::new("Import from Playnite").color(ui_kit::TEXT()).strong().size(r));
             ui.label(ui_kit::muted("Dates, playtime, statuses and categories from a Playnite backup.", 0.82 * r));
             if ui_kit::button(ui, "IMPORT FROM PLAYNITE...", Kind::Plain, accent, r).clicked() { out = DataOut::OpenPlaynite; }

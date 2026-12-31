@@ -2,6 +2,27 @@
 
 Notes shown in Zest's "What's new" window after an update. One `## vX.Y.Z` section per release, newest first: an optional one-line headline right under the version (Check for Updates shows only that line), then bullets under `###` headings: `### New` for new features, then one heading per feature area that changed (`### Game Cards`, `### Filters`, ...) with improvements and fixes together, and `### Other` for the odd ones. Reuse a heading's exact name from earlier releases.
 
+## v2026.12.11
+PAGYWOSG filters for January, and cloud saves for Epic and EA games on Windows.
+
+### New
+- Windows: cloud saves for Epic and EA games played without their launchers.
+- List view can show game icons or store icons.
+- Edit Game has a Google Images button: search for cover, icon and wide art and pick one inside Zest.
+
+### Filters
+- PAGYWOSG: "Games beginning with letters" categories are now filled in automatically.
+- PAGYWOSG: "anywhere in the title" categories now match part of a word, instead of matching nothing.
+
+### Stores
+- Sync All now flags stores you're signed out of.
+- Cloud saves of Epic, EA and Ubisoft games come back if the saves on your PC are deleted.
+- Windows: the busy cursor no longer flickers while a game is running.
+- Battle.net: the account sign-in running out is no longer reported, since it never lasts long.
+
+### Other
+- Help has a new Open Data Folder button.
+
 ## v2026.12.10
 EA and Ubisoft launcher bypass on Windows, and UI scale up to 200%.
 

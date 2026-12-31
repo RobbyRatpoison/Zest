@@ -57,11 +57,11 @@ pub fn save_login(http: &dyn Http, dir: &Path, raw_json: &str) -> Result<String,
 }
 
 /// Is the saved sign-in still good? The website's own session ends after half an hour, and the longer sign-in opens a new one (`warm_up`), so "signed out" only counts after that was
-/// tried. The renewed cookies are saved. `renew` = open a new session even when the old one still works (the daily check). None = nothing saved, or no answer.
-pub fn still_signed_in(http: &dyn Http, dir: &Path, renew: bool) -> Option<bool> {
+/// tried. The renewed cookies are saved. None = nothing saved, or no answer.
+pub fn still_signed_in(http: &dyn Http, dir: &Path) -> Option<bool> {
     let saved = saved_cookies(dir)?;
     let mut s = Session::new(http, saved.clone());
-    let mut ok = if renew { Some(false) } else { s.check_connection() };
+    let mut ok = s.check_connection();
     if ok == Some(false) { s.warm_up(); ok = s.check_connection(); }
     if ok == Some(true) && s.jar != saved && saved_cookies(dir).as_ref() == Some(&saved) { let _ = crate::account::plugin_secret_set(dir, "battle_net", "web_cookies", Some(&serde_json::to_string(&s.jar).unwrap_or_default())); }
     ok
@@ -261,13 +261,13 @@ mod tests {
     }
     #[test] fn an_ended_session_is_renewed_before_it_counts_as_signed_out() {
         let d = std::env::temp_dir().join(format!("zest_bnet_lapsed_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
-        assert_eq!(still_signed_in(&Lapsed { long: true, down: false }, &d, true), None, "nothing saved");
+        assert_eq!(still_signed_in(&Lapsed { long: true, down: false }, &d), None, "nothing saved");
         let old = r#"{"BA-tassadar":"long","SESSIONID":"old"}"#;
         crate::account::plugin_secret_set(&d, "battle_net", "web_cookies", Some(old)).unwrap();
         let session = || saved_cookies(&d).unwrap()["SESSIONID"].clone();
-        assert_eq!(still_signed_in(&Lapsed { long: true, down: true }, &d, false), None, "offline is not signed out");
-        assert_eq!(still_signed_in(&Lapsed { long: false, down: false }, &d, false), Some(false)); assert_eq!(session(), "old", "a refused renewal is not saved");
-        assert_eq!(still_signed_in(&Lapsed { long: true, down: false }, &d, false), Some(true)); assert_eq!(session(), "fresh");
+        assert_eq!(still_signed_in(&Lapsed { long: true, down: true }, &d), None, "offline is not signed out");
+        assert_eq!(still_signed_in(&Lapsed { long: false, down: false }, &d), Some(false)); assert_eq!(session(), "old", "a refused renewal is not saved");
+        assert_eq!(still_signed_in(&Lapsed { long: true, down: false }, &d), Some(true)); assert_eq!(session(), "fresh");
     }
     #[test] fn a_signed_in_check_tells_signed_out_from_offline() {
         assert_eq!(Session::new(&fake(true), jar()).check_connection(), Some(true));
